@@ -1630,9 +1630,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "open-ax8860-tinyc"
-version = "0.1.2"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd8004ae695bc2b0110c709ece1b96e3fc907d2faea16506a165001acbbaf31d"
+checksum = "387b3d0bb49fb51b4b81717bf7c6c216eddc4161135a093889e55066a3b62de3"
 dependencies = [
  "flatbuffers",
 ]
@@ -2868,6 +2868,7 @@ dependencies = [
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-mem",
+ "tessera-platform",
  "tessera-registry",
  "tessera-work",
 ]
@@ -3053,6 +3054,7 @@ dependencies = [
 name = "tessera-cuda-ds41-route"
 version = "0.1.0"
 dependencies = [
+ "tessera-composites",
  "tessera-cuda-attention",
  "tessera-cuda-linear",
  "tessera-device",
@@ -3489,7 +3491,6 @@ name = "tessera-device"
 version = "0.1.0"
 dependencies = [
  "tessera-codegen",
- "tessera-engine-comm",
  "tessera-gpukit",
  "tessera-graph",
  "tessera-host",
@@ -3510,6 +3511,7 @@ dependencies = [
  "tessera-mem",
  "tessera-p2p-ce",
  "tessera-registry",
+ "tessera-resident",
  "tessera-run",
 ]
 
@@ -3671,6 +3673,7 @@ name = "tessera-engine-settings"
 version = "0.1.0"
 dependencies = [
  "tessera-mem",
+ "tessera-platform",
  "tessera-registry",
 ]
 
@@ -3796,10 +3799,9 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "open-ax8860-tinyc",
  "serde_json",
  "tessera-dl",
- "tessera-engine-settings",
- "tessera-mem",
  "tessera-platform",
  "tessera-registry",
  "tessera-testkit",
@@ -4158,7 +4160,6 @@ dependencies = [
 name = "tessera-mem"
 version = "0.1.0"
 dependencies = [
- "serde",
  "sha2",
  "tessera-graph",
  "tessera-registry",
@@ -4474,6 +4475,7 @@ dependencies = [
  "tessera-gpukit",
  "tessera-lower",
  "tessera-mem",
+ "tessera-resident",
  "tessera-run",
 ]
 
@@ -4611,6 +4613,7 @@ dependencies = [
  "tessera-models",
  "tessera-p2p-ce",
  "tessera-recipe",
+ "tessera-resident",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
@@ -4673,6 +4676,17 @@ name = "tessera-registry"
 version = "0.1.0"
 dependencies = [
  "scattered-collect",
+ "thiserror",
+]
+
+[[package]]
+name = "tessera-resident"
+version = "0.1.0"
+dependencies = [
+ "tessera-device",
+ "tessera-engine-comm",
+ "tessera-gpukit",
+ "tessera-testkit",
  "thiserror",
 ]
 
