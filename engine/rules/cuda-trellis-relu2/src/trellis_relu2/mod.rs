@@ -8,7 +8,7 @@ use tessera_device::trellis_form::{global_experts, is_k2_form, max_tiles, meta_l
 use tessera_device::{cuda_rule, f32_only, sm_arch};
 use tessera_graph::Order;
 use tessera_lower::module::Target;
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Platform, Read, Shape, Source, Step, T, Tree,
     form::Load as Stored,

@@ -6,7 +6,7 @@ use tessera_linear::io::{THREADS, cuda_needs, epi_f16_accepts, push_epi_reads_si
 use tessera_linear::{Epi, MmDims, match_f16_site};
 use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::module::Target;
-use tessera_lower::sites::Near;
+use tessera_sites::Near;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Term, Tree};
 
 tessera_lower::knob_table! {

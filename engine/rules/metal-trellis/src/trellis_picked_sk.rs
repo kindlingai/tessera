@@ -8,7 +8,7 @@ use tessera_graph::Order;
 use tessera_linear::io::{BLOCK, THREADS};
 use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK, parse_form_any, parse_mix_half};
 

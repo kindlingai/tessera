@@ -5,7 +5,7 @@ use tessera_graph::{Act, Stage};
 use tessera_linear::Dense;
 use tessera_linear::io::BLOCK;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Unscaled;
+use tessera_sites::Unscaled;
 use tessera_lower::{Read, T, Term, Tree};
 use tessera_mem::trellis::parse_form_half;
 

@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use tessera_device::{Backend, cuda_rule, form_bf16, needs};
 use tessera_graph::{Act, Op, Order, Stage, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain};
-use tessera_lower::sites::match_conv_site as match_site;
+use tessera_sites::match_conv_site as match_site;
 use tessera_lower::{
     Arg, Draft, Extent, GUESS, Keeping, Kernel, Launch, Load, Read, Shape, Source, Step, T, Term,
     Tree, load_key,

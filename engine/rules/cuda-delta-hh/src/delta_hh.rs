@@ -9,7 +9,7 @@ use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Keeping, Kernel, KernelRef, Launch, Load, Needs, Ops, Platform,
-    Read, Shape, Source, Step, T, Tree, load_key, plan_target, sites,
+    Read, Shape, Source, Step, T, Tree, load_key, plan_target,
 };
 
 const KERNEL: &str = include_str!("delta_hh.cu");
@@ -156,7 +156,7 @@ fn rocm_source(waves: Option<usize>, entry: &'static str) -> Source {
 
 fn site_load_key(
     mode: u8,
-    d: &sites::Delta,
+    d: &tessera_sites::Delta,
     keeping: Keeping,
     io_flags: u8,
     extra: impl std::hash::Hash,
@@ -177,7 +177,7 @@ fn site_load_key(
 }
 
 fn build_launches(
-    site: &sites::Delta,
+    site: &tessera_sites::Delta,
     keeping: Keeping,
     io_flags: u8,
     [threads, cols]: [usize; 2],
@@ -194,8 +194,8 @@ fn build_launches(
     }]
 }
 
-fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
-    let site: sites::Delta = tree.site(at)?;
+fn match_site(tree: &Tree, at: T) -> Option<(tessera_sites::Delta, u8, Vec<Read>)> {
+    let site: tessera_sites::Delta = tree.site(at)?;
     let hh_ok = site.householder > 1 && site.householder <= (u32::MAX >> 8) as usize;
     let (site, reads, io_flags) = check_site(tree, at, site, true, hh_ok)?;
     Some((site, io_flags, reads))
@@ -218,7 +218,7 @@ fn match_site(tree: &Tree, at: T) -> Option<(sites::Delta, u8, Vec<Read>)> {
     no_spare, pdl,
 )]
 struct CudaDeltaHh {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     mode: HhMode,
     threads: usize,
@@ -279,7 +279,7 @@ fn wy_needs(smem: usize, threads: usize, sm70: bool) -> Needs {
     }
 }
 
-fn wy_store(site: &sites::Delta, io_flags: u8) -> usize {
+fn wy_store(site: &tessera_sites::Delta, io_flags: u8) -> usize {
     1usize | (usize::from(io_flags) << 1) | (site.householder << 8)
 }
 
@@ -318,7 +318,7 @@ fn wy_rec_work(k: &CudaDeltaHhWyRec) -> f64 {
     pdl,
 )]
 struct CudaDeltaHhWyScan {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     max_toks: usize,
     max_chunks: usize,
     groups: usize,
@@ -403,7 +403,7 @@ fn wy_scan_launches(k: &CudaDeltaHhWyScan, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct CudaDeltaHhWyPrep {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     max_chunks: usize,
     groups: usize,
     threads: usize,
@@ -503,7 +503,7 @@ fn wy_prep_launches(k: &CudaDeltaHhWyPrep, step: &Step) -> Vec<Launch> {
     pdl,
 )]
 struct CudaDeltaHhWyRec {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     v_tile: usize,
     groups: usize,
     threads: usize,
@@ -628,7 +628,7 @@ fn wy_rec_launches(k: &CudaDeltaHhWyRec, step: &Step) -> Vec<Launch> {
     }]
 }
 
-fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
+fn wy_auto_v8(site: &tessera_sites::Delta, chip: &str) -> bool {
     if chip == "sm_70" {
         let tiles = site.width.div_ceil(16);
         return site.width.div_ceil(8) > tiles
@@ -650,7 +650,7 @@ fn wy_auto_v8(site: &sites::Delta, chip: &str) -> bool {
 }
 
 fn wy_drafts(
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     io_flags: u8,
     reads: Vec<Read>,
     wy: WyTune,
@@ -810,7 +810,7 @@ fn hh_commit(k: &CudaDeltaHh) -> Option<KernelRef> {
     no_spare,
 )]
 struct RocmDeltaHh {
-    site: sites::Delta,
+    site: tessera_sites::Delta,
     keeping: Keeping,
     mode: RocmHhMode,
     waves: Option<usize>,
@@ -833,7 +833,7 @@ fn rocm_commit(k: &RocmDeltaHh) -> Option<KernelRef> {
     k.keeping.twin(|keeping| RocmDeltaHh { keeping, ..*k })
 }
 
-fn pick_mode(site: &sites::Delta, dec_max: usize, one_row: usize) -> Option<HhMode> {
+fn pick_mode(site: &tessera_sites::Delta, dec_max: usize, one_row: usize) -> Option<HhMode> {
     let one = one_row == 1 && site.rows.most() == 1 && dec_max >= 1;
     if dec_max > DEC_MAX_ROWS {
         return None;
@@ -847,7 +847,7 @@ fn pick_mode(site: &sites::Delta, dec_max: usize, one_row: usize) -> Option<HhMo
     }
 }
 
-fn pick_rocm_mode(site: &sites::Delta, tune: RocmTune) -> Option<RocmHhMode> {
+fn pick_rocm_mode(site: &tessera_sites::Delta, tune: RocmTune) -> Option<RocmHhMode> {
     let rows = site.rows.most();
     let dec_max = tune.dec_max_rows();
     if dec_max > DEC_MAX_ROWS {

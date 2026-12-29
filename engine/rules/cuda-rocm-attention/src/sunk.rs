@@ -7,7 +7,7 @@ use crate::{LANES, needs};
 use tessera_device::{Backend, cuda_prefixed, cuda_rule, rocm_rule};
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::qsa_unique_ids;
+use tessera_sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     load_key,

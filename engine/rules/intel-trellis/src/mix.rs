@@ -3,7 +3,7 @@
 use tessera_device::io::x_accepts;
 use tessera_graph::Order;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, Launch, Load, Read, Shape, Source, Step, T, Tree, load_key,
 };

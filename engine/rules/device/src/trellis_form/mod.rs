@@ -10,7 +10,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use tessera_graph::{DimName, Op, Order};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::{Coded, group_launch};
+use tessera_sites::{Coded, group_launch};
 use tessera_lower::{
     Arg, Compute, Kernel, Launch, Load, Needs, Shape, Share, Source, Step, T, Term, Tree, UNPROVEN,
 };

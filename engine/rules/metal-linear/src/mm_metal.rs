@@ -4,7 +4,6 @@ use tessera_graph::{Act, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
     Arg, Backend, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Term, Tree,
-    sites,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -372,7 +371,7 @@ tessera_lower::knob_table! {
 }
 
 fn tx_splits(
-    site: &sites::Matmul,
+    site: &tessera_sites::Matmul,
     [bm, bn, bk, threads]: [usize; 4],
     g17_priced: bool,
     units: usize,
@@ -405,7 +404,7 @@ fn tx_splits(
 
 /// The tensor-op form of the plain kernel `base`.
 fn tx_kernel(
-    site: &sites::Matmul,
+    site: &tessera_sites::Matmul,
     base: MetalMm,
     g17_priced: bool,
     units: usize,
@@ -445,7 +444,7 @@ fn base_site(
     other: Option<T>,
     y_fmt: u8,
 ) -> Option<Vec<Draft>> {
-    let site: sites::Matmul = tree.site(at)?;
+    let site: tessera_sites::Matmul = tree.site(at)?;
     let x_fmt = io_code(tree.node(site.x).form.name())?;
     let mid_fmt = io_code(tree.node(at).form.name())?;
     if site.picked.is_some() || site.m < 9 || site.k == 0 || site.n == 0 {

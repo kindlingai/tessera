@@ -9,7 +9,6 @@ use tessera_device::{Backend, needs};
 use tessera_graph::Order;
 use tessera_linear::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites;
 use tessera_lower::{
     Arg, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T, load_key,
 };
@@ -237,8 +236,8 @@ pub(crate) fn grp_eligible(rows: usize, count: usize, tune: &PickedBf16Tune<'_>)
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn make_grouped_draft(
-    site: &sites::Matmul,
-    pick: &sites::Picked,
+    site: &tessera_sites::Matmul,
+    pick: &tessera_sites::Picked,
     x_bf16: bool,
     y_bf16: bool,
     kind: PickKind,

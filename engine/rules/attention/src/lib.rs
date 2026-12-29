@@ -27,7 +27,7 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::kernels::Map;
 pub(crate) use tessera_lower::plan_target;
-use tessera_lower::{Arg, Draft, T, Term, Tree, sites};
+use tessera_lower::{Arg, Draft, T, Term, Tree};
 
 /// The scalars of `kept` over `seqs` and `context`, as counts.
 pub(crate) fn kept_args(
@@ -49,7 +49,7 @@ pub(crate) fn pair_accepts(forms: [&dyn Stored; 2], input: usize, form: &dyn Sto
 }
 
 /// A listed site with all keys present, and its picks.
-fn fixed_list(tree: &Tree, (site, ids): (sites::Attend, T)) -> Option<(sites::Attend, T, usize)> {
+fn fixed_list(tree: &Tree, (site, ids): (tessera_sites::Attend, T)) -> Option<(tessera_sites::Attend, T, usize)> {
     if site.sizes.keys.runtime() {
         return None;
     }
@@ -57,7 +57,7 @@ fn fixed_list(tree: &Tree, (site, ids): (sites::Attend, T)) -> Option<(sites::At
 }
 
 /// GPU whole sequences: scaled queries and the output length.
-fn scaled(site: &sites::Attend) -> Option<(Draft, usize)> {
+fn scaled(site: &tessera_sites::Attend) -> Option<(Draft, usize)> {
     let a = &site.sizes;
     // Sequences would sit at moving offsets as the keys grow.
     if a.keys.runtime() && a.seqs > 1 {

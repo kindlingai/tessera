@@ -11,7 +11,7 @@ use tessera_linear::trellis_form::{
 };
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{
     Arg, Draft, Kernel, Knobs, Launch, Load, Needs, Read, Shape, Source, Step, T, Tree,
 };

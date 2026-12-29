@@ -2,7 +2,7 @@
 
 use tessera_graph::{Act, Op, Stage};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Near;
+use tessera_sites::Near;
 use tessera_lower::{Arg, Launch, Load, Shape, Step, T, Term, Tree};
 
 /// Gathered-neighbour depthwise conv with optional bias, SiLU, and residual.

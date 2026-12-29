@@ -5,7 +5,7 @@ use tessera_kernels as _;
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::Graph;
-use tessera_lower::sites::GroupIndex as Site;
+use tessera_sites::GroupIndex as Site;
 use tessera_lower::{Device, Plan, Tree, Wants, lower};
 use tessera_testkit::graphs::{GroupStep, group_step};
 

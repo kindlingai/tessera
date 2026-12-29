@@ -6,7 +6,7 @@ use tessera_device::epilogue::EPI_RELU2;
 use tessera_graph::{Act, Op, Stage, View};
 use tessera_linear::io::BLOCK;
 use tessera_linear::{Dense, Epi, is_io};
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{Compute, T, Term, Tree};
 
 /// Coded down, gate and up of a gated MoE chain.

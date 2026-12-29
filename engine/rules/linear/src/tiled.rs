@@ -6,7 +6,7 @@ use tessera_codegen::prelude::*;
 use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, Load as Stored, plain};
 use tessera_lower::kernels::finish;
-use tessera_lower::sites::Near;
+use tessera_sites::Near;
 use tessera_lower::{Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
 tessera_lower::knob_table! {

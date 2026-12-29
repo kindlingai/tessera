@@ -7,7 +7,7 @@ use tessera_linear::Product;
 use tessera_lower::form::{ActDtype, BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{
     Arg, Backend, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T,
-    Tree, plan_target, sites,
+    Tree, plan_target,
 };
 
 tessera_lower::knob_table! {
@@ -344,7 +344,7 @@ fn tmm_x_shares(tree: &Tree, x: Read, m: usize, k: usize) -> usize {
     };
     let mut count = 0usize;
     for &u in tree.users(xt) {
-        let Some(site) = tree.site::<sites::Matmul>(u) else {
+        let Some(site) = tree.site::<tessera_sites::Matmul>(u) else {
             continue;
         };
         if site.x == xt

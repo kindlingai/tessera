@@ -14,7 +14,7 @@ use super::{
     scale_mode,
 };
 use tessera_device::trellis_form::{exp_active_tiles, global_experts};
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{Compute, Draft, Read, T, Tree};
 
 pub(crate) struct DecodeChain {

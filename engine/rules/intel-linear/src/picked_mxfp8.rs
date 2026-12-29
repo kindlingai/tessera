@@ -5,7 +5,7 @@
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::sites::Matmul;
+use tessera_sites::Matmul;
 use tessera_lower::{
     Arg, Backend, Draft, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
     Tree, load_key,
@@ -43,7 +43,7 @@ struct Site {
     pairs: usize,
     n: usize,
     k: usize,
-    pick: tessera_lower::sites::Picked,
+    pick: tessera_sites::Picked,
     x_bf16: bool,
     y_bf16: bool,
     form: &'static dyn Stored,

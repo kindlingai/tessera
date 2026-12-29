@@ -7,7 +7,7 @@ use tessera_graph::{
     Row, Select, Shape, Stage, TensorType, View, Weight,
 };
 use tessera_lower::form::{Load as Stored, Pins, named};
-use tessera_lower::sites::Coded;
+use tessera_sites::Coded;
 use tessera_lower::{
     ByBackend, Device, Draft, Kernel, Launch, Load, Needs, Source, Step, T, Term, Tree, Wants,
     lower,

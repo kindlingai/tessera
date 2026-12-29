@@ -13,7 +13,7 @@ use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{Op, Order};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kept::Layout;
-use tessera_lower::sites::qsa_unique_ids;
+use tessera_sites::qsa_unique_ids;
 use tessera_lower::{
     Arg, ByBackend, Compute, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step,
     T, Term, Tree,
