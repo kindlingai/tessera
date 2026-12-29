@@ -420,7 +420,6 @@ pub(crate) fn decode_ple(raw: &[u8; PLE_ROW_BYTES], out: &mut [u8; PLE_BF16_BYTE
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { decode_ple_neon(raw, out) };
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -527,35 +526,44 @@ impl PleCache {
     }
 
     /// Inserts an already-decoded BF16 row into the cache on miss.
-    pub(crate) fn insert_decoded(&mut self, row_id: u64, bf16: [u8; PLE_BF16_BYTES]) {
+    pub(crate) fn insert_decoded(
+        &mut self,
+        row_id: u64,
+        bf16: [u8; PLE_BF16_BYTES],
+    ) -> Option<usize> {
         self.misses += 1;
-        if self.cap == 0 || self.index.contains_key(&row_id) {
-            return;
+        if self.cap == 0 {
+            return None;
         }
-        if self.entries.len() < self.cap {
-            let slot = self.entries.len();
+        if let Some(&slot) = self.index.get(&row_id) {
+            return Some(slot);
+        }
+        let slot = if self.entries.len() < self.cap {
+            let idx = self.entries.len();
             self.entries.push(PleEntry {
                 row_id,
                 referenced: false,
                 bf16,
             });
-            self.index.insert(row_id, slot);
-            return;
-        }
-        while self.entries[self.hand].referenced {
-            self.entries[self.hand].referenced = false;
+            idx
+        } else {
+            while self.entries[self.hand].referenced {
+                self.entries[self.hand].referenced = false;
+                self.hand = (self.hand + 1) % self.cap;
+            }
+            let idx = self.hand;
             self.hand = (self.hand + 1) % self.cap;
-        }
-        let slot = self.hand;
-        self.hand = (self.hand + 1) % self.cap;
-        let evicted = self.entries[slot].row_id;
-        self.index.remove(&evicted);
-        self.entries[slot] = PleEntry {
-            row_id,
-            referenced: false,
-            bf16,
+            let evicted = self.entries[idx].row_id;
+            self.index.remove(&evicted);
+            self.entries[idx] = PleEntry {
+                row_id,
+                referenced: false,
+                bf16,
+            };
+            idx
         };
         self.index.insert(row_id, slot);
+        Some(slot)
     }
 
     /// Returns cached BF16 row or loads and decodes on miss.
@@ -570,37 +578,14 @@ impl PleCache {
             self.entries[slot].referenced = true;
             return Ok(&self.entries[slot].bf16);
         }
-        self.misses += 1;
         load(row_id, &mut self.raw_buf)?;
         decode_ple(&self.raw_buf, &mut self.bf16_buf);
-        if self.cap == 0 {
-            return Ok(&self.bf16_buf);
+        let bf16 = self.bf16_buf;
+        if let Some(slot) = self.insert_decoded(row_id, bf16) {
+            Ok(&self.entries[slot].bf16)
+        } else {
+            Ok(&self.bf16_buf)
         }
-        if self.entries.len() < self.cap {
-            let slot = self.entries.len();
-            self.entries.push(PleEntry {
-                row_id,
-                referenced: false,
-                bf16: self.bf16_buf,
-            });
-            self.index.insert(row_id, slot);
-            return Ok(&self.entries[slot].bf16);
-        }
-        while self.entries[self.hand].referenced {
-            self.entries[self.hand].referenced = false;
-            self.hand = (self.hand + 1) % self.cap;
-        }
-        let slot = self.hand;
-        self.hand = (self.hand + 1) % self.cap;
-        let evicted = self.entries[slot].row_id;
-        self.index.remove(&evicted);
-        self.entries[slot] = PleEntry {
-            row_id,
-            referenced: false,
-            bf16: self.bf16_buf,
-        };
-        self.index.insert(row_id, slot);
-        Ok(&self.entries[slot].bf16)
     }
 
     pub(crate) fn len(&self) -> usize {

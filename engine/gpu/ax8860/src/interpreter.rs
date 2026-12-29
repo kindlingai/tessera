@@ -253,7 +253,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
     Err("truncated protobuf varint".to_string())
 }
 
-fn next_field<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<(u32, u8, &'a [u8])>, String> {
+type ProtoField<'a> = (u32, u8, &'a [u8]);
+
+fn next_field<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<ProtoField<'a>>, String> {
     if *pos >= buf.len() {
         return Ok(None);
     }

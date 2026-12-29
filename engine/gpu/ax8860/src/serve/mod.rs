@@ -41,7 +41,7 @@ impl BufSlot {
     }
 
     #[inline]
-    pub(super) unsafe fn as_mut_slice(&self, len: usize) -> &mut [u8] {
+    pub(super) unsafe fn as_mut_slice<'a>(self, len: usize) -> &'a mut [u8] {
         let n = len.min(self.size);
         unsafe { std::slice::from_raw_parts_mut(self.vir as *mut u8, n) }
     }
@@ -293,33 +293,37 @@ fn expand_bf16_row(bf16_row: &[u8], dst: &mut [u8], row_base: usize) {
 }
 
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
+pub(super) struct PleRange {
+    pub(super) base_len: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) row_bytes: usize,
+}
+
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
 fn decode_ple_cmm_direct(
     cmm: &gguf::PleCmmBuffer,
     ple: &gguf::PleConfig,
     history: &[u32],
-    base_len: usize,
-    start_slot: usize,
-    eff_end: usize,
-    row_out_bytes: usize,
+    range: PleRange,
     dst: &mut [u8],
     row_ids: &mut Vec<u64>,
 ) -> bool {
     use crate::stage::{PLE_BF16_BYTES, PLE_ROW_BYTES, decode_ple};
     let cmm_loaded = cmm.loaded_bytes();
     let cmm_ptr = cmm.raw_ptr() as *const u8;
-    for s_idx in start_slot..eff_end {
-        let end = (base_len + s_idx + 1).min(history.len());
+    for s_idx in range.start..range.end {
+        let end = (range.base_len + s_idx + 1).min(history.len());
         ple.fill_row_ids(&history[..end], row_ids);
-        let mut cursor = s_idx * row_out_bytes;
-        let n_ids = row_ids.len();
-        for i in 0..n_ids {
-            let byte_off = row_ids[i] * (PLE_ROW_BYTES as u64);
+        let mut cursor = s_idx * range.row_bytes;
+        for (i, &rid) in row_ids.iter().enumerate() {
+            let byte_off = rid * (PLE_ROW_BYTES as u64);
             if byte_off + (PLE_ROW_BYTES as u64) > cmm_loaded {
                 return false;
             }
             #[cfg(target_arch = "aarch64")]
-            if i + 1 < n_ids {
-                let next_off = row_ids[i + 1] * (PLE_ROW_BYTES as u64);
+            if let Some(&next_rid) = row_ids.get(i + 1) {
+                let next_off = next_rid * (PLE_ROW_BYTES as u64);
                 if next_off + (PLE_ROW_BYTES as u64) <= cmm_loaded {
                     unsafe {
                         let p = cmm_ptr.add(next_off as usize);
@@ -335,6 +339,8 @@ fn decode_ple_cmm_direct(
                     }
                 }
             }
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = i;
             if cursor + PLE_BF16_BYTES <= dst.len() {
                 let raw =
                     unsafe { &*(cmm_ptr.add(byte_off as usize) as *const [u8; PLE_ROW_BYTES]) };
@@ -448,28 +454,31 @@ fn fill_rope_rows(
     take
 }
 
+#[cfg(all(feature = "ax8860", target_os = "linux"))]
+pub(super) struct AsyncInterpState {
+    pub(super) rt: &'static InterpreterRuntime,
+    pub(super) stream: NpuStream,
+    pub(super) wait_mode: WaitMode,
+    pub(super) _loop_model: InterpModel,
+    pub(super) loop_task: PreparedTask,
+    pub(super) _head_model: InterpModel,
+    pub(super) head_task: PreparedTask,
+    pub(super) _dfl_model: Option<InterpModel>,
+    pub(super) dfl_task: Option<PreparedTask>,
+    pub(super) _dfl_inj_model: Option<InterpModel>,
+    pub(super) dfl_inj_task: Option<PreparedTask>,
+    pub(super) loop_done: CompletionToken,
+    pub(super) ver_done: CompletionToken,
+    pub(super) dfl_done: CompletionToken,
+    pub(super) loop_inflight_tid: Option<u32>,
+    pub(super) ver_inflight_tid: Option<u32>,
+    pub(super) dfl_inflight_tid: Option<u32>,
+}
+
 /// Execution backend: async stream or sync engine.
 #[cfg(all(feature = "ax8860", target_os = "linux"))]
 pub(super) enum ExecBackend {
-    AsyncInterp {
-        rt: &'static InterpreterRuntime,
-        stream: NpuStream,
-        wait_mode: WaitMode,
-        _loop_model: InterpModel,
-        loop_task: PreparedTask,
-        _head_model: InterpModel,
-        head_task: PreparedTask,
-        _dfl_model: Option<InterpModel>,
-        dfl_task: Option<PreparedTask>,
-        _dfl_inj_model: Option<InterpModel>,
-        dfl_inj_task: Option<PreparedTask>,
-        loop_done: CompletionToken,
-        ver_done: CompletionToken,
-        dfl_done: CompletionToken,
-        loop_inflight_tid: Option<u32>,
-        ver_inflight_tid: Option<u32>,
-        dfl_inflight_tid: Option<u32>,
-    },
+    AsyncInterp(Box<AsyncInterpState>),
     SyncEngine {
         loop_model: tessera_gpukit::ax8860::Kernel,
         head_model: tessera_gpukit::ax8860::Kernel,

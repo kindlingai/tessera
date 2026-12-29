@@ -6,7 +6,7 @@ use super::gguf::{
     DflRopeTable, MmapFile, PleCmmBuffer, PleConfig, PleWorkerPool, TOKEN_EMBD_VOCAB, Vocab,
     alloc_stream_bank, discover_ver_pack, load_pack_banks, load_selector, load_token_embd,
 };
-use super::{BufSlot, ExecBackend, StepSlots, manifest_names};
+use super::{AsyncInterpState, BufSlot, ExecBackend, StepSlots, manifest_names};
 use crate::interpreter::{CompletionToken, InterpModel, InterpreterRuntime, WaitMode};
 use crate::runner::CmmPool;
 use crate::stage::{
@@ -634,7 +634,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 _ => (None, None),
             };
-            ExecBackend::AsyncInterp {
+            ExecBackend::AsyncInterp(Box::new(AsyncInterpState {
                 rt,
                 stream,
                 wait_mode,
@@ -652,7 +652,7 @@ pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
                 loop_inflight_tid: None,
                 ver_inflight_tid: None,
                 dfl_inflight_tid: None,
-            }
+            }))
         }
         (None, LoadedModel::Sync(lm), LoadedModel::Sync(hm), dfl_opt, inj_opt) => {
             let dm = match dfl_opt {

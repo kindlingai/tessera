@@ -4,9 +4,9 @@
 use super::dc_cache_range;
 use super::gguf::*;
 use super::{
-    BufSlot, ExecBackend, StepSlots, copy_kv_ring_head, decode_ple_cmm_direct, expand_bf16_row,
-    fill_dfl_bias, fill_dfl_rope_slot, fill_rope_rows, select_draft_tokens, transpose_feat_rows,
-    zero_paged_uncached,
+    BufSlot, ExecBackend, PleRange, StepSlots, copy_kv_ring_head, decode_ple_cmm_direct,
+    expand_bf16_row, fill_dfl_bias, fill_dfl_rope_slot, fill_rope_rows, select_draft_tokens,
+    transpose_feat_rows, zero_paged_uncached,
 };
 use crate::runner::CmmPool;
 use crate::stage::{HeadOutput, PLE_BF16_BYTES, PleCache, decode_head, head_read_bytes};
@@ -78,14 +78,16 @@ impl Engine {
             unsafe { dc_cache_range::<INVALIDATE>((slot.vir as usize) + off, clamped) };
             return Ok(());
         }
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = self.userspace_cache_ops;
         let phy = slot.phy + off as u64;
         let vir = slot.vir + off as u64;
         match &self.backend {
-            ExecBackend::AsyncInterp { rt, .. } => {
+            ExecBackend::AsyncInterp(st) => {
                 if INVALIDATE {
-                    rt.invalidate_cache_phy(phy, vir, clamped)?;
+                    st.rt.invalidate_cache_phy(phy, vir, clamped)?;
                 } else {
-                    rt.flush_cache_phy(phy, vir, clamped)?;
+                    st.rt.flush_cache_phy(phy, vir, clamped)?;
                 }
                 Ok(())
             }
@@ -237,8 +239,8 @@ impl Engine {
         // Swap gdn_state and gdn_state_fold pointers in O(1).
         if let (Some(si), Some(fi)) = (self.slots.gdn_state_idx, self.slots.gdn_state_fold_idx) {
             self.loop_in.swap(si, fi);
-            if let ExecBackend::AsyncInterp { loop_task, .. } = &mut self.backend {
-                loop_task.swap_inputs(si, fi);
+            if let ExecBackend::AsyncInterp(st) = &mut self.backend {
+                st.loop_task.swap_inputs(si, fi);
             }
             std::mem::swap(&mut self.slots.gdn_state, &mut self.slots.gdn_state_fold);
         }
@@ -246,8 +248,8 @@ impl Engine {
             && let (Some(ri), Some(ro)) = (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx)
         {
             self.loop_in.swap(ri, ro);
-            if let ExecBackend::AsyncInterp { loop_task, .. } = &mut self.backend {
-                loop_task.swap_inputs(ri, ro);
+            if let ExecBackend::AsyncInterp(st) = &mut self.backend {
+                st.loop_task.swap_inputs(ri, ro);
             }
             std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
         } else if let (Some(src), Some(dst)) = (self.slots.gdn_rec_out, self.slots.gdn_rec_in) {
@@ -328,10 +330,12 @@ impl Engine {
                 cmm,
                 ple,
                 history,
-                base_len,
-                start_slot,
-                eff_end,
-                row_out_bytes,
+                PleRange {
+                    base_len,
+                    start: start_slot,
+                    end: eff_end,
+                    row_bytes: row_out_bytes,
+                },
                 dst,
                 &mut self.ple_row_ids,
             )
@@ -768,16 +772,14 @@ impl Engine {
             self.flush_slot(dst_slot, 0, 256 * 64 * 4)?;
         }
         match &mut self.backend {
-            ExecBackend::AsyncInterp {
-                stream,
-                dfl_inj_task: Some(task),
-                dfl_done,
-                dfl_inflight_tid,
-                ..
-            } => {
-                let tid = stream.enqueue_tracked(task, dfl_done)?;
-                *dfl_inflight_tid = Some(tid);
-                self.wait_dfl_async()?;
+            ExecBackend::AsyncInterp(st) => {
+                if let Some(task) = st.dfl_inj_task.as_ref() {
+                    let tid = st.stream.enqueue_tracked(task, &st.dfl_done)?;
+                    st.dfl_inflight_tid = Some(tid);
+                    self.wait_dfl_async()?;
+                } else {
+                    return Ok(());
+                }
             }
             ExecBackend::SyncEngine {
                 dfl_inj_model: Some(m),
@@ -795,15 +797,9 @@ impl Engine {
     /// Launches `loop_model` (only, no head) asynchronously on the NPU stream.
     pub(super) fn launch_loop_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         match &mut self.backend {
-            ExecBackend::AsyncInterp {
-                stream,
-                loop_task,
-                ver_done,
-                ver_inflight_tid,
-                ..
-            } => {
-                let tid = stream.enqueue_tracked(loop_task, ver_done)?;
-                *ver_inflight_tid = Some(tid);
+            ExecBackend::AsyncInterp(st) => {
+                let tid = st.stream.enqueue_tracked(&st.loop_task, &st.ver_done)?;
+                st.ver_inflight_tid = Some(tid);
                 Ok(())
             }
             ExecBackend::SyncEngine { loop_model, .. } => {
@@ -818,25 +814,18 @@ impl Engine {
     pub(super) fn launch_verify_chain_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         let feat_ovl = self.feat_overlap && self.dflash;
         match &mut self.backend {
-            ExecBackend::AsyncInterp {
-                stream,
-                loop_task,
-                head_task,
-                loop_done,
-                ver_done,
-                loop_inflight_tid,
-                ver_inflight_tid,
-                ..
-            } => {
+            ExecBackend::AsyncInterp(st) => {
                 if feat_ovl {
-                    let ltid = stream.enqueue_tracked(loop_task, loop_done)?;
-                    let htid = stream.enqueue_tracked(head_task, ver_done)?;
-                    *loop_inflight_tid = Some(ltid);
-                    *ver_inflight_tid = Some(htid);
+                    let ltid = st.stream.enqueue_tracked(&st.loop_task, &st.loop_done)?;
+                    let htid = st.stream.enqueue_tracked(&st.head_task, &st.ver_done)?;
+                    st.loop_inflight_tid = Some(ltid);
+                    st.ver_inflight_tid = Some(htid);
                 } else {
-                    let tid = stream.submit_chain(&[loop_task, head_task], ver_done)?;
-                    *loop_inflight_tid = None;
-                    *ver_inflight_tid = Some(tid);
+                    let tid = st
+                        .stream
+                        .submit_chain(&[&st.loop_task, &st.head_task], &st.ver_done)?;
+                    st.loop_inflight_tid = None;
+                    st.ver_inflight_tid = Some(tid);
                 }
                 Ok(())
             }
@@ -855,26 +844,15 @@ impl Engine {
     }
 
     fn wait_slot(&mut self, which: u8) -> Result<bool, Box<dyn std::error::Error>> {
-        if let ExecBackend::AsyncInterp {
-            stream,
-            wait_mode,
-            loop_done,
-            ver_done,
-            dfl_done,
-            loop_inflight_tid,
-            ver_inflight_tid,
-            dfl_inflight_tid,
-            ..
-        } = &mut self.backend
-        {
+        if let ExecBackend::AsyncInterp(st) = &mut self.backend {
             let (tok, tid_slot) = match which {
-                0 => (loop_done, loop_inflight_tid),
-                1 => (ver_done, ver_inflight_tid),
-                _ => (dfl_done, dfl_inflight_tid),
+                0 => (&st.loop_done, &mut st.loop_inflight_tid),
+                1 => (&st.ver_done, &mut st.ver_inflight_tid),
+                _ => (&st.dfl_done, &mut st.dfl_inflight_tid),
             };
             if let Some(tid) = tid_slot.take() {
-                if let Err(err) = tok.wait(*wait_mode, DFL_TASK_TIMEOUT_MS) {
-                    let _ = stream.cancel_task(tid);
+                if let Err(err) = tok.wait(st.wait_mode, DFL_TASK_TIMEOUT_MS) {
+                    let _ = st.stream.cancel_task(tid);
                     return Err(err.into());
                 }
                 return Ok(true);
@@ -897,18 +875,13 @@ impl Engine {
     /// Launches `dfl_model` asynchronously on the NPU stream.
     pub(super) fn launch_dfl_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         match &mut self.backend {
-            ExecBackend::AsyncInterp {
-                stream,
-                dfl_task: Some(task),
-                dfl_done,
-                dfl_inflight_tid,
-                ..
-            } => {
-                let tid = stream.enqueue_tracked(task, dfl_done)?;
-                *dfl_inflight_tid = Some(tid);
+            ExecBackend::AsyncInterp(st) => {
+                if let Some(task) = st.dfl_task.as_ref() {
+                    let tid = st.stream.enqueue_tracked(task, &st.dfl_done)?;
+                    st.dfl_inflight_tid = Some(tid);
+                }
                 Ok(())
             }
-            ExecBackend::AsyncInterp { dfl_task: None, .. } => Ok(()),
             ExecBackend::SyncEngine {
                 dfl_model: Some(dfl),
                 ..
