@@ -1,12 +1,12 @@
 //! Integration test for `--kv-store` host-RAM and SSD KV caching.
-use tessera_engine::testing::{
-    batch_events, collect_ids, float_weights, gen_ids, host_settings, loopback_links, req,
-};
-use tessera_engine::{Batch, Engine, Event, Fair, Norm, Place, Recipe};
 use tessera_engine::comm::{Sockets, Transport};
 use tessera_engine::decoder::stepper;
 use tessera_engine::kv::KvConfig;
 use tessera_engine::shared::Swiglu;
+use tessera_engine::testing::{
+    batch_events, collect_ids, float_weights, gen_ids, host_settings, loopback_links, req,
+};
+use tessera_engine::{Batch, Engine, Event, Fair, Norm, Place, Recipe};
 use tessera_models::decoder;
 use tessera_serve::start::Options;
 use tessera_testkit::Scratch;
