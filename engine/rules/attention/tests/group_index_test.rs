@@ -72,9 +72,15 @@ fn index_site_context() {
 #[test]
 fn fallback_costs_scale() {
     let dev = portable();
-    let cost = |rows, ctx| dev.cost(&plan(&index_graph(4, ctx), rows, ctx, &dev)).seconds;
+    let cost = |rows, ctx| {
+        dev.cost(&plan(&index_graph(4, ctx), rows, ctx, &dev))
+            .seconds
+    };
     let (one, many) = (cost(1, 8192), cost(512, 8192));
-    assert!(many > 4.0 * one, "512 rows must cost over 4x one row: {one} vs {many}");
+    assert!(
+        many > 4.0 * one,
+        "512 rows must cost over 4x one row: {one} vs {many}"
+    );
     let costs = [2048u64, 8192, 32768].map(|ctx| cost(512, ctx));
     let grows = costs[1] > 2.0 * costs[0] && costs[2] > 2.0 * costs[1];
     assert!(grows, "more groups must cost more: {costs:?}");

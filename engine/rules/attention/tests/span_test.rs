@@ -393,8 +393,13 @@ fn cuda_conv_rows48_commit() {
         &cuda_dev("sm_120"),
     )
     .unwrap();
-    let cmt = plan.steps[plan.commit()].iter().find(|s| s.kernel.name() == "conv_rows_cuda");
-    assert_eq!(cmt.expect("commit step").kernel.source().entry(), "cc_commit32");
+    let cmt = plan.steps[plan.commit()]
+        .iter()
+        .find(|s| s.kernel.name() == "conv_rows_cuda");
+    assert_eq!(
+        cmt.expect("commit step").kernel.source().entry(),
+        "cc_commit32"
+    );
 
     let Some(settings) = cuda_settings() else {
         return;
@@ -439,7 +444,10 @@ fn cuda_conv_rows48_commit() {
     ] {
         let follow = run_of(0, 10, 4);
         ctx.check(&feeds_res(&case, &mut draws), &format!("{tag} stores fwd"));
-        ctx.check(&feeds_res(&follow, &mut draws), &format!("{tag} stores state"));
+        ctx.check(
+            &feeds_res(&follow, &mut draws),
+            &format!("{tag} stores state"),
+        );
 
         let pin = feeds_res(&case, &mut draws);
         let want_p = run_kept(&g, &[], &mut ctx.store, 0, &pin).unwrap();
@@ -474,7 +482,12 @@ impl Kernel for LegacyRowsCommit {
     fn launches(&self, step: &Step) -> Vec<Launch> {
         let state = step.read(step.reads.len() - 1);
         vec![Launch {
-            args: [0, 1, 2, 3, 0].map(|i| step.read(i)).into_iter().chain([
+            args: vec![
+                step.read(0),
+                step.read(1),
+                step.read(2),
+                step.read(3),
+                step.read(0),
                 state.clone(),
                 Arg::Buffer(self.out_slot, Extent::Fixed(0)),
                 state,
@@ -486,7 +499,7 @@ impl Kernel for LegacyRowsCommit {
                 Arg::count(1),
                 Arg::count(0),
                 Arg::count(2),
-            ]).collect(),
+            ],
             shape: Shape::Grid {
                 across: self.seqs * self.width.div_ceil(128),
                 down: 1,

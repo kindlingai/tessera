@@ -100,7 +100,10 @@ fn mrope_coords(seqs: usize, ctx: usize, diagonal: bool) -> Tensor {
 }
 
 fn weights(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
-    let fills = g.weights.iter().map(|w| fill(g, &w.ty, sizes, noise).unwrap());
+    let fills = g
+        .weights
+        .iter()
+        .map(|w| fill(g, &w.ty, sizes, noise).unwrap());
     fills.collect()
 }
 

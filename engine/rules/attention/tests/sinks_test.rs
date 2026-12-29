@@ -4,8 +4,8 @@ use tessera_interp::Tensor;
 use tessera_lower::{Device, Settings, lower};
 use tessera_run::open;
 use tessera_run_device::testing::host;
-use tessera_trace::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_testkit::max_abs_diff;
+use tessera_trace::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_trace::Model;
 
 fn fill(n: usize, mul: usize, off: f32) -> Vec<f32> {
@@ -31,7 +31,10 @@ fn check_parity(g: &Graph, inputs: &[Tensor], tag: &str) -> Vec<f32> {
     let views: Vec<_> = inputs.iter().map(Tensor::view).collect();
     let device = Device::guess(&host());
     let settings = Settings::default();
-    for (passes, dev) in [device.clone(), device.without("listed_fused")].iter().enumerate() {
+    for (passes, dev) in [device.clone(), device.without("listed_fused")]
+        .iter()
+        .enumerate()
+    {
         let plan = lower(g, 0, &[], dev).unwrap();
         let mut runner = open(plan, &settings).unwrap();
         let got = runner.run(&views).unwrap().remove(0);
@@ -98,7 +101,9 @@ fn attend_sinks_parity() {
         let gp = mp.finish([(Role::Tokens, &pout)]);
         let plain =
             tessera_interp::run(&gp, &[], 0, &[qt_whole.clone(), kt.clone(), vt.clone()]).unwrap();
-        let rows = want_f.chunks(dim).zip(plain[0].floats().unwrap().chunks(dim));
+        let rows = want_f
+            .chunks(dim)
+            .zip(plain[0].floats().unwrap().chunks(dim));
         for (want_h, plain_h) in rows.skip(3).step_by(heads) {
             assert!(max_abs_diff(want_h, plain_h) < 1e-6);
         }

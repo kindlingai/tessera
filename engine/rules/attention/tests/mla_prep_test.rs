@@ -105,8 +105,7 @@ fn kv_scatter_matches() {
                         // Filler rows repeat the last row with other values.
                         *inputs.last_mut().unwrap() = Tensor::u32(vec![4], vec![10, 11, 11, 11]);
                     }
-                    let want =
-                        run_kept(&g, from_ref(&w), &mut store, 0, &inputs).unwrap();
+                    let want = run_kept(&g, from_ref(&w), &mut store, 0, &inputs).unwrap();
                     let mut device = Device::guess(&settings).pinned(pins.clone());
                     device.kept = layout;
                     if force_plain {
@@ -286,7 +285,9 @@ fn join_rope_mrope_matches() {
     ] {
         let mut g = partial_mrope((2, 24, 16, axes), ([8, 0, 0], false, true, hlv, false));
         for n in &mut g.nodes {
-            let Op::Row(Row(st)) = &mut n.op else { continue };
+            let Op::Row(Row(st)) = &mut n.op else {
+                continue;
+            };
             for s in st {
                 if let Stage::Mrope {
                     sections,
@@ -511,7 +512,8 @@ fn int4_512_bf16_thresholds() {
         v[..4].fill(1.0);
         mk_in(v)
     };
-    let (ones, w_one) = (mk_in(vec![1.0; 512]), Tensor::f32(vec![512], vec![1.0; 512]));
+    let ones = mk_in(vec![1.0; 512]);
+    let w_one = Tensor::f32(vec![512], vec![1.0; 512]);
     let (w_wht, w_nowht) = (mk_w(2.125, 1.875), mk_w(2.0, 0.1251));
     let (nu_wht, nu_no) = (mk_nu(103.0 / 8192.0), mk_nu(247.0 / 65536.0));
     let (w_nu_wht, w_nu_no) = (mk_w(1.203125, 1.0625), mk_w(1.6875, 217.0 / 2048.0));
@@ -595,7 +597,10 @@ fn int4_512_scatter_guards() {
         assert!(names.contains(&"mla_kv_scatter"), "{names:?}");
         let bad = |n: &&str| matches!(*n, "scatter" | "hadamard" | "lane_norm" | "block_norm");
         assert!(!names.iter().any(bad), "{names:?}");
-        let fused = plan.steps.iter().find(|s| s.kernel.name() == "mla_kv_scatter");
+        let fused = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "mla_kv_scatter");
         let orders = (fused.unwrap().kernel.order(), plan.order());
         assert_eq!(orders, (Order::PerConfig, Order::PerConfig));
         let entry = made_body(&plan, "mla_kv_scatter").0;

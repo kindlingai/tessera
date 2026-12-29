@@ -52,9 +52,17 @@ fn run_lockstep(
             let mut slot_map: HashMap<(bool, u32, usize), usize> = HashMap::new();
             for (arg, param) in launch.args.iter().zip(&body.params) {
                 match (arg, param) {
-                    (Arg::Buffer(slot, Extent::Fixed(_)) | Arg::KeptHost(slot), Param::Buffer { form, writes, .. }) => {
-                        let (host, at) = (matches!(arg, Arg::KeptHost(_)), (slot.buffer, slot.start()));
-                        let skip = if let Arg::Buffer(_, Extent::Fixed(n)) = arg { *n } else { 0 };
+                    (
+                        Arg::Buffer(slot, Extent::Fixed(_)) | Arg::KeptHost(slot),
+                        Param::Buffer { form, writes, .. },
+                    ) => {
+                        let (host, at) =
+                            (matches!(arg, Arg::KeptHost(_)), (slot.buffer, slot.start()));
+                        let skip = if let Arg::Buffer(_, Extent::Fixed(n)) = arg {
+                            *n
+                        } else {
+                            0
+                        };
                         let i = *slot_map.entry((host, at.0, at.1)).or_insert_with(|| {
                             arg_bufs.push(match host {
                                 true => host_kv.get(&at).expect("host kv buffer").clone(),
@@ -65,7 +73,11 @@ fn run_lockstep(
                         if *writes && !host {
                             writebacks.push((i, *slot));
                         }
-                        args.push(ArgVal::Buf { at: i, skip, form: *form });
+                        args.push(ArgVal::Buf {
+                            at: i,
+                            skip,
+                            form: *form,
+                        });
                     }
                     (Arg::Value(_), Param::Scalar { ty: Ty::F32, .. }) => {
                         args.push(ArgVal::F32(arg.f32().unwrap()));

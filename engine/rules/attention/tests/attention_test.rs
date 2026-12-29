@@ -6,7 +6,9 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{close, delta_feeds, kept_feeds, noise, ragged_kept, ragged_scaled, rows, run_step as step_plan};
+use common::{
+    close, delta_feeds, kept_feeds, noise, ragged_kept, ragged_scaled, rows, run_step as step_plan,
+};
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Dim, Graph};
