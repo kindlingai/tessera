@@ -5,7 +5,7 @@ use crate::mocks::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 use tessera_chat::ResponseParser;
-use tessera_tasks::api::ToolChoice;
+use tessera_tasks::api::{Finish, Tokens, ToolChoice};
 fn tool_parser() -> ResponseParser {
     let cfg = r#"{"response_template":{"fields":{
       "thinking":{"open":"<think>","close":"</think>","content":"text"},
@@ -25,14 +25,21 @@ fn messages_whole_and_errors() {
     let req = json!({"model": "m", "max_tokens": 2,
         "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral"}}],
         "messages": [{"role": "user", "content": [{"type": "text", "text": "h"}]}]});
-    let (status, res) = json(&slot, "/v1/messages", Some(req));
+    let (status, res) = json(&slot, "/v1/messages", Some(req.clone()));
     let head = (status, res["type"].as_str(), res["stop_reason"].as_str());
     assert_eq!(head, (200, Some("message"), Some("end_turn")));
     assert_eq!(res["content"][0], json!({"type": "text", "text": "hello"}));
     assert_eq!(res["usage"]["output_tokens"], 2);
+    let (_, sse) = stream(&slot, "/v1/messages", req);
+    assert!(res["usage"]["input_tokens"] == 11 && sse.contains("\"input_tokens\":11"));
     let msg = |m, max| json!({"model": m, "max_tokens": max, "messages": [{"role": "user", "content": "a"}]});
     assert_eq!(json(&slot, "/v1/messages", Some(msg("other", 2))).0, 404);
     assert_eq!(json(&slot, "/v1/messages", Some(msg("m", 0))).0, 400);
+    let said = |m: Value| json(&slot, "/v1/messages", Some(m)).1["error"]["message"].clone();
+    let over = "input length and `max_tokens` exceed context limit: 6 + 300 > 16, decrease input length or `max_tokens` and try again";
+    assert_eq!(said(msg("m", 300)), over);
+    let long = json!({"model": "m", "max_tokens": 2, "messages": [{"role": "user", "content": "a".repeat(300)}]});
+    assert_eq!(said(long), "prompt is too long: 305 tokens > 16 maximum");
 }
 #[test]
 fn messages_tools_and_stream() {
@@ -54,11 +61,11 @@ fn messages_tools_and_stream() {
     let mock = Arc::new(MockGenerator::saying(&parts));
     let slot = loaded_with(&mock, true, Some(tool_parser()));
     let body = json!({"model": "m", "max_tokens": 2, "thinking": {"type": "enabled"},
-        "tools": [{"name": "go", "input_schema": {"type": "object"}}],
-        "tool_choice": {"type": "tool", "name": "go"},
-        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}]});
+        "tools": [{"name": "go", "input_schema": {"type": "object"}}], "stream": null,
+        "tool_choice": {"type": "tool", "name": "go", "disable_parallel_tool_use": null},
+        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}], "stop_sequences": null});
     let (status, whole) = json(&slot, "/v1/messages", Some(body.clone()));
-    let plan = json!({"type": "thinking", "thinking": "plan"});
+    let plan = json!({"type": "thinking", "thinking": "plan", "signature": ""});
     assert!(status == 200 && whole["stop_reason"] == "tool_use" && whole["content"][0] == plan);
     let c = &whole["content"][1];
     assert!(c["name"] == "go" && c["input"] == json!({"x": 1}));
@@ -66,6 +73,7 @@ fn messages_tools_and_stream() {
     assert_eq!(status, 200);
     for ev in [
         "event: message_start\n",
+        "\"signature\":\"\"",
         "\"type\":\"thinking_delta\"",
         "\"type\":\"input_json_delta\"",
         "\"stop_reason\":\"tool_use\"",
@@ -117,11 +125,11 @@ fn messages_stream_tool_deltas() {
 #[test]
 fn messages_image_blocks() {
     let img = |mt: &str| json!({"type": "image", "source": {"type": "base64", "media_type": mt, "data": "AQID"}});
-    let raw = json!([{"role": "user", "content": [img("image/png"), {"type": "text", "text": "describe"}]}]);
+    let raw = json!([{"role": "user", "content": [img("image/png"), {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BAU="}}]}]}]);
     let turns: Vec<Turn> = serde_json::from_value(raw).unwrap();
     let (msgs, imgs) = convert(None, turns).unwrap();
-    assert_eq!(imgs, vec![vec![1u8, 2, 3]]);
-    assert!(msgs[0].content.is_none() && msgs[0].parts.as_ref().unwrap().len() == 2);
+    assert_eq!(imgs, vec![vec![4u8, 5], vec![1, 2, 3]]);
+    assert!(msgs[0].role == "tool" && msgs[0].parts == msgs[1].parts && msgs[1].content.is_none());
     let bad_raw = json!([{"role": "user", "content": [img("text/plain")]}]);
     assert!(convert(None, serde_json::from_value(bad_raw).unwrap()).is_err());
     let slot = loaded(&Arc::new(MockGenerator::default()), true);
@@ -130,7 +138,6 @@ fn messages_image_blocks() {
 }
 #[test]
 fn glm53_vision_messages() {
-    use tessera_tasks::api::Finish;
     let slot = glm53v(&["TESSERA 60000 ", "and blue."], None);
     let read = json!([{"type": "text", "text": "TESSERA 60000 and blue."}]);
     // Default multimodal request emits text blocks on whole and SSE.
@@ -152,7 +159,8 @@ fn glm53_vision_messages() {
     // Length truncation mid-thought preserves the thinking block.
     let cut = glm53v(&["Reading bottom text..."], Some(Finish::Length));
     let (c_status, c_whole) = json(&cut, "/v1/messages", Some(enabled));
-    let thought = json!([{"type": "thinking", "thinking": "Reading bottom text..."}]);
+    let thought =
+        json!([{"type": "thinking", "thinking": "Reading bottom text...", "signature": ""}]);
     let cut_ok = c_status == 200 && c_whole["stop_reason"] == "max_tokens";
     assert!(cut_ok && c_whole["content"] == thought);
     // Text-only GLM-5.3 still emits thinking + text when </think> is present.
@@ -160,8 +168,7 @@ fn glm53_vision_messages() {
     let text_req =
         json!({"model": "m", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]});
     let (t_status, t_whole) = json(&text_gen, "/v1/messages", Some(text_req));
-    let want =
-        json!([{"type": "thinking", "thinking": "plan"}, {"type": "text", "text": "answer"}]);
+    let want = json!([{"type": "thinking", "thinking": "plan", "signature": ""}, {"type": "text", "text": "answer"}]);
     assert_eq!((t_status, &t_whole["content"]), (200, &want));
 }
 #[test]
@@ -184,6 +191,20 @@ fn messages_default_think_budget() {
         assert_eq!(json(&model, "/v1/messages", Some(req)).0, 200);
         assert_eq!(mock.took().thinking_budget, want);
     }
+}
+#[test]
+fn messages_prefill() {
+    let mock = Arc::new(MockGenerator::saying(&["1}"]));
+    let body = json!({"max_tokens": 9, "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "{\"a\":"}]});
+    assert_eq!(
+        call(&inkling(&mock, "none", None), "/v1/messages", Some(body)).0,
+        200
+    );
+    assert!(
+        MockTokens
+            .decode(&mock.prompt.lock().unwrap())
+            .ends_with("{\"a\":")
+    );
 }
 /// A `tool_choice` request body with `tools`.
 fn forced(tc: &Value, tools: Value) -> Value {
@@ -327,10 +348,10 @@ fn messages_tool_choice() {
     h.unwrap().join().unwrap();
     let ((st, _), (ss, sse)) = run(&glm53v(&["<tool_call>go\nfree text"], None), &go);
     assert!(st == 500 && ss == 200 && failed(&sse, "\"tool_use\""));
-    let cut = glm53v(
-        &["<tool_call>go\nfree text"],
-        Some(tessera_tasks::api::Finish::Length),
-    );
-    let ((st, got), (_, sse)) = run(&cut, &go);
-    assert!(st == 200 && got["stop_reason"] == "max_tokens" && sse.contains("max_tokens"));
+    let text = "plan</think><tool_call>go</tool_call><tool_call>go\nfree text";
+    let ((st, got), (_, sse)) = run(&glm53v(&[text], Some(Finish::Length)), &go);
+    let c = &got["content"];
+    assert!(st == 200 && c[0]["thinking"] == "plan" && c[1]["name"] == "go" && c[2].is_null());
+    assert!(got["stop_reason"] == "max_tokens" && sse.contains("max_tokens") && hit(&sse));
+    assert!(sse.contains("thinking_delta") && sse.matches("\"tool_use\"").count() == 1);
 }

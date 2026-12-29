@@ -2,6 +2,7 @@
 
 use tessera_attention as _;
 use tessera_cuda_delta as _;
+use tessera_cuda_delta_hh as _;
 use tessera_kernels as _;
 
 use tessera_lower::Backend;
@@ -15,6 +16,6 @@ fn cases_match() {
     }
     check_dir(
         &cases_dir(env!("CARGO_MANIFEST_DIR")),
-        &["conv_span_cuda", "cuda_delta", "cuda_delta_wy", "cuda_ssm"],
+        &["cuda_delta", "cuda_delta_wy", "cuda_ssm"],
     );
 }

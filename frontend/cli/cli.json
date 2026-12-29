@@ -119,6 +119,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -195,6 +203,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -245,6 +257,14 @@
         {
           "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
         },
         {
           "flag": "--bounded-kv",
@@ -416,6 +436,10 @@
         },
         {
           "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--verbs-pair",
           "takes": true
         },
         {
@@ -569,6 +593,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -645,6 +677,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -695,6 +731,14 @@
         {
           "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
         },
         {
           "flag": "--bounded-kv",
@@ -866,6 +910,10 @@
         },
         {
           "flag": "--verbs",
+          "takes": true
+        },
+        {
+          "flag": "--verbs-pair",
           "takes": true
         },
         {
@@ -1105,6 +1153,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -1181,6 +1237,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -1231,6 +1291,14 @@
         {
           "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
         },
         {
           "flag": "--bounded-kv",
@@ -1405,6 +1473,10 @@
           "takes": true
         },
         {
+          "flag": "--verbs-pair",
+          "takes": true
+        },
+        {
           "flag": "--ring",
           "takes": true
         },
@@ -1450,6 +1522,24 @@
         },
         {
           "flag": "--join-timeout",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
+    "steer-dump": {
+      "flags": [
+        {
+          "flag": "--seqs",
+          "takes": true
+        },
+        {
+          "flag": "--out",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
           "takes": true
         }
       ],
@@ -1633,6 +1723,14 @@
           "takes": true
         },
         {
+          "flag": "--no-warm",
+          "takes": false
+        },
+        {
+          "flag": "--warm-buckets",
+          "takes": true
+        },
+        {
           "flag": "--layers",
           "takes": true
         },
@@ -1709,6 +1807,10 @@
           "takes": true
         },
         {
+          "flag": "--clamp-kv",
+          "takes": false
+        },
+        {
           "flag": "--kv-store",
           "takes": true
         },
@@ -1759,6 +1861,14 @@
         {
           "flag": "--guided",
           "takes": false
+        },
+        {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
         },
         {
           "flag": "--bounded-kv",
@@ -1929,6 +2039,10 @@
           "takes": true
         },
         {
+          "flag": "--verbs-pair",
+          "takes": true
+        },
+        {
           "flag": "--ring",
           "takes": true
         },
@@ -1998,6 +2112,14 @@
             {
               "flag": "--guided",
               "takes": false
+            },
+            {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
             },
             {
               "flag": "--bounded-kv",
@@ -2096,6 +2218,14 @@
             {
               "flag": "--guided",
               "takes": false
+            },
+            {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
             },
             {
               "flag": "--bounded-kv",
@@ -2345,6 +2475,14 @@
               "takes": true
             },
             {
+              "flag": "--no-warm",
+              "takes": false
+            },
+            {
+              "flag": "--warm-buckets",
+              "takes": true
+            },
+            {
               "flag": "--layers",
               "takes": true
             },
@@ -2421,6 +2559,10 @@
               "takes": true
             },
             {
+              "flag": "--clamp-kv",
+              "takes": false
+            },
+            {
               "flag": "--kv-store",
               "takes": true
             },
@@ -2471,6 +2613,14 @@
             {
               "flag": "--guided",
               "takes": false
+            },
+            {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
             },
             {
               "flag": "--bounded-kv",
@@ -2642,6 +2792,10 @@
             },
             {
               "flag": "--verbs",
+              "takes": true
+            },
+            {
+              "flag": "--verbs-pair",
               "takes": true
             },
             {
@@ -2902,6 +3056,7 @@
     "cuda",
     "rocm",
     "intel",
+    "ax8860",
     "host"
   ],
   "recipe": {
@@ -2912,6 +3067,7 @@
       "bounded_kv",
       "bounded_kv_bias_scale",
       "bounded_kv_prefix",
+      "clamp_kv",
       "classes",
       "default_reasoning_effort",
       "default_thinking_budget",

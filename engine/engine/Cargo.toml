@@ -25,6 +25,7 @@ tessera-codec-qwen3-asr = { workspace = true }
 tessera-codec-qwen35 = { workspace = true }
 tessera-device = { workspace = true }
 tessera-device-grid = { workspace = true }
+tessera-engine-batch = { workspace = true }
 tessera-engine-comm = { workspace = true }
 tessera-engine-forward = { workspace = true }
 tessera-engine-hooks = { workspace = true }
@@ -43,6 +44,7 @@ tessera-models = { workspace = true }
 tessera-p2p-ce = { workspace = true }
 tessera-run = { workspace = true }
 tessera-speculate = { workspace = true }
+tessera-speculate-flash = { workspace = true }
 tessera-trace = { workspace = true }
 tessera-testkit = { workspace = true }
 mongrelkv = { workspace = true }

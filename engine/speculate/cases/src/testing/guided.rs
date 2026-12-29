@@ -14,7 +14,8 @@ use tessera_engine::{
 use tessera_models::decoder::stepper;
 use tessera_models::shared::Swiglu;
 use tessera_models::{dflash, mla, mtp};
-use tessera_speculate::{BatchDFlash, BatchMtp, MtpSpeculate, Speculate};
+use tessera_speculate::{BatchMtp, MtpSpeculate, Speculate};
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 
@@ -220,12 +221,8 @@ pub fn stateful_guided_dflash() {
     cfg.ple = None;
     cfg.stack.steps = Steps::Masked;
     (cfg.stack.max_seqs, cfg.stack.max_context) = (3, 48);
-    let spec = target_spec(
-        cfg.stack.vocab,
-        cfg.stack.hidden,
-        cfg.stack.layers,
-        cfg.tied,
-    );
+    let st = &cfg.stack;
+    let spec = target_spec(st.vocab, st.hidden, st.layers, cfg.tied);
     let d_cfg = dflash::Config::toy(&spec, 4, 0, 3, 48);
     cfg.stack.taps = d_cfg.tap_layers();
     let (t_graph, d_graph) = (

@@ -47,6 +47,7 @@ pub(crate) const DEC_GSV_SHIFT: u32 = 15;
 pub(crate) const DEC_USU_SHIFT: u32 = 17;
 pub(crate) const DEC_USV_SHIFT: u32 = 19;
 pub(crate) const DEC_DSU_SHIFT: u32 = 21;
+pub(crate) const DEC_GATE_SILU_CLAMP: u32 = 1 << 23;
 pub(crate) const DEC_HAS_SIGNS_OUT: u32 = 1 << 3;
 pub(crate) const DEC_SIGNS_OUT_BF16: u32 = 1 << 4;
 pub(crate) const DEC_DOWN_Y_BF16: u32 = 1 << 5;
@@ -63,6 +64,7 @@ tessera_device::device_module!(
         "moe_decode.kernel",
         MOE_DECODE,
         &[
+            ("moe_decode_k4.cuh", include_str!("moe_decode_k4.cuh")),
             (
                 "moe_decode_common.cuh",
                 include_str!("moe_decode_common.cuh")
@@ -75,6 +77,7 @@ tessera_lower::knob_table! {
     kernel "picked_trellis_decode" as DecodeMoeTune;
     max_rows = 8, knob 1..=U32_MOST;
     max_rows_per_expert = 0, knob 0..=U32_MOST;
+    max_rows_per_expert_f16, knob 0..=U32_MOST, dynamic;
     relu2_max_rows = 8, knob 0..=U32_MOST;
     rpe_cap_rows = 8, knob 0..=U32_MOST;
     grouped = 1, knob 0..=1;
@@ -101,6 +104,8 @@ tessera_lower::knob_table! {
     tma = 0, knob 0..=1;
     reg8 = 0, knob 0..=1;
     reg12 = 0, knob 0..=1;
+    reg_fc1 = 0, knob 0..=2;
+    reg_gu = 0, knob 0..=1;
     reg_down_min_rows = 1, knob 1..=U32_MOST;
     fused_gu_min_rows, knob 1..=U32_MOST, unset;
     fused_gu_min_ctas = 0, knob 0..=U32_MOST;
@@ -120,17 +125,23 @@ tessera_lower::knob_table! {
     wide_min_blocks, knob 1..=16, unset;
     batch_sk_lo = 2720, chip "sm_120";
     batch_sk_hi = 5440, chip "sm_120";
-    max_rows = 32, chip "sm_120";
+    max_rows = U32_MOST as usize, chip "sm_120";
     max_rows_per_expert = 2, chip "sm_120";
     group_min_rows = 2, chip "sm_120";
     fc1_split_k_wide = 4, chip "sm_120";
+    fast_math = 1, chip "sm_120";
     reg8 = 1, chip "sm_120";
     reg12 = 1, chip "sm_120";
+    reg_fc1 = 1, chip "sm_120";
     reg_down_min_rows = 4, chip "sm_120";
     reg_down_min_blocks = 5, chip "sm_120";
     fused_gu_books = 1, chip "sm_120";
     fused_gu_min_rows = 16, chip "sm_120";
     fused_gu_min_ctas = 1100, chip "sm_120";
+    gu_par = 1, chip "sm_120";
+    down_par = 1, chip "sm_120";
+    fc1_par = 1, chip "sm_120";
+    wide_par = 1, chip "sm_120";
     max_rows = U32_MOST as usize, chip "sm_121";
     relu2_max_rows = 0, chip "sm_121";
     max_rows_per_expert = 2, chip "sm_121";
@@ -141,7 +152,7 @@ tessera_lower::knob_table! {
     wide_min_blocks = 2, chip "sm_121";
     q7x_smem = 1, chip "sm_121";
     fast_math = 1, chip "sm_121";
-    fused_gu_books = 16, chip "sm_121";
+    fused_gu_books = 2, chip "sm_121";
     fused_gu_min_rows = 2, chip "sm_121";
     fused_gu_min_ctas = 1500, chip "sm_121";
     gu_par = 1, chip "sm_121";
@@ -149,8 +160,11 @@ tessera_lower::knob_table! {
     fc1_par = 1, chip "sm_121";
     wide_par = 1, chip "sm_121";
     tma = 1, chip "sm_121";
-    batch_sk_lo = 192, chip "sm_121";
-    batch_sk_hi = 640, chip "sm_121";
+    reg8 = 1, chip "sm_121";
+    reg_fc1 = 1, chip "sm_121";
+    reg_down_min_blocks = 5, chip "sm_121";
+    batch_sk_lo = 144, chip "sm_121";
+    batch_sk_hi = 1200, chip "sm_121";
 }
 /// Decode kernel defines that knobs set.
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +187,19 @@ pub(crate) struct DecKnobs {
     pub(crate) tma: bool,
     pub(crate) reg8: bool,
     pub(crate) reg12: bool,
+    pub(crate) reg_fc1: usize,
+    pub(crate) reg_gu: bool,
     pub(crate) fused_gu_all: bool,
+}
+fn reg_fc1_ok(p: Pick, mode: usize) -> bool {
+    mode != 0
+        && !p.k2_gen
+        && p.book != 6
+        && match p.k2 {
+            None => p.book == 3 || (mode >= 2 && matches!(p.book, 1..=4)),
+            Some(4 | 6 | 8) => mode >= 2,
+            _ => false,
+        }
 }
 impl DecKnobs {
     pub(crate) fn read(tune: &DecodeMoeTune<'_>) -> Self {
@@ -196,6 +222,8 @@ impl DecKnobs {
             tma: tune.tma() != 0,
             reg8: tune.reg8() != 0,
             reg12: tune.reg12() != 0,
+            reg_fc1: tune.reg_fc1(),
+            reg_gu: tune.reg_gu() != 0,
             fused_gu_all: tune.fused_gu_books() != 0,
         }
     }
@@ -208,11 +236,16 @@ impl DecKnobs {
         if let Some(c) = self.chunks[0] {
             return c;
         }
-        if self.eff_tma(1, p) && dec_smem_for(wt, 4, true, false)[0] > 32 * 1024 {
-            2
-        } else {
-            4
+        if self.eff_tma(1, p) {
+            let sm4 = dec_smem_for(wt, 4, true, false)[0];
+            if sm4 > 32 * 1024 {
+                return 2;
+            }
+            if p.k2 == Some(8) && sm4 > 24 * 1024 {
+                return 3;
+            }
         }
+        4
     }
     /// Whether `p` uses the `K2 == 8` register-direct down path.
     pub(crate) fn eff_reg8(self, kind: usize, p: Pick) -> bool {
@@ -222,9 +255,20 @@ impl DecKnobs {
     pub(crate) fn eff_reg12(self, kind: usize, p: Pick) -> bool {
         self.reg12 && kind == 2 && p.k2 == Some(12) && p.book == 5
     }
+    /// Register-direct weight decode in dec_fc1.
+    pub(crate) fn eff_reg_fc1(self, kind: usize, p: Pick) -> bool {
+        kind == 1 && reg_fc1_ok(p, self.reg_fc1)
+    }
+    /// Whether `p` uses warp-register-direct K2=8 weights in fused GU decode.
+    pub(crate) fn eff_reg_gu(self, kind: usize, p: Pick) -> bool {
+        self.reg_gu && kind == 4 && p.k2 == Some(8) && p.book != 6
+    }
     /// Whether `p` uses any warp-register-direct weight path as `kind`.
     pub(crate) fn eff_reg(self, kind: usize, p: Pick) -> bool {
-        self.eff_reg8(kind, p) || self.eff_reg12(kind, p)
+        self.eff_reg8(kind, p)
+            || self.eff_reg12(kind, p)
+            || self.eff_reg_fc1(kind, p)
+            || self.eff_reg_gu(kind, p)
     }
     /// Whether `p` uses 1D TMA async weight staging as `kind`.
     pub(crate) fn eff_tma(self, kind: usize, p: Pick) -> bool {
@@ -253,10 +297,13 @@ impl DecKnobs {
             };
             return (def, self.fc1_gu_blk);
         }
+        if self.eff_reg_fc1(kind, p) {
+            return ("DEC_FC1_K3_BLK", self.fc1_k3_blk);
+        }
         if self.eff_reg(kind, p) {
             return ("DEC_REG_DOWN_BLK", self.reg_down_blk.or(self.k3_blk));
         }
-        let wide = p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
+        let wide = !self.eff_tma(kind, p) && p.k2.is_some_and(|k2| k2 >= 6 && k2.is_multiple_of(2));
         let wide_or = |v: Option<usize>| v.or(self.wide_blk.filter(|_| wide));
         match (kind == 1, p.book, p.k2) {
             _ if p.k2_gen => ("DEC_GEN_BLK", self.gen_blk),
@@ -268,7 +315,7 @@ impl DecKnobs {
             }
             (_, 2, None) => ("DEC_PMCGX_BLK", self.pmcgx_blk),
             (true, _, Some(_)) => ("DEC_FC1_K3_BLK", wide_or(self.fc1_k3_blk)),
-            (_, 4 | 6, None) if kind == 2 => ("DEC_K3_BLK", wide_or(self.k3_blk)),
+            (_, 3 | 4 | 6, None) if kind == 2 => ("DEC_K3_BLK", wide_or(self.k3_blk)),
             (_, _, None) => ("DEC_PMUL1X_BLK", self.pmcgx_blk),
             (false, _, Some(_)) => ("DEC_K3_BLK", wide_or(self.k3_blk)),
         }
@@ -300,6 +347,12 @@ impl DecKnobs {
         }
         if self.eff_reg12(kind, p) {
             defs.push(("DEC_REG12", 1));
+        }
+        if self.eff_reg_fc1(kind, p) {
+            defs.push(("DEC_REG_FC1", 1));
+        }
+        if self.eff_reg_gu(kind, p) {
+            defs.push(("DEC_REG_GU", 1));
         }
         if self.eff_tma(kind, p) {
             defs.push(("DEC_TMA", 1));
@@ -409,7 +462,7 @@ macro_rules! dec_fast {
     };
 }
 type DecFast = ((u32, u32), [&'static str; 3], [usize; 3]);
-const DEC_FAST: [DecFast; 24] = dec_fast![
+const DEC_FAST: [DecFast; 25] = dec_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -420,6 +473,7 @@ const DEC_FAST: [DecFast; 24] = dec_fast![
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
     (3, 4, "k2_pmul1x_f16", 1024),
+    (3, 5, "k2p5_pmul1x_f16", 1280),
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),
@@ -441,10 +495,11 @@ const DEC_WIDE_GEN: [[&str; 3]; 3] = [
     dec_names!("k6_gen"),
 ];
 /// Fallback entries with the one book each runs.
-const DEC_FALLBACK: [(u32, [&str; 3]); 6] = [
+const DEC_FALLBACK: [(u32, [&str; 3]); 7] = [
     (0, dec_names!("k2_gen")),
     (1, dec_names!("mul1")),
     (2, dec_names!("pmcgx")),
+    (3, dec_names!("pmul1x_f16")),
     (4, dec_names!("pmul1x")),
     (6, dec_names!("q7x")),
     (0, dec_names!("gen")),
@@ -463,14 +518,20 @@ pub(crate) fn dec_pick(slot: usize, codes: &[(u32, u32)]) -> Pick {
         return Pick::k2_gen(DEC_WIDE_GEN[idx][slot], dec_smem(wt)[slot]);
     }
     let smem = dec_smem(2048)[slot];
+    if codes
+        .iter()
+        .all(|&(k2, book)| book == 3 && matches!(k2, 0 | 4 | 6 | 8))
+    {
+        return Pick::new(DEC_FALLBACK[3].1[slot], smem, 3, None);
+    }
     if codes.iter().any(|&(k2, book)| is_k2_form(k2, book)) {
         return Pick::k2_gen(DEC_FALLBACK[0].1[slot], smem);
     }
     let one_book = |f: &(u32, _)| codes.iter().all(|&(_, b)| b == f.0);
-    let idx = DEC_FALLBACK[1..5]
+    let idx = DEC_FALLBACK[1..6]
         .iter()
         .position(one_book)
-        .map_or(5, |i| i + 1);
+        .map_or(6, |i| i + 1);
     let (book, names) = DEC_FALLBACK[idx];
     Pick::new(names[slot], smem, book, None)
 }
@@ -526,7 +587,7 @@ macro_rules! dec_gu_fast {
         [$((($book, $k2), concat!("dec_fc1_gu_", $tag, "_v3"), (2048 + 2 * $wt) * 4)),*]
     };
 }
-const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
+const DEC_GU_FAST: [((u32, u32), &str, usize); 23] = dec_gu_fast![
     (0, 4, "k2_mcg", 1024),
     (0, 6, "k3_mcg", 1536),
     (0, 8, "k4_mcg", 2048),
@@ -537,6 +598,7 @@ const DEC_GU_FAST: [((u32, u32), &str, usize); 22] = dec_gu_fast![
     (2, 8, "k4_pmcgx", 2048),
     (3, 3, "k1p5_pmul1x_f16", 768),
     (3, 4, "k2_pmul1x_f16", 1024),
+    (3, 5, "k2p5_pmul1x_f16", 1280),
     (3, 6, "k3_pmul1x_f16", 1536),
     (3, 8, "k4_pmul1x_f16", 2048),
     (3, 9, "k4p5_pmul1x_f16", 2304),

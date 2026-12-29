@@ -16,6 +16,9 @@ mod paged;
 mod release;
 #[cfg(test)]
 mod release_test;
+mod rows;
+#[cfg(test)]
+mod rows_test;
 mod shard;
 #[cfg(test)]
 mod shard_test;
@@ -23,7 +26,7 @@ mod shard_test;
 mod testing;
 
 pub use experts::Manifest;
-pub use overlay::{HEADERS_DIR, is_headers, verify_sha256, vocab_file};
+pub use overlay::{HEADERS_DIR, is_headers, match_sha256, verify_sha256, vocab_file};
 pub use pack::{open_width, open_with_vocab, overlay_dense};
 pub use release::{Release, manifest_ple, open_manifest, open_manifest_vocab, open_with};
 pub use tessera_checkpoint::is_exlr8_release as is_release;

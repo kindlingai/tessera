@@ -25,6 +25,7 @@ pub(crate) mod sprite;
 pub(crate) mod transcribe;
 pub(crate) mod tune;
 pub(crate) mod video;
+pub(crate) mod warm;
 
 #[cfg(test)]
 mod draft_test;
@@ -312,7 +313,8 @@ impl<'a> Load<'a> {
             Ok(m) if m.is_file() => m.len(),
             _ => {
                 let files = std::fs::read_dir(&self.options.model).into_iter().flatten();
-                let sizes = files.filter_map(|f| f.ok()?.metadata().ok());
+                // Sizes follow links into a Hugging Face snapshot's blobs.
+                let sizes = files.filter_map(|f| std::fs::metadata(f.ok()?.path()).ok());
                 sizes.filter(|m| m.is_file()).map(|m| m.len()).sum()
             }
         };
@@ -346,6 +348,7 @@ impl<'a> Load<'a> {
         let mut model = Model {
             default_effort: self.options.default_effort.clone(),
             default_thinking_budget: self.options.default_thinking_budget,
+            steering: self.options.steering.get().cloned().unwrap_or_default(),
             default_sampling: self.sampling,
             slots: Some(self.options.slots),
             kv_cache_tokens: self.options.kv_cache_tokens,
@@ -577,7 +580,7 @@ pub(crate) fn pick(options: &Options) -> Result<&'static Entry, String> {
 
 pub(crate) use generate::lowering;
 #[cfg(test)]
-pub(crate) use generate::{spec_warm_rows, warm_prefill_rows};
+pub(crate) use generate::spec_warm_rows;
 #[cfg(test)]
 pub(crate) use mtp::mtp_warm_rows;
 
@@ -630,6 +633,9 @@ pub(super) fn forward_lower(load: &Load) -> tessera_images::flow::Lower {
 
 /// Validates task-specific flag rules before opening an entry.
 pub(crate) fn hooks(options: &Options, entry: &Entry) -> Result<(), String> {
+    if options.steers() && entry.task != "generate" {
+        return Err("steering requires a text generation target".into());
+    }
     let takes = entry.flags.iter().any(|f| f.name == "--script");
     if options.given.contains_key("--script") && !takes {
         return Err(format!(
@@ -699,6 +705,44 @@ pub(super) fn headed_draft_recipe(
         recipe.pins = recipe.pins.pin("head", want);
     }
     recipe
+}
+
+/// Applies shortlist knob overrides for drafters.
+pub(super) fn apply_draft_overrides(o: &Options, config: &mut tessera_bundle::Overrides) {
+    let dk = |name| {
+        o.draft_shapes
+            .get("dspark_shortlist", name)
+            .or_else(|| o.draft_lower.as_ref()?.shape.get("dspark_shortlist", name))
+            .or_else(|| o.knobs().get("dspark_shortlist", name))
+    };
+    if let Some(w) = dk("width") {
+        config.set("config.json", "dspark_markov_shortlist", (w as u64).into());
+    }
+    if let Some(s) = dk("shift") {
+        config.set("config.json", "dspark_markov_shift", (s != 0).into());
+    }
+}
+
+/// Repacks drafter 3D `mxfp4` weights to `mxfp4p` when requested.
+pub(super) fn repack_draft_mxfp4p(
+    load: &Load,
+    graph: &tessera_engine::Graph,
+    weights: tessera_bundle::Weights,
+    pins: tessera_engine::Pins,
+) -> Result<(tessera_bundle::Weights, tessera_engine::Pins), String> {
+    if !load
+        .given("--weight-dtype")
+        .is_some_and(|w| w.split(',').any(|p| p.trim() == "mxfp4p"))
+    {
+        return Ok((weights, pins));
+    }
+    let r = &load.options.ranks;
+    let parts = match (r.alone(), r.parts()) {
+        (true, _) => tessera_engine::Parts::even(1),
+        (false, []) => tessera_engine::Parts::even(r.count()),
+        (false, p) => tessera_engine::Parts(p.to_vec()),
+    };
+    tessera_bundle::repack_mxfp4p(graph, weights, pins, &parts, r.moe()).map_err(|e| e.to_string())
 }
 
 /// Applies overlays, then repacks target weights for dtype overrides.

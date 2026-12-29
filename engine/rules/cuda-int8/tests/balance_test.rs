@@ -1,6 +1,7 @@
 //! CUDA tier selection and parity checks for `cuda_balance_ids`.
 
 use tessera_cuda_int8 as _;
+use tessera_cuda_mx4 as _;
 use tessera_gpukit::platform::Platform;
 use tessera_graph::{Dim, DimName, EntryKind, Graph, Node, NodeId, Op, Placement, Role, Select};
 use tessera_interp::Tensor;
@@ -46,7 +47,13 @@ fn balance_picks_cuda_tiers() {
     ] {
         let p = lower(&g, 0, &[(DimName::Rows, rows)], &dev).unwrap();
         assert!(p.steps.iter().any(|s| s.rule == "cuda_balance_ids"));
-        assert!(p.steps.iter().any(|s| s.kernel.name() == want));
+        let st = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == want)
+            .expect("balance step");
+        assert!(st.kernel.load_key().is_some());
+        assert!(st.kernel.load(0).unwrap().trip.fresh > 0.0);
     }
 }
 

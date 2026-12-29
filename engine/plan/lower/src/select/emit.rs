@@ -4,7 +4,7 @@ use crate::Error;
 use crate::Unsupported;
 use crate::form::{self, Load};
 use crate::kept;
-use crate::kernels::{Move, Narrow, Scatter, SwaBounds, SwaCopy, Widen};
+use crate::kernels::{Map, Move, Narrow, Scatter, SwaBounds, SwaCopy, Widen};
 use crate::rule::Draft;
 use crate::select::cover::{EDGE, graph_site};
 use crate::select::{Home, Op, Selected, Val, Value};
@@ -103,17 +103,8 @@ impl<'a> Emit<'a> {
     ) -> Val {
         let val = self.out.values[v.0 as usize];
         let write = self.value(val.len, Home::Temp, zone, form, (val.dims, val.shape));
-        self.out.ops.push(Op {
-            kernel,
-            rule,
-            site: None,
-            reads: vec![v],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
-        });
+        let op = plain(kernel, rule, None, vec![v], write, zone);
+        self.out.ops.push(op);
         write
     }
 
@@ -167,9 +158,26 @@ impl<'a> Emit<'a> {
 
     /// `v` converted to `want` if its form differs.
     pub(crate) fn as_form(&mut self, v: Val, want: &'static dyn Load) -> Val {
-        let have = self.out.values[v.0 as usize].form;
+        let val = self.out.values[v.0 as usize];
+        let have = val.form;
         if have.name() == want.name() {
             return v;
+        }
+        if have.narrow()
+            && want.narrow()
+            && form::plain(have).name() == have.name()
+            && form::writable(want).name() == want.name()
+        {
+            let cache = !matches!(val.home, Home::Kept { .. });
+            if cache && let Some(&cast) = self.narrowed.get(&(v, want.name())) {
+                return cast;
+            }
+            let kernel = KernelRef::new(Map::copy_for(val.len, have, want));
+            let write = self.unary(v, val.zone, want, kernel, "cast");
+            if cache {
+                self.narrowed.insert((v, want.name()), write);
+            }
+            return write;
         }
         let wide = self.widen_val(v);
         match want.narrow() {
@@ -277,7 +285,7 @@ impl<'a> Emit<'a> {
         }
         let screen_base = (index & QSA_SCREEN_TAG != 0).then_some(index & !QSA_SCREEN_TAG);
         let lookup = screen_base.unwrap_or(index);
-        let (len, room, info, form, packed) = match tree.persist_kept_layout(lookup) {
+        let (len, room, info, form, packed, max_pg) = match tree.persist_kept_layout(lookup) {
             Some((t, layout, context)) => {
                 let node = tree.node(t);
                 let (all, kept_form) = if let Some(bk) = screen_base {
@@ -285,19 +293,11 @@ impl<'a> Emit<'a> {
                     sh.truncate(2);
                     sh.push(25);
                     (sh, form::U8_FORM)
+                } else if tree.kept_state(t) {
+                    let sh = tree.fixed_kept(lookup).ok_or(Unsupported::KeptRows)?;
+                    (sh, tree.kept_row_form(lookup))
                 } else {
-                    match &node.term {
-                        crate::Term::Op(
-                            tessera_graph::Op::GroupIndex(_)
-                            | tessera_graph::Op::Qsa(_)
-                            | tessera_graph::Op::Compact(_)
-                            | tessera_graph::Op::CacheComp(_),
-                        ) => {
-                            let sh = tree.fixed_kept(lookup).ok_or(Unsupported::KeptRows)?;
-                            (sh, tree.kept_row_form(lookup))
-                        }
-                        _ => (node.shape.clone(), node.form),
-                    }
+                    (node.shape.clone(), node.form)
                 };
                 let width: usize = all[2..].iter().product();
                 let sparse = tree.is_sparse_kept(lookup);
@@ -314,7 +314,7 @@ impl<'a> Emit<'a> {
                     context
                 };
                 let alloc = split.is_none().then_some(tree.kept_alloc_rows).flatten();
-                let (rows, pool_pages) = match layout.page() {
+                let (rows, pool_pages, max_pg) = match layout.page() {
                     Some(page) => {
                         let max_pages = match cap {
                             Some(cap) => cap.max(min_rows).div_ceil(page),
@@ -322,9 +322,10 @@ impl<'a> Emit<'a> {
                         };
                         let pages =
                             alloc.map_or(max_pages, |a| a.max(page).div_ceil(page).min(max_pages));
-                        (pages * page, pages)
+                        let dyn_max = usize::from(alloc.is_some() && context > 1) * max_pages;
+                        (pages * page, pages, dyn_max)
                     }
-                    None => (layout.rows(all[0], context), 0),
+                    None => (layout.rows(all[0], context), 0, 0),
                 };
                 let room = rows * width;
                 let entries = kept::entries(layout, all[0], context);
@@ -349,9 +350,9 @@ impl<'a> Emit<'a> {
                     page_rows,
                     interleaved,
                     sparse,
-                    replicated: tree.kept_replicated(index),
+                    replicated: tree.kept_replicated(lookup),
                 };
-                (len, room, info, kept_form, pack_shape(&all, len))
+                (len, room, info, kept_form, pack_shape(&all, len), max_pg)
             }
             None => {
                 let all = tree.fixed_kept(index).ok_or(Unsupported::KeptRows)?;
@@ -367,10 +368,16 @@ impl<'a> Emit<'a> {
                     sparse: false,
                     replicated: tree.kept_replicated(index),
                 };
-                (len, len, info, form::F32_FORM, pack_shape(&all, len))
+                (len, len, info, form::F32_FORM, pack_shape(&all, len), 0)
             }
         };
-        let val = self.value(len, Home::Kept { index, room, info }, EDGE, form, packed);
+        let home = Home::Kept {
+            index,
+            room,
+            info,
+            pool_max_pages: max_pg,
+        };
+        let val = self.value(len, home, EDGE, form, packed);
         self.kept.insert(index, val);
         Ok(val)
     }
@@ -395,20 +402,13 @@ impl<'a> Emit<'a> {
             form::U32_FORM,
             pack_shape(&[slot_count, 2], len),
         );
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(SwaBounds {
-                rows,
-                slots: slot_count,
-            }),
-            rule: "swa_bounds",
-            site: None,
-            reads: vec![slots, positions],
-            write,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone,
+        let kernel = KernelRef::new(SwaBounds {
+            rows,
+            slots: slot_count,
         });
+        let reads = vec![slots, positions];
+        let op = plain(kernel, "swa_bounds", None, reads, write, zone);
+        self.out.ops.push(op);
         self.swa_bounds
             .insert((slots, positions, zone, slot_count), write);
         write
@@ -459,17 +459,11 @@ impl<'a> Emit<'a> {
                 row_bytes,
                 form,
             };
-            self.out.ops.push(Op {
-                kernel: KernelRef::new(load),
-                rule: tessera_steps::SWA_LOAD_RULE,
-                site: Some(graph_site(tree, self.labels, app)),
-                reads: vec![persist, bounds],
-                write: work,
-                also: Vec::new(),
-                counters: 0,
-                covers: Vec::new(),
-                zone,
-            });
+            let site = Some(graph_site(tree, self.labels, app));
+            let rule = tessera_steps::SWA_LOAD_RULE;
+            let reads = vec![persist, bounds];
+            let op = plain(KernelRef::new(load), rule, site, reads, work, zone);
+            self.out.ops.push(op);
         }
         Ok(SwaCommit {
             app,
@@ -495,17 +489,10 @@ impl<'a> Emit<'a> {
             row_bytes: c.row_bytes,
             form: c.form,
         };
-        self.out.ops.push(Op {
-            kernel: KernelRef::new(save),
-            rule: tessera_steps::SWA_SAVE_RULE,
-            site: Some(graph_site(tree, self.labels, c.app)),
-            reads: vec![c.work, c.bounds],
-            write: c.persist,
-            also: Vec::new(),
-            counters: 0,
-            covers: Vec::new(),
-            zone: c.zone,
-        });
+        let site = Some(graph_site(tree, self.labels, c.app));
+        let (rule, reads) = (tessera_steps::SWA_SAVE_RULE, vec![c.work, c.bounds]);
+        let op = plain(KernelRef::new(save), rule, site, reads, c.persist, c.zone);
+        self.out.ops.push(op);
     }
 
     /// Resolves the write target for `Op::Append(index)`, staging if needed.
@@ -548,20 +535,37 @@ impl<'a> Emit<'a> {
         };
         let kernel = Scatter::at(tree, t, index).ok_or(Unsupported::KeptRows)?;
         let rows = self.widen(rows, 0, &kernel);
+        let site = Some(graph_site(tree, self.labels, t));
+        let reads = vec![rows, slots, positions];
         self.out.ops.push(Op {
-            kernel: KernelRef::new(kernel),
-            rule: "append",
-            site: Some(graph_site(tree, self.labels, t)),
-            reads: vec![rows, slots, positions],
-            write,
-            also: Vec::new(),
-            counters: 0,
             covers: vec![tree.node(t).from],
-            zone: EDGE,
+            ..plain(KernelRef::new(kernel), "append", site, reads, write, EDGE)
         });
         if let Some(c) = commit {
             self.swa_finish(tree, c);
         }
         Ok(write)
+    }
+}
+
+/// An op with no extra outputs, counters or covered nodes.
+fn plain(
+    kernel: KernelRef,
+    rule: &'static str,
+    site: Option<String>,
+    reads: Vec<Val>,
+    write: Val,
+    zone: u32,
+) -> Op {
+    Op {
+        kernel,
+        rule,
+        site,
+        reads,
+        write,
+        also: Vec::new(),
+        counters: 0,
+        covers: Vec::new(),
+        zone,
     }
 }

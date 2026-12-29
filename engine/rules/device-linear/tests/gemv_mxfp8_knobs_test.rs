@@ -1,7 +1,4 @@
 //! Lowering and CUDA parity tests for fast_gemv_mxfp8 tunable decode knobs.
-mod common;
-use common::{cases, cuda_bf16, cuda_platform as live_cuda, device_run};
-use common::{fixed_meta, packed_weight, parity, tuned};
 use tessera_device_linear as _;
 use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::Rows;
@@ -11,7 +8,10 @@ use tessera_kernels as _;
 use tessera_linear as _;
 use tessera_lower::form::{BF16_FORM, Load as Stored, named};
 use tessera_lower::{Device, Pins, Plan, Platform, Settings, Shape, Weight, lower};
-use tessera_rule_cases::testing::cuda::cuda_plat;
+use tessera_rule_cases::cases;
+use tessera_rule_cases::testing::cuda::{cuda_plat, cuda_runner, pack_wt as packed_weight};
+use tessera_rule_cases::testing::dense::{cuda_bf16, device_run, fixed_meta, parity};
+use tessera_rule_cases::testing::tuned;
 use tessera_run::overrides::{Overrides, Pending, entry as override_entry};
 use tessera_testkit::graphs::{linear, with_bf16_x, with_stage};
 use tessera_testkit::{Noise, max_abs_diff, x_pair, x_pair_of};
@@ -39,18 +39,34 @@ fn mxfp8_knobs_lower() {
     let grid = |a, t| Some(Shape::grid((a, 1), t));
     let p_def = gemv_step(&g_wide, &dev, "tessera_gemv_mxfp8", grid(3072 / 8, 256));
     let no_def = |n| !p_def.contains(&format!("GEMV_MXFP8_{n}"));
-    assert!(no_def("WARPS") && no_def("PREFETCH") && no_def("UNROLL"));
+    assert!(
+        no_def("WARPS")
+            && no_def("PREFETCH")
+            && no_def("UNROLL")
+            && no_def("DIRECT_X")
+            && no_def("L2_PF")
+    );
     assert!(p_def.contains("#define GEMV_MXFP8_LOAD 1"));
-    let sp = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 load_hint=1 unroll=4";
+    let sp = "warps=4 narrow_max_n=1024 narrow_warps=2 prefetch=0 direct_x=1 l2_prefetch=2 load_hint=1 unroll=4";
     for s in sp.split(' ').chain(["min_blocks=4"]) {
         dev.knobs.parse(&format!("fast_gemv_mxfp8:{s}")).unwrap();
     }
     let w4 = "tessera_gemv_mxfp8_w4_f32_f32";
     let w2 = "tessera_gemv_mxfp8_w2_f32_f32";
     let pw = gemv_step(&g_wide, &dev, w4, grid(3072 / 4, 128));
-    for kv in ["WARPS 4", "PREFETCH 0", "LOAD 1", "UNROLL 4", "BLK 4"] {
+    for kv in [
+        "WARPS 4",
+        "PREFETCH 0",
+        "DIRECT_X 1",
+        "L2_PF 2",
+        "LOAD 1",
+        "UNROLL 4",
+        "BLK 4",
+    ] {
         assert!(pw.contains(&format!("#define GEMV_MXFP8_{kv}")));
     }
+    let st_dx = &lower(&g_wide, 0, &[(Rows, 1)], &dev).unwrap().steps[0];
+    assert_eq!(st_dx.kernel.needs().group_bytes, 4 * 268 * 4);
     let gn = linear(&[Dim::bounded(Rows, 64)], 2304, 384);
     assert!(gemv_step(&gn, &dev, w2, grid(384 / 2, 64)).contains("#define GEMV_MXFP8_WARPS 2"));
     let mut dev8 = mxfp8_dev(cuda_platform());
@@ -85,7 +101,7 @@ fn plan_of(
     let p = Pins::default().pin("w", form);
     let p = if yb { p.outputs(BF16_FORM) } else { p };
     let d = Device::default().on(plat.clone()).pinned(p);
-    let d = tuned(if favor { d.favoring("fast_gemv") } else { d }, knobs);
+    let d = tuned(&if favor { d.favoring("fast_gemv") } else { d }, knobs);
     let base = linear(&[Dim::bounded(Rows, 64)], k, n);
     let (mut ref_g, mut g) = (base.clone(), if xb { with_bf16_x(base) } else { base });
     if epi {
@@ -97,10 +113,8 @@ fn plan_of(
 #[test]
 fn gemv_override_abi_isolation() {
     let plat = cuda_platform();
-    let root = tessera_testkit::scratch(&format!("gemv-abi-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    let ov: Overrides<String> = Overrides::new(root.clone(), Backend::Cuda);
+    let root = tessera_testkit::Scratch::new("gemv-abi");
+    let ov: Overrides<String> = Overrides::new(root.to_path_buf(), Backend::Cuda);
     let okey = |p: &Plan| override_entry(&p.steps[0].kernel.source()).to_owned();
     let scan = |k: &str| {
         matches!(
@@ -140,7 +154,6 @@ fn gemv_override_abi_isolation() {
         assert_eq!(key, format!("tessera_gemv_int4_k256_w{w}_{tag}"));
         assert!(ov.path(&key) != p0 && ov.path(&key) != p1 && scan(&key) == (w == 8 && !xb && !yb));
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 fn check_parity(
     (set, plat): (&Settings, &Platform),
@@ -156,10 +169,7 @@ fn check_parity(
         (k, n, m, xb, yb, false, !knobs.is_empty()),
     );
     let nm = plan.steps[0].kernel.name();
-    let ent = match plan.steps[0].kernel.source() {
-        tessera_lower::Source::Fixed { entry, .. } => entry.to_owned(),
-        _ => String::new(),
-    };
+    let ent = plan.steps[0].kernel.source().entry().to_owned();
     let w = packed_weight(form, vec![n as usize, k as usize], rng);
     let x = x_pair(m as usize, k as usize, xb, rng);
     let (cos, diff) = parity(set, plan, &base, &[w], &[x], yb);
@@ -253,7 +263,7 @@ fn int4_warps_parity() {
         let (_, p) = plan_of(&plat, int4, &w4, (k, 256, 1, false, false, false, true));
         assert_eq!(p.steps[0].kernel.name(), "fast_gemv_int4_g32");
     }
-    let Some((set, gpu)) = live_cuda() else {
+    let Some((set, gpu)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0x1474_0A19);
@@ -300,7 +310,7 @@ fn int4_warps_parity() {
 }
 #[test]
 fn rocmfpx_cuda_parity() {
-    let Some((set, plat)) = live_cuda() else {
+    let Some((set, plat)) = cuda_runner() else {
         return;
     };
     let mut rng = Noise(0x524F_434D);

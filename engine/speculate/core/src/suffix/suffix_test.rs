@@ -107,6 +107,15 @@ fn suffix_dflash_modes() {
     assert!(drafts.len() > 6, "stitched len={}", drafts.len());
     assert_eq!(&drafts[6..9], &[22, 23, 24]);
     assert_eq!(st.observe(drafts.len(), drafts.len()), (6, 6));
+    let ad = SpecLen::adaptive(7, CostModel::dflash()).with_conf_prior();
+    let mut d: Vec<u32> = (16..23).collect();
+    let m = crate::adaptive::BatchAdaptive::new(7, (20.0, 5.0, 12.0), Some((512, 16)));
+    let fl = crate::adaptive::BatchAdaptive::new(7, (40.0, 0.25, 12.0), None);
+    let h = (&hist[..], &[][..]);
+    let lo = (&ad, Some(&[-0.25f32; 7][..]), 15);
+    let hi = (&ad, Some(&[-0.02f32; 7][..]), 15);
+    assert!(st.stitch_batch(h, &mut d, lo, (&m, 64, 28.0)).is_none());
+    assert!(st.stitch_batch(h, &mut d, hi, (&fl, 48, 20.0)).is_some());
 }
 
 fn counter_val(name: &str) -> u64 {
@@ -289,4 +298,28 @@ fn sam_long_min_len() {
     h2.push(217);
     let rec = st2.peek_bypass(&h2, &[], &flat, 15).expect("6-miss rec");
     assert!(rec.len() >= 2 && rec[..2] == [218, 219]);
+}
+
+#[test]
+fn mtp_policy_wide_codec() {
+    use super::{DEFAULT_WIDE_CONF, MtpPolicy};
+    use tessera_engine_comm::{Reader, Writer};
+
+    for wc in [0usize, 25, DEFAULT_WIDE_CONF, 100] {
+        let pol = MtpPolicy {
+            spec: SpecLen::fixed(4),
+            suffix: SuffixCfg::default(),
+            draft_off: wc == 0,
+            residual: wc != 25,
+            wide_conf: wc,
+        };
+        let mut w = Writer(Vec::new());
+        pol.encode(&mut w);
+        assert_eq!(MtpPolicy::decode(&mut Reader(&w.0)), Some(pol));
+    }
+    let mut bad = Writer(Vec::new());
+    SpecLen::fixed(4).encode(&mut bad);
+    SuffixCfg::default().encode(&mut bad);
+    bad.u32(4u32 | (101u32 << 8));
+    assert_eq!(MtpPolicy::decode(&mut Reader(&bad.0)), None);
 }

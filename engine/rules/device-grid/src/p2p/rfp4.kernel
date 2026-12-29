@@ -1,6 +1,24 @@
-// Optional FP4 E2M1 and FWHT-16 wire codec.
+// Optional low-bit wire codecs (E2M1, RFP4, LM4, LM6).
 
 #ifdef P2P_FP4_WIRE
+
+#if P2P_FP4_WIRE == 4
+
+using Fp8Blk = p2p_fp4::Lm6Blk;
+
+TESSERA_FN Fp8Blk pack_fp8_blk(float4 v0, float4 v1, float4 v2, float4 v3) {
+    return p2p_fp4::pack_lm6(v0, v1, v2, v3);
+}
+
+TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, float4& v3) {
+    p2p_fp4::unpack_lm6(blk, v0, v1, v2, v3);
+}
+
+#define FP8_CHUNK_BYTES ((ulong)896)
+#define FP8_HI_OFF ((ulong)512)
+#define FP8_SCALE_OFF ((ulong)768)
+
+#else
 
 using Fp8Blk = p2p_fp4::Blk;
 
@@ -12,41 +30,65 @@ TESSERA_FN void unpack_fp8_blk(Fp8Blk blk, float4& v0, float4& v1, float4& v2, f
     p2p_fp4::unpack_blk<P2P_FP4_WIRE>(blk, v0, v1, v2, v3);
 }
 
-TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
-    unpack_fp8_blk(blk, *v0, *v1, *v2, *v3);
-}
-
-TESSERA_FN void round_fp8_ptr(float4* v0, float4* v1, float4* v2, float4* v3) {
-    unpack_fp8_blk(pack_fp8_blk(*v0, *v1, *v2, *v3), *v0, *v1, *v2, *v3);
-}
-
 #define FP8_CHUNK_BYTES ((ulong)640)
 #define FP8_SCALE_OFF ((ulong)512)
+
+#endif
 
 P2P_FN Fp8Blk load_fp8_blk(ulong slot_ptr, uint b) {
     ulong p = slot_ptr + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
     uint i = b & 63u;
+#if P2P_FP4_WIRE == 4
+    return {load_fresh_u2_at(p, i),
+            prim::load_fresh(reinterpret_cast<const u32*>(p + FP8_HI_OFF) + i),
+            load_u16_at(p + FP8_SCALE_OFF, i)};
+#else
     return {load_fresh_u2_at(p, i), load_u16_at(p + FP8_SCALE_OFF, i)};
+#endif
 }
 
 P2P_FN void store_fp8_blk(ulong remote, uint b, Fp8Blk blk) {
     ulong p = remote + ((ulong)(b >> 6) * FP8_CHUNK_BYTES);
     uint i = b & 63u;
+#if P2P_FP4_WIRE == 4
+    store_u2_at(p, i, blk.lo);
+    reinterpret_cast<u32*>(p + FP8_HI_OFF)[i] = blk.hi;
+#else
     store_u2_at(p, i, blk.q);
+#endif
     store_u16_at(p + FP8_SCALE_OFF, i, blk.s);
 }
 
 TESSERA_FN Fp8Blk load_fp8_local(u64 slot_ptr, u32 b) {
     u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
     u32 i = b & 63u;
+#if P2P_FP4_WIRE == 4
+    return {reinterpret_cast<const uint2*>(p)[i],
+            reinterpret_cast<const u32*>(p + FP8_HI_OFF)[i],
+            reinterpret_cast<const u16*>(p + FP8_SCALE_OFF)[i]};
+#else
     return {reinterpret_cast<const uint2*>(p)[i], reinterpret_cast<const u16*>(p + FP8_SCALE_OFF)[i]};
+#endif
 }
 
 TESSERA_FN void store_fp8_local(u64 slot_ptr, u32 b, Fp8Blk blk) {
     u64 p = slot_ptr + (u64(b >> 6) * FP8_CHUNK_BYTES);
     u32 i = b & 63u;
+#if P2P_FP4_WIRE == 4
+    reinterpret_cast<uint2*>(p)[i] = blk.lo;
+    reinterpret_cast<u32*>(p + FP8_HI_OFF)[i] = blk.hi;
+#else
     reinterpret_cast<uint2*>(p)[i] = blk.q;
+#endif
     reinterpret_cast<u16*>(p + FP8_SCALE_OFF)[i] = blk.s;
+}
+
+TESSERA_FN void unpack_fp8_ptr(Fp8Blk blk, float4* v0, float4* v1, float4* v2, float4* v3) {
+    unpack_fp8_blk(blk, *v0, *v1, *v2, *v3);
+}
+
+TESSERA_FN void round_fp8_ptr(float4* v0, float4* v1, float4* v2, float4* v3) {
+    unpack_fp8_blk(pack_fp8_blk(*v0, *v1, *v2, *v3), *v0, *v1, *v2, *v3);
 }
 
 #endif

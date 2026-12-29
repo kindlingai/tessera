@@ -228,7 +228,7 @@ impl Strings {
 
 #[derive(Deserialize)]
 pub(crate) struct StreamOptions {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub(crate) include_usage: bool,
     #[serde(flatten)]
     extra: Bag,
@@ -273,9 +273,11 @@ pub(crate) struct JsonSchema {
 /// Fields completions and chat share.
 #[derive(Deserialize)]
 pub(crate) struct Common {
+    pub(crate) steering_profile: Option<String>,
+    pub(crate) steering_scale: Option<f64>,
     pub(crate) max_tokens: Option<usize>,
     pub(crate) min_tokens: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub(crate) stream: bool,
     pub(crate) stream_options: Option<StreamOptions>,
     pub(crate) stop: Option<Strings>,
@@ -360,6 +362,14 @@ impl Common {
                 Err(bad(why, KEY))
             }
         }
+    }
+
+    pub(crate) fn steering(
+        &self,
+        m: &Model,
+    ) -> Result<tessera_engine::SteerSelection, (String, &'static str)> {
+        m.steering
+            .resolve(self.steering_profile.as_deref(), self.steering_scale)
     }
 
     fn nested(&self) -> Vec<String> {
@@ -621,6 +631,15 @@ pub(crate) fn effort<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<St
     }
 }
 
+/// The field's default when the value is null.
+pub(crate) fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Deserialize, Default)]
 pub(crate) struct Kwargs {
     pub(crate) enable_thinking: Option<bool>,
@@ -641,7 +660,7 @@ pub(crate) struct Messages {
     pub(crate) tools: Option<Vec<Tool>>,
     #[serde(default, deserialize_with = "effort")]
     pub(crate) reasoning_effort: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub(crate) chat_template_kwargs: Kwargs,
 }
 

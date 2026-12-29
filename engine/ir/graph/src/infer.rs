@@ -811,12 +811,13 @@ fn compact_kept(
 fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorType, TypeError> {
     finite(gi.theta, "group index rope theta")?;
     finite(gi.eps, "group index norm eps")?;
+    let legacy = !(gi.layer_norm || gi.rope_leading || gi.include_complete_cur);
     let valid = gi.ratio > 0
         && gi.group_topk > 0
         && gi.candidate_topk > 0
         && gi.rope.is_multiple_of(2)
         && gi.raw_state.is_some() == gi.group_cache.is_some()
-        && (!gi.tree || gi.raw_state.is_some());
+        && (!gi.tree || (gi.raw_state.is_some() && legacy));
     need(valid, ErrorKind::Shape, || {
         "group index requires positive ratio, topk, even rope, and paired kept caches".into()
     })?;
@@ -828,7 +829,7 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && kv.rank() == lead + 1
         && kg.rank() == lead + 1
         && ape.rank() == 2
-        && kn.rank() == 1
+        && kn.rank() == if gi.layer_norm { 2 } else { 1 }
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&hw.shape, lead))?
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&kv.shape, lead))?
         && same_shape(&g.dims, &front(&q.shape, lead), &front(&kg.shape, lead))?
@@ -837,18 +838,31 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         && same(&g.dims, &q.shape.0[lead + 1], &kg.shape.0[lead])?
         && same(&g.dims, &ape.shape.0[0], &DimExpr::Const(gi.ratio as u64))?
         && same(&g.dims, &ape.shape.0[1], &kv.shape.0[lead])?
-        && same(&g.dims, &kn.shape.0[0], &kv.shape.0[lead])?;
+        && (!gi.layer_norm || same(&g.dims, &kn.shape.0[0], &DimExpr::Const(2))?)
+        && same(&g.dims, &kn.shape.0[kn.rank() - 1], &kv.shape.0[lead])?;
     need(fits, ErrorKind::Shape, || {
         format!(
             "group index shapes mismatch: q={}, hw={}, kv={}, kg={}, ape={}, kn={}",
             q.shape, hw.shape, kv.shape, kg.shape, ape.shape, kn.shape
         )
     })?;
-    let floats = [q, hw, kv, kg, ape, kn]
+    let wide = dim_max(&g.dims, &kv.shape.0[lead]).is_some_and(|d| u64::from(gi.rope) > d);
+    need(!wide, ErrorKind::Shape, || {
+        format!("group index rope {} passes kv {}", gi.rope, kv.shape)
+    })?;
+    let want = if ragged && !gi.tree && q.placement == (Placement::Owned { axis: 0 }) {
+        Placement::Owned { axis: 0 }
+    } else {
+        Placement::Replicated
+    };
+    let floats = [q, hw]
         .iter()
-        .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated);
+        .all(|t| t.dtype.is_float() && t.placement == want)
+        && [kv, kg, ape, kn]
+            .iter()
+            .all(|t| t.dtype.is_float() && t.placement == Placement::Replicated);
     need(floats, ErrorKind::DType, || {
-        "group index requires replicated float inputs".into()
+        "group index requires replicated or owned float inputs".into()
     })?;
     if ragged {
         let raw_i = gi.raw_state.expect("checked") as usize;
@@ -859,6 +873,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
         };
         let raw = g.kept.get(raw_i).ok_or_else(miss)?;
         let grp = g.kept.get(grp_i).ok_or_else(miss)?;
+        let grp_d = grp.shape.0.get(2).cloned().unwrap_or(DimExpr::Const(0));
+        let scaled = DimExpr::Mul(Box::new(grp_d), Box::new(DimExpr::Const(gi.ratio.into())));
         let cache_ok = raw.rank() == 3
             && grp.rank() == 3
             && raw.dtype == DType::F32
@@ -866,7 +882,8 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
             && raw.placement == Placement::Replicated
             && grp.placement == Placement::Replicated
             && same(&g.dims, &raw.shape.0[0], &grp.shape.0[0])?
-            && same(&g.dims, &raw.shape.0[1], &DimExpr::Const(gi.ratio as u64))?;
+            && same(&g.dims, &raw.shape.0[1], &DimExpr::Const(gi.ratio as u64))?
+            && same(&g.dims, &scaled, &kv.shape.0[lead])?;
         need(cache_ok, ErrorKind::Shape, || {
             format!(
                 "group index caches require [Seqs, R, 2*D] and [Seqs, Context, D/R], got {} and {}",
@@ -898,7 +915,7 @@ fn group_index(g: &Graph, gi: GroupIndex, a: &[&TensorType]) -> Result<TensorTyp
     Ok(TensorType {
         shape: Shape(out),
         dtype: DType::U32,
-        placement: Placement::Replicated,
+        placement: want,
     })
 }
 

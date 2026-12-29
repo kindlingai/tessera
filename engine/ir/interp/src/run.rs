@@ -166,13 +166,17 @@ impl Held {
         i0: usize,
         shape0: Vec<usize>,
         i1: usize,
-        shape1: Vec<usize>,
-        f: impl FnOnce(&mut [f32], &mut [f32]) -> Result<R, Error>,
+        mut shape1: Vec<usize>,
+        f: impl FnOnce(usize, &mut [f32], &mut [f32]) -> Result<R, Error>,
     ) -> Result<R, Error> {
         self.kept.resize(self.kept.len().max(i0.max(i1) + 1), None);
         let mut b0 = load_fixed(&self.kept[i0], &shape0)?;
-        let mut b1 = load_fixed(&self.kept[i1], &shape1)?;
-        let out = f(&mut b0, &mut b1)?;
+        shape1[1] = self.kept[i1]
+            .as_ref()
+            .map_or(0, |t| t.shape[1])
+            .max(shape1[1]);
+        let mut b1 = grow_rows(self.kept[i1].as_ref(), shape1[0], shape1[1], shape1[2])?;
+        let out = f(shape1[1], &mut b0, &mut b1)?;
         self.kept[i0] = Some(Tensor::f32(shape0, b0));
         self.kept[i1] = Some(Tensor::f32(shape1, b1));
         Ok(out)
@@ -392,7 +396,7 @@ fn all_reduce(num: &Numerics, parts: &[Tensor]) -> Result<Tensor, Error> {
         };
         sum = Some(match sum {
             None => p,
-            Some(s) => cpu::stage(num, &Stage::Add, &s, Some(&p), (0, 0))?,
+            Some(s) => cpu::stage(num, &Stage::Add, &s, &[&p], (0, 0))?,
         });
     }
     sum.ok_or_else(|| Error::Mismatch("a sum over no ranks".into()))
@@ -443,6 +447,9 @@ fn own_args<'a>(
     parts: &Parts,
     r: usize,
 ) -> Vec<Cow<'a, Tensor>> {
+    if matches!(n.op, Op::GroupIndex(gi) if gi.raw_state.is_some() && !gi.tree) {
+        return args.into_iter().map(Cow::Borrowed).collect();
+    }
     let ty = |a: &NodeId| &g.node(*a).ty;
     let own = n.args.iter().find_map(|a| match ty(a).placement {
         Placement::Owned { axis } => Some((ty(a), axis as usize)),
@@ -505,7 +512,7 @@ fn run_on(
             )));
         }
     }
-    let needed = reachable(g, e.outputs.iter().map(|o| o.node));
+    let needed = g.reachable(e.outputs.iter().map(|o| o.node.0 as usize));
     // The kept rows reach the furthest position this launch writes.
     for (n, _) in g.nodes.iter().zip(&needed).filter(|(_, k)| **k) {
         if let Op::Append(i) = n.op
@@ -661,22 +668,20 @@ fn run_on(
                             sizes.shape(&g.kept[ri].shape)?,
                             sizes.shape(&g.kept[gi_idx].shape)?,
                         );
-                        let (seqs, ctx) = (gs[0], gs[1]);
-                        store.rank(r).state_pair(ri, rs, gi_idx, gs, |r_s, g_c| {
-                            if gi.tree {
-                                let a = [
-                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                                    args[7], args[8], args[9],
-                                ];
-                                crate::group_index::group_index_tree(*gi, a, seqs, ctx, r_s, g_c)
-                            } else {
-                                let a = [
-                                    args[0], args[1], args[2], args[3], args[4], args[5], args[6],
-                                    args[7],
-                                ];
-                                crate::group_index::group_index_rows(*gi, a, seqs, ctx, r_s, g_c)
-                            }
-                        })?
+                        let seqs = gs[0];
+                        let pick_ids =
+                            (n.ty.placement == Placement::Owned { axis: 0 }).then(|| {
+                                let (f, c) = parts.rows(args[6].shape[0], r);
+                                (slice(args[6], 0, f, c), slice(args[7], 0, f, c))
+                            });
+                        store
+                            .rank(r)
+                            .state_pair(ri, rs, gi_idx, gs, |ctx, r_s, g_c| {
+                                let pick = pick_ids.as_ref().map(|(s, p)| [s, p]);
+                                crate::group_index::eval_ragged(
+                                    *gi, &args, pick, seqs, ctx, r_s, g_c,
+                                )
+                            })?
                     }
                 }
                 Op::Qsa(q) if q.block_cache.is_some() => {
@@ -867,22 +872,6 @@ fn reads<'a>(g: &'a Graph, picked: &'a [bool], n: &'a Node) -> impl Iterator<Ite
         .flat_map(move |a| std::iter::once(*a).chain(inner(a)))
 }
 
-/// Which nodes the outputs depend on.
-fn reachable(g: &Graph, outputs: impl Iterator<Item = NodeId>) -> Vec<bool> {
-    let mut needed = vec![false; g.nodes.len()];
-    for o in outputs {
-        needed[o.0 as usize] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if needed[i] {
-            for a in &g.nodes[i].args {
-                needed[a.0 as usize] = true;
-            }
-        }
-    }
-    needed
-}
-
 struct Context<'a> {
     sizes: &'a Sizes<'a>,
     entry: usize,
@@ -970,10 +959,11 @@ impl Context<'_> {
     /// `stages` over `args[0]`, operands from the rest in order.
     fn stages(&self, num: &Numerics, stages: &[Stage], args: &[&Tensor]) -> Result<Tensor, Error> {
         let mut x = args[0].clone();
-        let mut rest = args[1..].iter();
+        let mut rest = &args[1..];
         for s in stages {
-            let operand = (s.operands() == 1).then(|| *rest.next().expect("verified"));
-            x = cpu::stage(num, s, &x, operand, self.share)?;
+            let (operands, tail) = rest.split_at(s.operands());
+            rest = tail;
+            x = cpu::stage(num, s, &x, operands, self.share)?;
         }
         Ok(x)
     }

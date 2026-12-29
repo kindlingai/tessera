@@ -34,13 +34,22 @@ fn pool_group(
         sq += v * v;
     }
     if gi.eps >= 0.0 {
-        let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
-        for d in 0..dim {
-            out[d] = out[d] * inv * kn[d];
+        if gi.layer_norm {
+            let mean = out[..dim].iter().sum::<f32>() / dim as f32;
+            let var = out[..dim].iter().map(|v| (v - mean).powi(2)).sum::<f32>() / dim as f32;
+            let inv = (var + gi.eps).sqrt().recip();
+            for d in 0..dim {
+                out[d] = (out[d] - mean) * inv * kn[d] + kn[dim + d];
+            }
+        } else {
+            let inv = (sq / dim as f32 + gi.eps).sqrt().recip();
+            for d in 0..dim {
+                out[d] = out[d] * inv * kn[d];
+            }
         }
     }
     let rope = (gi.rope as usize).min(dim);
-    let start = dim - rope;
+    let start = if gi.rope_leading { 0 } else { dim - rope };
     for p in 0..(rope / 2) {
         let inv_f = gi.theta.powf(-((2 * p) as f32) / rope as f32);
         let (sn, cs) = (group_pos as f32 * inv_f).sin_cos();
@@ -107,29 +116,44 @@ fn pick_groups(
 ) {
     let ratio = gi.ratio as usize;
     let cur_g = pos / ratio;
-    let complete = cur_g.min(max_groups);
+    let complete = (if gi.include_complete_cur {
+        (pos + 1) / ratio
+    } else {
+        cur_g
+    })
+    .min(max_groups);
     let g_keep = gi.group_topk as usize;
     let c_keep = gi.candidate_topk as usize;
     out[..c_keep].fill(u32::MAX);
     let mut chosen: Vec<usize> = Vec::with_capacity(g_keep);
-    if complete < g_keep {
+    if complete < g_keep || (gi.include_complete_cur && complete == g_keep) {
         chosen.extend(0..complete);
-        chosen.push(cur_g);
     } else {
         let mut scored: Vec<(f32, usize)> = Vec::with_capacity(complete);
         for g in 0..complete {
             let k = &grp[g * dim..(g + 1) * dim];
             scored.push((score_group(q, hw, k, heads, dim), g));
         }
-        let take = g_keep.saturating_sub(1);
+        let take = if gi.include_complete_cur {
+            g_keep
+        } else {
+            g_keep.saturating_sub(1)
+        };
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         chosen.extend(scored.into_iter().take(take).map(|(_, g)| g));
+    }
+    let tail = if gi.include_complete_cur {
+        (pos + 1) % ratio
+    } else {
+        ratio
+    };
+    if tail > 0 {
         chosen.push(cur_g);
     }
     let mut w = 0usize;
     for g in chosen {
         let base = g * ratio;
-        for sub in 0..ratio {
+        for sub in 0..if g == cur_g && tail > 0 { tail } else { ratio } {
             if w < c_keep {
                 out[w] = (base + sub) as u32;
                 w += 1;
@@ -190,21 +214,47 @@ pub(crate) fn group_index(gi: GroupIndex, a: [&Tensor; 7]) -> Result<Tensor, Err
     Ok(Tensor::u32(vec![seqs, ctx, c_keep], out))
 }
 
+/// Dispatches ragged linear or tree `Op::GroupIndex`.
+pub(crate) fn eval_ragged(
+    gi: GroupIndex,
+    args: &[&Tensor],
+    pick_ids: Option<[&Tensor; 2]>,
+    seqs: usize,
+    ctx: usize,
+    raw: &mut [f32],
+    grp_cache: &mut [f32],
+) -> Result<Tensor, Error> {
+    if gi.tree {
+        if gi.layer_norm || gi.rope_leading || gi.include_complete_cur {
+            return Err(Error::Mismatch(
+                "group index tree does not support normalization or budget flags".into(),
+            ));
+        }
+        let a = std::array::from_fn(|i| args[i]);
+        group_index_tree(gi, a, seqs, ctx, raw, grp_cache)
+    } else {
+        let a = std::array::from_fn(|i| args[i]);
+        group_index_rows(gi, a, pick_ids, seqs, ctx, raw, grp_cache)
+    }
+}
+
 /// Ragged compressed group DSA indexer updating kept state and cache.
 pub(crate) fn group_index_rows(
     gi: GroupIndex,
     a: [&Tensor; 8],
+    pick_ids: Option<[&Tensor; 2]>,
     seqs: usize,
     ctx: usize,
     raw: &mut [f32],
     grp_cache: &mut [f32],
 ) -> Result<Tensor, Error> {
     let [q_t, hw_t, kv_t, kg_t, ape_t, kn_t, slots_t, pos_t] = a;
-    let [rows, heads, dim] = q_t.shape[..] else {
+    let [pick_rows, heads, dim] = q_t.shape[..] else {
         return Err(Error::Mismatch(
             "ragged group_index wants rank 3 queries".into(),
         ));
     };
+    let pool_rows = kv_t.shape[0];
     let ratio = gi.ratio as usize;
     let c_keep = gi.candidate_topk as usize;
     let (q, hw, kv, kg) = (
@@ -215,9 +265,17 @@ pub(crate) fn group_index_rows(
     );
     let (ape, kn) = (ape_t.floats()?, kn_t.floats()?);
     let (slots, pos) = (slots_t.indices()?, pos_t.indices()?);
+    let pick_owned = match pick_ids {
+        Some([ps, pp]) => Some((ps.indices()?, pp.indices()?)),
+        None => None,
+    };
+    let (pick_slots, pick_pos) = match &pick_owned {
+        Some((ps, pp)) => (ps.as_slice(), pp.as_slice()),
+        None => (slots.as_slice(), pos.as_slice()),
+    };
     let max_groups = ctx / ratio;
     let grp_slot = ctx * (dim / ratio);
-    let mut order: Vec<usize> = (0..rows).collect();
+    let mut order: Vec<usize> = (0..pool_rows).collect();
     order.sort_by_key(|&r| (slots[r], pos[r]));
     let mut kv_buf = vec![0.0f32; ratio * dim];
     let mut kg_buf = vec![0.0f32; ratio * dim];
@@ -236,9 +294,9 @@ pub(crate) fn group_index_rows(
             (&mut kv_buf, &mut kg_buf),
         );
     }
-    let mut out = vec![u32::MAX; rows * c_keep];
-    for r in 0..rows {
-        let s = slots[r];
+    let mut out = vec![u32::MAX; pick_rows * c_keep];
+    for r in 0..pick_rows {
+        let s = pick_slots[r];
         let grp = &grp_cache[s * grp_slot..s * grp_slot + max_groups * dim];
         pick_groups(
             [
@@ -247,11 +305,11 @@ pub(crate) fn group_index_rows(
                 grp,
             ],
             gi,
-            (heads, dim, pos[r], max_groups),
+            (heads, dim, pick_pos[r], max_groups),
             &mut out[r * c_keep..(r + 1) * c_keep],
         );
     }
-    Ok(Tensor::u32(vec![rows, c_keep], out))
+    Ok(Tensor::u32(vec![pick_rows, c_keep], out))
 }
 
 /// Tree-verify compressed group DSA indexer returning KV-indexed candidates.

@@ -33,7 +33,7 @@ fn dense_graph_shape(mode: u8, inp: usize, out: usize) -> Graph {
     turned_linear(&TurnedLinear {
         k,
         n,
-        max_rows: 128,
+        max_rows: 256,
         post: POSTS[mode as usize],
     })
 }
@@ -92,7 +92,12 @@ fn metal_trellis_matches_cpu() {
         ("trellis_k4p5_pmul1x_f16", 9, 1, &[1, 3, 8, 24, 64, 80]),
         ("trellis_k4_mul1_f16", 8, 1, &[1, 4, 24, 64]),
         ("trellis_k5_mul1_f16", 10, 1, &[1, 3, 8, 12, 40, 80]),
-        ("trellis_k6_mul1_f16", 12, 1, &[1, 2, 5, 8, 12, 24, 64, 80]),
+        (
+            "trellis_k6_mul1_f16",
+            12,
+            1,
+            &[1, 2, 5, 8, 12, 24, 64, 80, 135],
+        ),
         ("trellis_k6_mul1_f16", 12, 0, &[1, 4, 40, 64]),
         ("trellis_k4_pmcgx", 8, 3, &[1, 4, 12, 40]),
         ("trellis_k4_pmcgx", 8, 5, &[1, 4, 12, 40]),
@@ -133,6 +138,9 @@ fn metal_trellis_matches_cpu() {
                     assert_eq!(got[0], "tm_turn_in_pf");
                 }
                 assert!(!want_tx || got[1].starts_with("tm_densetx"), "{got:?}");
+                if want_tx && form_name == "trellis_k6_mul1_f16" && rows >= 128 {
+                    assert_eq!(got[1], "tm_densetx128_mul1f16_k6");
+                }
             }
             let (got, want) = outputs(&settings, plan, &g, (form, &raw, &su, &sv), x);
             let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
@@ -179,24 +187,33 @@ fn knobs_override_dense_schedule() {
     let dev = metal_dev("apple9", RULE, &[]);
     let plan = lower(&g_res, 0, &[(Rows, 1)], &dev).unwrap();
     assert!(plan.steps.iter().any(|s| s.rule == "map"));
-    // Dense tx split-K activates on g17d, not g17s.
+    // Dense tx split-K activates on Metal 4 g17+ GPUs.
     let g_tx = dense_graph_shape(1, 2048, 4096);
-    let pins = Pins::default().pin("w", named("trellis_k4_pmcgx").unwrap());
-    for (arch, want_sk) in [("applegpu_g17d", true), ("applegpu_g17s", false)] {
+    let form = named("trellis_k4_pmcgx").unwrap();
+    let pins = Pins::default().pin("w", form);
+    for (arch, units, want_sk) in [
+        ("applegpu_g17d", 80, true),
+        ("applegpu_g17s", 40, true),
+        ("applegpu_g17g", 10, true),
+        ("applegpu_g18d", 80, true),
+        ("applegpu_g16g", 40, false),
+    ] {
         let mut p = mock_platform("metal", arch, arch);
+        p.units = units;
         p.limits.tensor_ops = true;
-        let plan = lower(
-            &g_tx,
-            0,
-            &[(Rows, 16)],
-            &Device::guess(&host())
-                .on(p)
-                .favoring(RULE)
-                .pinned(pins.clone()),
-        )
-        .unwrap();
-        assert_eq!(entries(&plan, |r| r == RULE)[1], "tm_densetx16_pmcgx_k4");
-        assert_eq!(dense_splits(&plan) > 1, want_sk);
+        let dev = Device::guess(&host())
+            .on(p)
+            .favoring(RULE)
+            .without(form.suffixed("trellis_turned"))
+            .without(form.suffixed("trellis_metal"))
+            .pinned(pins.clone());
+        let plan = lower(&g_tx, 0, &[(Rows, 16)], &dev).unwrap();
+        assert_eq!(
+            entries(&plan, |r| r == RULE)[1],
+            "tm_densetx16_pmcgx_k4",
+            "{arch} ({units}u)"
+        );
+        assert_eq!(dense_splits(&plan) > 1, want_sk, "{arch} ({units}u)");
     }
 }
 
@@ -280,6 +297,24 @@ fn knobs_tuned_parity() {
     check(m3, 1, 1, 640, &["splits=3"], &["tm_mul1_k3_d1", red]);
     check(p3, 5, 1, 512, &["splits=2"], &["tm_pmcgx_k3_d1", red]);
     check(p3, 1, 16, 512, &[], &["tm_pmcgx_k3_pf16", red]);
+    let (f3, f4p, s2) = (
+        "trellis_k3_pmul1x_f16",
+        "trellis_k4_pmul1x_f16",
+        ["splits=2"],
+    );
+    check(f4p, 1, 1, 512, &s2, &["tm_pmul1xf16_k4_d1_sk", red]);
+    check(f4p, 1, 2, 512, &s2, &["tm_pmul1xf16_k4_d2_sk", red]);
+    check(f4p, 1, 4, 512, &s2, &["tm_pmul1xf16_k4_d4_sk", red]);
+    check(f4p, 5, 1, 512, &s2, &["tm_pmul1xf16_k4_d1_sk", red]);
+    check(f4p, 1, 1, 512, &no_in, &[sw, "tm_pmul1xf16_k4_d1_ni", red]);
+    check(f3, 1, 1, 512, &s2, &["tm_pmul1xf16_k3_d1_sk", red]);
+    check(f3, 1, 2, 512, &s2, &["tm_pmul1xf16_k3_d2_sk", red]);
+    check(f3, 1, 3, 512, &s2, &["tm_pmul1xf16_k3_d3_sk", red]);
+    check(f3, 1, 2, 512, &no_in, &[sw, "tm_pmul1xf16_k3_d2_ni", red]);
+    let no_tx = ["tx_min_rows=128"];
+    check(f4p, 1, 17, INP, &no_tx, &[pf, "tm_pmul1xf16_k4_pf24"]);
+    check(f4p, 1, 17, 512, &no_tx, &[pf, "tm_pmul1xf16_k4_pf24", red]);
+    check(f3, 1, 24, 512, &no_tx, &[pf, "tm_pmul1xf16_k3_pf24", red]);
     let geglu = ["tm_turn_in_geglu", "tm_pmcgx_k3_pf32"];
     check(p3, 8, 40, INP, &k64, &geglu);
     // Native bf16 inputs and outputs across decode and prefill.
@@ -327,4 +362,30 @@ fn knobs_tuned_parity() {
     let got = run_on(cplan, &settings, &wg, &ins);
     let (got, want) = (got.floats().unwrap(), want.floats().unwrap());
     assert_cos(got, want, 0.999, "geglu chain pf64");
+    for (act, tag) in [(Act::Silu, "swiglu"), (Act::Sigmoid, "sigmoid")] {
+        let gm = Model::new(vec![
+            Dim::bounded(Rows, 128),
+            Dim::fixed(Hidden, OUT as u64),
+        ]);
+        let gw_decl: SquareW = tessera_trace::declare(&gm);
+        let gty = logits(TensorType::new([Rows, Hidden], DType::F32));
+        let [gx, gu] = gm.entry(EntryKind::Forward, [gty.clone(), gty]);
+        let out = gx
+            .act(act)
+            .mul(&gu)
+            .mul_vector(&gw_decl.s)
+            .hadamard(128)
+            .matmul(&gw_decl.w)
+            .hadamard(128)
+            .mul_vector(&gw_decl.s);
+        let gg = gm.finish([(Role::Logits, &out)]);
+        let gplan = lower(&gg, 0, &[(Rows, 64)], &tuned(&cdev, &kn)).unwrap();
+        assert_eq!(
+            entries(&gplan, |r| r == RULE),
+            ["tm_turn_in_geglu", "tm_pmul1xf16_k4_pf64"]
+        );
+        let want = run(&gg, &wc, 0, &ins).unwrap().remove(0);
+        let got = run_on(gplan, &settings, &wg, &ins);
+        assert_cos(got.floats().unwrap(), want.floats().unwrap(), 0.999, tag);
+    }
 }

@@ -27,7 +27,7 @@ fn answers_the_protocol() {
         .cloned()
         .unwrap_or_default();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    let want = "serve check-kernels compact-memory fetch machine models recipe registries size teleport tune ask embed image tag transcribe tune_schema tune_recipe tune_explain tune_apply tune_measure tune_quality_gate stop";
+    let want = "serve check-kernels compact-memory fetch machine models recipe registries size steer-dump teleport tune ask embed image tag transcribe tune_schema tune_recipe tune_explain tune_apply tune_measure tune_quality_gate stop";
     assert_eq!(names.join(" "), want);
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     let input = |name: &str, key: &str| tool(name)["inputSchema"]["properties"][key].clone();
@@ -65,4 +65,9 @@ fn answers_the_protocol() {
         assert_eq!(call(name, args)["result"]["isError"], true, "{name}");
     }
     assert_eq!(call("chat", handle)["error"]["code"], -32602);
+    let mut said = |name, args| call(name, args)["result"]["content"][0]["text"].clone();
+    let dangling = json!({"prompt": "hi", "pipeline": ["--manifest"]});
+    assert_eq!(said("ask", dangling), "ask: --manifest needs a value");
+    let out = json!({"prompt": "hi", "model": "/nonexistent", "pipeline": ["-o", "x.png"]});
+    assert_eq!(said("image", out), "image: unknown flag -o");
 }

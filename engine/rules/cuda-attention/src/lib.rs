@@ -7,10 +7,6 @@ mod b8_test;
 mod dual_mla;
 mod flash_mma;
 mod flash_mma512;
-mod group_index;
-#[cfg(test)]
-mod group_index_test;
-mod group_tree;
 mod indexer;
 mod indexer_topk;
 mod norm_rope;
@@ -58,8 +54,11 @@ const SMALL_INDEXER: &str = concat!(
 const KERNEL64: &str = include_str!("mla64.cu");
 const MLA_WIDTH: usize = 576;
 const MLA_LATENT: usize = 512;
+const MLA32_PIPE_SMEM: usize = 97_712;
+const MLA32_256_SMEM: usize = 49_088;
 const MLA64_SMEM: usize = 75_664;
 const MLA64_I4_SMEM: usize = 77_824;
+const MLA64_I4_PIPE_SMEM: usize = 98_128;
 const MLA64_KV3_SMEM: usize = 94_096;
 const MLA64_MR_SMEM: usize = 100_240;
 const GQA_WIDTH: usize = 128;
@@ -183,10 +182,16 @@ pub fn io_match(bf16: bool, form: &dyn Stored) -> bool {
 fn attend_source(k: &SplitAttend) -> Source {
     let mut defs = Vec::new();
     if let Some(v) = k.min_blocks {
-        let name = match k.kind {
-            AttendKind::Mla | AttendKind::MlaNoPe => "MLA_MIN_BLOCKS",
-            AttendKind::Mla64 | AttendKind::Mla64NoPe => "MLA64_MIN_BLOCKS",
-            AttendKind::Gqa => "GQA_MIN_BLOCKS",
+        let name = if k.i4_256 {
+            "MLA32_256_MIN_BLOCKS"
+        } else if k.entry == MLA_32_I4_ENTRY {
+            "MLA32_MIN_BLOCKS"
+        } else {
+            match k.kind {
+                AttendKind::Mla | AttendKind::MlaNoPe => "MLA_MIN_BLOCKS",
+                AttendKind::Mla64 | AttendKind::Mla64NoPe => "MLA64_MIN_BLOCKS",
+                AttendKind::Gqa => "GQA_MIN_BLOCKS",
+            }
         };
         defs.push((name, v as usize));
     }
@@ -195,11 +200,20 @@ fn attend_source(k: &SplitAttend) -> Source {
     } else if k.is_kv3() {
         defs.push(("MLA64_KV3", 1));
     }
+    if k.i4_pipe {
+        let name = if k.kind.is_wide() {
+            "MLA64_I4_PIPE"
+        } else {
+            "MLA32_PIPE"
+        };
+        defs.push((name, 1));
+    }
     let flags = [
         (k.rot_q, "MLA_ROT_Q"),
         (k.rot_out, "MLA_ROT_OUT"),
         (k.fp8_db, "MLA_FP8_DB"),
         (k.kv_l1, "ATTN_CP_CA"),
+        (k.i4_256, "MLA32_256"),
     ];
     defs.extend(flags.into_iter().filter(|f| f.0).map(|(_, n)| (n, 1)));
     let io = io_defs(defs, k.x_bf16, k.y_bf16, false);
@@ -218,7 +232,7 @@ fn attend_source(k: &SplitAttend) -> Source {
     order = Order::PerConfig,
     source = attend_source(self),
     launches = attend_launches,
-    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db, self.kv_l1))),
+    load = attend_load, load_key = tessera_lower::load_key(((self.kind, self.rows, self.heads, self.kv_heads, self.out_width, self.keys), (self.context, self.kept.name(), self.picks, self.from_list, self.has_sinks), (self.scale.to_bits(), self.window, self.splits, self.min_blocks, self.kv_form.name(), self.entry, self.stage.is_some(), self.q_split), (self.x_bf16, self.y_bf16, self.rot_q, self.rot_out, self.fp8_db, self.kv_l1, self.i4_pipe, self.i4_256))),
     unproven,
     pdl,
 )]
@@ -244,6 +258,8 @@ struct SplitAttend {
     rot_out: bool,
     fp8_db: bool,
     kv_l1: bool,
+    i4_pipe: bool,
+    i4_256: bool,
     kv_form: &'static dyn Stored,
     entry: &'static str,
     stage: Option<(usize, usize)>,
@@ -260,7 +276,9 @@ impl SplitAttend {
     }
 
     fn threads(&self) -> usize {
-        if is_32h(self.entry) {
+        if self.i4_256 {
+            256
+        } else if is_32h(self.entry) {
             512
         } else {
             self.kind.threads()
@@ -315,7 +333,13 @@ fn is_i4_64_mx8(entry: &str) -> bool {
 }
 
 fn attend_needs(k: &SplitAttend) -> Needs {
-    let dynamic_shared = if is_i4_64_mx8(k.entry) {
+    let dynamic_shared = if k.i4_pipe {
+        if k.kind.is_wide() {
+            MLA64_I4_PIPE_SMEM
+        } else {
+            MLA32_PIPE_SMEM
+        }
+    } else if is_i4_64_mx8(k.entry) {
         MLA64_I4_SMEM
     } else if is_mx8_64(k.entry) {
         MLA64_SMEM
@@ -326,7 +350,11 @@ fn attend_needs(k: &SplitAttend) -> Needs {
     } else {
         k.kind.dynamic_smem()
     };
-    let smem = if k.entry == MLA_32_I4_ENTRY {
+    let smem = if k.i4_pipe {
+        0
+    } else if k.i4_256 {
+        MLA32_256_SMEM
+    } else if k.entry == MLA_32_I4_ENTRY {
         48_144
     } else if k.fp8_db {
         47_984
@@ -560,14 +588,7 @@ macro_rules! require {
 }
 
 fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Draft>, String>> {
-    let allow_rot = matches!(kind, AttendKind::Mla | AttendKind::MlaNoPe)
-        || (kind.is_wide()
-            && !fb
-            && tree
-                .node(at)
-                .shape
-                .first()
-                .is_some_and(|&r| tune::AttendTune::at(tree, kind, r).fp8_q()));
+    let allow_rot = kind.is_mla();
     let (attend_t, out_width, rot_out) =
         split_q::out_width(tree, at, kind.is_mla(), allow_rot, kind.width());
     let node = tree.node(attend_t);
@@ -614,14 +635,23 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
     let i4_32 = i4_v512 && heads >= tune.i4_wide_min_heads();
     let i4_64 =
         kind.is_wide() && fp8_q && matches!(kv, "int4" | "int4_512") && out_width == MLA_LATENT;
-    if fb && !(i4_32 || i4_64) {
-        return None;
-    }
     let i4_bf16_32 = kind == AttendKind::Mla
         && kv == "int4"
         && out_width == MLA_LATENT
         && !i4_v512
         && heads > 16;
+    let i4_256_want = i4_bf16_32 && (tune.i4_256() || (a.picked && tune.i4_sparse_256()));
+    let i4_256 = i4_256_want && !fb;
+    let i4_32_pipe = i4_bf16_32 && !i4_256 && tune.i4_pipe();
+    let i4_64_pipe = kind.is_wide()
+        && !matches!(heads, 16 | 24 | 32)
+        && !i4_64
+        && matches!(kv, "int4" | "int4_512")
+        && out_width == MLA_LATENT
+        && tune.i4_pipe();
+    if fb && !(i4_32 || i4_64 || i4_32_pipe || i4_256_want || i4_64_pipe) {
+        return None;
+    }
     let entry = if i4_32 && !fb {
         Some(i4_32_e)
     } else if i4_v512 {
@@ -632,7 +662,10 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         kind.kv_entry(kv, out_width, fp8_q && !fb)
     };
     require!(entry.is_some(), "unsupported kv form {kv} for {kind:?}");
-    if kind.is_wide() && (rot_q || rot_out) && !is_i4_64_mx8(entry?) {
+    if kind.is_wide()
+        && (rot_q || rot_out)
+        && !(matches!(kv, "int4" | "int4_512") && out_width == MLA_LATENT)
+    {
         return None;
     }
     let want = kind.width();
@@ -680,8 +713,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         let (w0, w1) = a.mask.window(most);
         let seen_k = picks.min(w0.saturating_add(w1).saturating_add(1).min(most));
         let i4_mr = !fb
-            && fp8_q
             && matches!(kv, "int4" | "int4_512")
+            && (out_width == MLA_LATENT || !(rot_q || rot_out))
             && matches!(heads, 16 | 24 | 32)
             && tune.multirow_i4_min_rows() > 0
             && rows >= tune.multirow_i4_min_rows()
@@ -689,7 +722,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         let multi_row = kind.is_wide()
             && !a.picked
             && (i4_mr
-                || (matches!(heads, 16 | 32)
+                || (!(rot_q || rot_out)
+                    && matches!(heads, 16 | 32)
                     && rows >= tune.multirow_min_rows()
                     && seen_k >= tune.multirow_min_keys(kv, fp8_q, heads)));
         let fits = if multi_row {
@@ -762,6 +796,8 @@ fn check(tree: &Tree, at: T, kind: AttendKind, fb: bool) -> Option<Result<Vec<Dr
         rot_out: splits == 1 && rot_out,
         fp8_db: fp8_db && rows <= tune.fp8_db_max_rows(),
         kv_l1: tune.kv_l1(),
+        i4_pipe: (i4_32_pipe || i4_64_pipe) && !fb,
+        i4_256,
         kv_form,
         entry,
         stage: stage.map(|(s, _)| (s.ids_off, s.kv_off)),

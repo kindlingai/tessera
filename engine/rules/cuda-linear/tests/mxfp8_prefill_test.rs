@@ -1,6 +1,7 @@
 //! Lowering, guard and fold parity tests for prefill matmul rules.
 mod common;
 mod mxfp8_prefill_test {
+    pub(crate) mod streamk_test;
     pub(crate) mod ws128_test;
 }
 use common::*;
@@ -12,7 +13,7 @@ use tessera_graph::{DType, Dim, DimExpr, Graph, PathSeg, TensorType};
 use tessera_interp::Tensor;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, named};
 use tessera_lower::{Compute, Device, Pins, Plan, Platform, Settings, Shape, Site, explain, lower};
-use tessera_rule_cases::testing::{bits, cuda::*, logits, names, picked::act_in};
+use tessera_rule_cases::testing::{bits, cuda::*, logits, mx4::has_entry, names, picked::act_in};
 use tessera_run::open;
 use tessera_run_device::testing::runs;
 use tessera_testkit::Noise;
@@ -44,9 +45,6 @@ fn low(g: &Graph, m: u64, dev: &Device) -> Plan {
 fn count(ns: &[&str], k: &str) -> usize {
     ns.iter().filter(|&&n| n == k).count()
 }
-fn has_entry(p: &Plan, e: &str) -> bool {
-    p.steps.iter().any(|s| s.kernel.source().entry() == e)
-}
 fn has_prefix(p: &Plan, pre: &str) -> bool {
     p.steps
         .iter()
@@ -75,11 +73,8 @@ fn multi_graph(k: u64, ns: &[(&str, u64)], dtype: DType, reshape: bool) -> Graph
             *y = y.reshape(vec![rows.clone(), 1u64.into(), n.into()]);
         }
     }
-    match outs.as_slice() {
-        [a, b] => m.finish([(Role::Logits, a), (Role::Logits, b)]),
-        [a, b, c] => m.finish([(Role::Logits, a), (Role::Logits, b), (Role::Logits, c)]),
-        _ => panic!("expected 2 or 3 outputs"),
-    }
+    let pairs: Vec<_> = outs.iter().map(|y| (Role::Logits, y)).collect();
+    m.finish_many(&pairs)
 }
 
 fn multi_dev(ws: &[&str], form: &str) -> Device {
@@ -479,7 +474,7 @@ fn mxfp8_multi_lowering() {
 fn run_multi_cuda_case(s: &Settings, bf16: bool, m: usize, ns: &[usize], k: usize, sk: bool) {
     let mx8 = named("mxfp8").expect("mxfp8 form");
     let (act, dt) = act_form(bf16);
-    let specs: Vec<_> = ["w0", "w1", "w2"]
+    let specs: Vec<_> = ["w0", "w1", "w2", "w3"]
         .into_iter()
         .zip(ns.iter().map(|&n| n as u64))
         .collect();
@@ -540,6 +535,8 @@ fn mxfp8_multi_cuda_parity() {
         let ns = v[3..3 + v[2]].to_vec();
         run_multi_cuda_case(&s, v[0] != 0, v[1], &ns, v[6], v[7] != 0);
     }
+    run_multi_cuda_case(&s, true, 512, &[16, 128, 1024, 576], 512, false);
+    run_multi_cuda_case(&s, true, 128, &[16, 128, 256, 144], 1024, true);
 }
 
 #[test]
@@ -824,13 +821,7 @@ fn mxfp8_ws128_parity() {
         &low(&mm_graph(1536, 2048, false, DType::Bf16), 256, &sk_d),
         "cuda_mxfp8p_ws128_sk"
     ));
-    for &(m, n) in &[
-        (512u64, 1536u64),
-        (512, 5120),
-        (2048, 4096),
-        (8192, 6144),
-        (8192, 8192),
-    ] {
+    for &(m, n) in &[(512u64, 1536u64), (2048, 4096), (8192, 6144), (8192, 8192)] {
         assert!(has_entry(
             &low(&mm_graph(n, 5120, false, DType::Bf16), m, &dev),
             "cuda_mxfp8p_ws128_plain"

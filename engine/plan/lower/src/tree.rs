@@ -1,5 +1,7 @@
 //! An entry as trees: values with one reader join it.
 
+mod build;
+mod mla;
 mod own;
 mod pair;
 mod pin;
@@ -7,23 +9,18 @@ mod turn;
 
 use crate::Extent;
 use crate::Share;
-use crate::form::{F32_FORM, Load, Pins};
+use crate::form::{Load, Pins};
 use crate::kernels::MapStage;
 use crate::recipe::{Compute, Knobs};
 use crate::rule::Rule;
 use crate::select::Home;
 use crate::sites::Pattern;
-use crate::{Error, Size, Unsupported};
 pub(crate) use own::{SwaRing, kept_flags, sliding_ring_window};
-pub use own::{sliding_ring, sliding_ring_slack};
 pub use pin::{yoco_tail, yoco_tap_back};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tessera_codegen::kept::Layout;
-use tessera_graph::{
-    Composite, DType, DimName, Graph, NodeId, Op, Parts, Placement, Region, Role, Select, Shape,
-    Stage, View,
-};
+use tessera_graph::{DType, DimName, Graph, NodeId, Op, Parts, Placement, Region, Stage, View};
 
 /// Default max rows per launch for a sliding-window graph.
 pub const RING_CHUNK: usize = 2048;
@@ -114,8 +111,8 @@ pub struct Tree<'a> {
     pub(crate) early_outputs: Vec<bool>,
     /// Gather stages whose wire stays f32 for masked top-k.
     f32_wires: Vec<T>,
-    /// Elements, shape and type of each input port.
-    pub ports: Vec<(usize, Vec<usize>, DType)>,
+    /// Elements, shape and storage form of each input port.
+    pub ports: Vec<(usize, Vec<usize>, &'static dyn Load)>,
     /// The sizes this tree was viewed at.
     pub(crate) sizes: Vec<(DimName, u64)>,
     /// Where kept rows lie.
@@ -179,6 +176,8 @@ pub struct Tree<'a> {
     screens: Vec<(T, T)>,
     /// Sole logits matmul node lowered to screened bounds.
     screen_node: Option<T>,
+    /// Per node: Bent/Semi-Bent sign-flip flag for KV Hadamard.
+    kv_rad: Vec<bool>,
 }
 
 /// Rows that lower to `Map`. Other stages lower unfused.
@@ -209,104 +208,6 @@ macro_rules! map_arm {
 
 tessera_graph::stages!(map_stages);
 
-/// Which graph nodes lie inside a MoE region.
-fn moe_nodes(g: &Graph) -> Vec<bool> {
-    let mut mask = vec![false; g.nodes.len()];
-    for region in &g.regions {
-        if region.kind == Composite::Moe {
-            for slot in &mut mask[region.start.0 as usize..region.end.0 as usize] {
-                *slot = true;
-            }
-        }
-    }
-    mask
-}
-
-/// Which nodes the outputs depend on.
-fn needed(g: &Graph, outputs: &[usize]) -> Vec<bool> {
-    let mut needed = vec![false; g.nodes.len()];
-    for &o in outputs {
-        needed[o] = true;
-    }
-    for i in (0..g.nodes.len()).rev() {
-        if needed[i] {
-            for a in &g.nodes[i].args {
-                needed[a.0 as usize] = true;
-            }
-        }
-    }
-    needed
-}
-
-/// Whether `ids` is a causal `top_k` covering every key.
-fn all_causal(tree: &Tree, args: &[T]) -> bool {
-    let [_, k, _, _, positions, ids] = *args else {
-        return false;
-    };
-    let Some(&most) = tree.node(k).shape.get(1) else {
-        return false;
-    };
-    let top = tree.node(ids);
-    if !matches!(
-        top.term,
-        Term::Op(Op::Select(tessera_graph::Select::TopK { .. }))
-    ) {
-        return false;
-    }
-    if !top.shape.last().is_some_and(|&picks| most <= picks) {
-        return false;
-    }
-    let seen = tree.node(top.args[0]);
-    matches!(seen.term, Term::Stage(Stage::Causal))
-        && seen.shape.last() == Some(&most)
-        && seen.args.get(1) == Some(&positions)
-}
-
-/// Each axis of `s`, fixed or affine in `upto`.
-fn sized(
-    g: &Graph,
-    sizes: &[(DimName, u64)],
-    upto: &[DimName],
-    s: &Shape,
-) -> Result<Vec<Extent>, Error> {
-    // `e` with `vary` at `value`, other sizes as given.
-    let at = |e: &tessera_graph::DimExpr, vary: DimName, value: u64| {
-        let size = |name| match name == vary {
-            true => Some(value),
-            false => lookup(sizes, name),
-        };
-        e.value(&g.dims, &size).map(|v| v as i64)
-    };
-    let most = |e: &tessera_graph::DimExpr| {
-        let size = |name| lookup(sizes, name);
-        e.value(&g.dims, &size).map(|n| n as usize)
-    };
-    let dim = |e: &tessera_graph::DimExpr| -> Option<Extent> {
-        let most = most(e)?;
-        let mut runtime = None;
-        for name in upto {
-            let (v0, v1, v2) = (at(e, *name, 0)?, at(e, *name, 1)?, at(e, *name, 2)?);
-            if v0 == v1 && v1 == v2 {
-                continue;
-            }
-            // At most one runtime dimension, entering linearly.
-            let (mul, add) = (v1 - v0, v0);
-            if v2 - v1 != mul || mul < 0 || runtime.is_some() {
-                return None;
-            }
-            runtime = Some(Extent::Dim {
-                name: *name,
-                mul: mul as usize,
-                add,
-                most,
-            });
-        }
-        Some(runtime.unwrap_or(Extent::Fixed(most)))
-    };
-    let all: Option<Vec<Extent>> = s.0.iter().map(dim).collect();
-    all.ok_or_else(|| Size::Shape(s.clone()).into())
-}
-
 impl<'a> Tree<'a> {
     /// How this launch treats recurrent state.
     pub fn keeping(&self) -> crate::Keeping {
@@ -314,331 +215,6 @@ impl<'a> Tree<'a> {
             Some(_) => crate::Keeping::Peeks,
             None => crate::Keeping::Stores,
         }
-    }
-
-    /// Views `entry` at these sizes, one node per row stage.
-    pub fn new(
-        g: &'a Graph,
-        entry: usize,
-        sizes: &[(DimName, u64)],
-        pins: &Pins,
-        kept: &'static dyn Layout,
-    ) -> Result<Self, Error> {
-        let parts = &Parts::even(1);
-        Self::upto(g, entry, Wants::ALL, sizes, &[], pins, kept, parts, 0)
-    }
-
-    /// The same, `upto` read at launch, as `rank` of `parts`.
-    #[allow(clippy::too_many_arguments, reason = "one view, every way it varies")]
-    pub fn upto(
-        g: &'a Graph,
-        entry: usize,
-        wants: Wants,
-        sizes: &[(DimName, u64)],
-        upto: &[DimName],
-        pins: &Pins,
-        kept: &'static dyn Layout,
-        parts: &Parts,
-        rank: u32,
-    ) -> Result<Self, Error> {
-        let Some(e) = g.entries.get(entry) else {
-            return Err(Unsupported::Entry(entry).into());
-        };
-        if e.outputs.len() > 31 && !matches!(wants, Wants::ALL | Wants::NONE | Wants::EARLY) {
-            return Err(Unsupported::Wants(entry).into());
-        }
-        let wanted = e.outputs.iter().enumerate().filter(|(i, _)| wants.has(*i));
-        let outputs: Vec<usize> = wanted.clone().map(|(_, o)| o.node.0 as usize).collect();
-        let all: Vec<usize> = e.outputs.iter().map(|o| o.node.0 as usize).collect();
-        let full = match all.is_empty() {
-            true => pin::entry_owned(g, entry),
-            false => needed(g, &all),
-        };
-        let mut roots = outputs.clone();
-        if wants == Wants::EARLY {
-            roots.extend(pin::early_keeps(g, &full));
-        } else if wants.0 != u32::MAX {
-            // Keep every append a full launch would make.
-            roots.extend((0..g.nodes.len()).filter(|&i| {
-                full[i]
-                    && (g.nodes[i].op.keeps()
-                        || matches!(g.nodes[i].op, Op::Qsa(q) if q.block_cache.is_some()))
-            }));
-        }
-        let needed = match wants.0 == u32::MAX {
-            true => full.clone(),
-            false => needed(g, &roots),
-        };
-        let base_pins = pins;
-        let labels = (!pins.spots.is_empty()).then(|| crate::recipe::labels(g));
-        let mut spotted: HashMap<&str, Pins> = HashMap::new();
-        let (roles, role_clash, post_f32) =
-            pin::output_roles(g, entry, base_pins, labels.as_deref(), &mut spotted);
-        let in_moe = moe_nodes(g);
-        let exact = pin::exact_f32(g);
-        let masked_topk = pin::masked_topk_f32(g, &full, parts.ranks());
-        let is_quant = |f: &'static dyn Load| matches!(f.name(), "int4" | "nvfp4");
-        let wants_int4 =
-            is_quant(pins.kept) || pins.spots.iter().any(|s| s.kept.is_some_and(is_quant));
-        let mla_int4 = if wants_int4 {
-            own::mla_int4_plan(g, sizes, entry, &needed)
-        } else {
-            own::MlaInt4Plan::default()
-        };
-        let kept_forms = pin::kept_forms(g, base_pins, labels.as_deref(), &mut spotted, &mla_int4);
-        let mut tree = Tree {
-            g,
-            input_scales: pins.input_scales.clone(),
-            nodes: Vec::with_capacity(g.nodes.len()),
-            elements: Vec::with_capacity(g.nodes.len()),
-            readers: Vec::new(),
-            use_off: Vec::new(),
-            use_dst: Vec::new(),
-            is_output: Vec::new(),
-            roots: Vec::new(),
-            outputs: Vec::new(),
-            output_forms: Vec::new(),
-            early_outputs: Vec::new(),
-            f32_wires: Vec::new(),
-            ports: Vec::new(),
-            sizes: sizes.to_vec(),
-            kept,
-            kept_form: pins.kept,
-            act_dtypes: pins.act_dtypes,
-            kept_forms,
-            kept_rows: None,
-            kept_alloc_rows: None,
-            index_rows: None,
-            compute: Compute::default(),
-            computes: Vec::new(),
-            knobs: Knobs::default(),
-            group_bytes: usize::MAX,
-            msl_bfloat: false,
-            tensor_ops: false,
-            is_cuda: false,
-            favored: None,
-            barred: Vec::new(),
-            scoped: Vec::new(),
-            labels: Vec::new(),
-            chip: String::new(),
-            units: 0,
-            lanes: crate::module::LANES,
-            tile_lanes: tessera_codegen::TILE_LANES,
-            config: None,
-            parts: parts.clone(),
-            rank,
-            shares: Vec::with_capacity(g.nodes.len()),
-            at: Vec::new(),
-            ends: Vec::new(),
-            regions_at: HashMap::new(),
-            kept_appends: Vec::new(),
-            sparse_kept: Vec::new(),
-            kept_rings: Vec::new(),
-            screens: Vec::new(),
-            screen_node: None,
-        };
-        for port in &e.inputs {
-            let extents = sized(g, sizes, upto, &port.ty.shape)?;
-            let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
-            let len = shape.iter().product();
-            tree.ports.push((len, shape, port.ty.dtype));
-        }
-        // Each graph node's value, as a view node.
-        let mut at: Vec<Option<T>> = vec![None; g.nodes.len()];
-        // A rotated weight's leaves: codes, `suh`, `svh`.
-        let mut turned: Vec<Option<[T; 3]>> = vec![None; g.nodes.len()];
-        // Sliced views of replicated nodes for owned readers.
-        let mut sliced: HashMap<(T, usize, usize), T> = HashMap::new();
-        for i in (0..g.nodes.len()).filter(|i| needed[*i]) {
-            let pins = pin::pins_for(i, base_pins, labels.as_deref(), &mut spotted);
-            let n = &g.nodes[i];
-            let mut extents = sized(g, sizes, upto, &n.ty.shape)?;
-            let share = own::split_extents(n, &mut extents, parts, rank)?;
-            let full_row = extents.first().copied();
-            own::own_extents(n, &mut extents, parts, rank)?;
-            let shape: Vec<usize> = extents.iter().map(Extent::most).collect();
-            let from = NodeId(i as u32);
-            let missing = || Error::from(Unsupported::Unread { node: i });
-            let args: Result<Vec<T>, Error> =
-                (n.args.iter().map(|a| at[a.0 as usize].ok_or_else(missing))).collect();
-            let mut args = args?;
-            if !matches!(&n.op, Op::Row(_))
-                || n.args.first().is_some_and(
-                    |a| matches!(g.node(*a).ty.placement, Placement::Owned { axis } if axis > 0),
-                )
-            {
-                own::slice_owned_args(&mut tree, g, n, &mut args, &mut sliced);
-            }
-            own::slice_matmul_k(&mut tree, g, n, &mut args);
-            own::slice_bias_heads(&mut tree, g, n, &mut args);
-            let form = match &n.op {
-                Op::Weight(w) => base_pins.form(&g.weights[*w as usize].path),
-                Op::Input { .. } => tessera_codegen::form::of(n.ty.dtype),
-                Op::View(View::Reshape(_)) => tree.node(args[0]).form,
-                _ if !n.ty.dtype.is_float() => tessera_codegen::form::of(n.ty.dtype),
-                Op::Append(k) if matches!(pins.kept.name(), "int4" | "nvfp4") => {
-                    pin::kept_quant(&mla_int4, *k, pins.kept)
-                }
-                Op::Append(_) => pins.kept,
-                _ if exact[i] || role_clash[i] => F32_FORM,
-                Op::Mask(_) | Op::View(_) | Op::Select(Select::Gather | Select::Take)
-                    if masked_topk[i].is_some() =>
-                {
-                    F32_FORM
-                }
-                op if let Some(f) =
-                    pin::gather_view_form(&tree, op, n.ty.placement, &args, roles[i]) =>
-                {
-                    f
-                }
-                op => pin::pinned_form(pins, op, None, roles[i], in_moe[i]),
-            };
-            // Kernels read whole blocks, so a row holds whole ones.
-            let split = matches!(n.ty.placement, Placement::Split { .. })
-                && !matches!(
-                    &n.op,
-                    Op::View(View::Reshape(_)) | Op::Weight(_) | Op::Input { .. }
-                );
-            let form = match &n.op {
-                Op::Row(_) => form,
-                _ => pin::fit_align(form, &shape, split, n.ty.dtype.is_float(), i)?,
-            };
-            if tree.propagate_turn(i, (&shape, &extents), &mut at, &mut turned) {
-                continue;
-            }
-            let rotated = |a: &NodeId| turned[a.0 as usize].is_some();
-            let read = |(j, a): (usize, &NodeId)| rotated(a) && (n.op != Op::Matmul || j != 1);
-            if n.args.iter().enumerate().any(read) {
-                return Err(Unsupported::Turned { node: i }.into());
-            }
-            if let (Op::Weight(w), Some(screen)) = (&n.op, form.screen()) {
-                at[i] = Some(tree.screened(*w, (&shape, &extents), share, screen, from)?);
-                continue;
-            }
-            if let (Op::Weight(w), Some(codes)) = (&n.op, form.codes()) {
-                let parts = tree.turned(*w, (&shape, &extents), share, form, codes, from)?;
-                at[i] = Some(parts[0]);
-                turned[i] = Some(parts);
-                continue;
-            }
-            let weight = n.args.get(1).filter(|_| n.op == Op::Matmul);
-            if let Some(parts) = weight.and_then(|w| turned[w.0 as usize]) {
-                at[i] = Some(tree.turn(args[0], parts, (&shape, &extents), form, from));
-                continue;
-            }
-            let int4_active =
-                (mla_int4.has_mla_kept || mla_int4.has_gqa_rot) && pins.kept.name() == "int4";
-            if int4_active {
-                if mla_int4.rot_arg0[i] {
-                    args[0] = tree.add_hadamard(args[0], from);
-                } else if mla_int4.rot_prefix_arg0[i] {
-                    args[0] = tree.rotate_mla(args[0], from);
-                }
-            }
-            let bypass = matches!(
-                &n.op,
-                Op::Attend(a) if a.ragged && a.picked && !a.tree && a.mask == tessera_graph::Mask::Causal
-            ) && all_causal(&tree, &args);
-            let mut push = |term: Term, args: Vec<T>, node_form: &'static dyn Load| {
-                let (shape, extents) = (shape.clone(), extents.clone());
-                let node = Node::new(term, args, (shape, extents), node_form, from);
-                tree.add(node, share.filter(|_| matches!(n.op, Op::Weight(_))))
-            };
-            let mut built = match &n.op {
-                Op::Input { entry: e, port } if *e as usize == entry => {
-                    push(Term::Leaf(Home::Input(*port)), args, form)
-                }
-                Op::Weight(w) => push(Term::Leaf(Home::Weight(*w)), args, form),
-                Op::Input { .. } => return Err(Unsupported::EntryInput.into()),
-                Op::Row(r) => pin::lower_row(
-                    &mut tree,
-                    g,
-                    i,
-                    r,
-                    &args,
-                    (&shape, &extents),
-                    full_row,
-                    (
-                        pins,
-                        roles[i],
-                        role_clash[i],
-                        masked_topk[i],
-                        exact[i] || post_f32[i],
-                        in_moe[i],
-                    ),
-                    &mut sliced,
-                )?,
-                Op::Attend(a) if bypass => {
-                    let mut plain = a.clone();
-                    plain.picked = false;
-                    let mut kept = args[..5].to_vec();
-                    let extra = [a.sinks_arg(), a.rel_bias_arg(), a.slot_bias_arg()];
-                    for i in extra.into_iter().flatten() {
-                        kept.push(args[i]);
-                    }
-                    push(Term::Op(Op::Attend(plain)), kept, form)
-                }
-                op => push(Term::Op(op.clone()), args, form),
-            };
-            if int4_active {
-                if mla_int4.rot_out[i] {
-                    built = tree.add_hadamard(built, from);
-                } else if mla_int4.rot_prefix_out[i] {
-                    built = tree.rotate_mla(built, from);
-                }
-            }
-            at[i] = Some(built);
-        }
-        tree.at = at;
-        for (i, r) in g.regions.iter().enumerate() {
-            if let Some(t) = tree.anchor(r) {
-                tree.regions_at.entry(t).or_default().push(i);
-            }
-        }
-        let len = tree.nodes.len();
-        (tree.ends, tree.readers, tree.is_output) =
-            (vec![false; len], vec![0; len], vec![false; len]);
-        tree.index_kept();
-        for (_, out) in wanted {
-            let o = out.node.0 as usize;
-            let t = tree.at[o].expect("outputs are needed");
-            (tree.readers[t.0 as usize], tree.is_output[t.0 as usize]) =
-                (tree.readers[t.0 as usize] + 1, true);
-            let shape = sized(g, sizes, upto, &g.nodes[o].ty.shape)?;
-            let ps = (base_pins, labels.as_deref(), &spotted);
-            let f = pin::output_form(&tree, out, &role_clash, &masked_topk, &exact, ps)?;
-            tree.outputs
-                .push((t, shape.iter().map(Extent::most).collect()));
-            tree.output_forms.push(f);
-            tree.early_outputs.push(out.role == Role::Taps);
-        }
-        if tree.outputs.len() <= 1 {
-            tree.early_outputs.clear();
-        }
-        (tree.use_off, tree.use_dst) =
-            pin::build_users(&tree.nodes, &mut tree.readers, &tree.is_output);
-        tree.roots = (0..len)
-            .map(|i| {
-                let t = T(i as u32);
-                tree.leaf(t) || tree.appends(t) || tree.readers[i] > 1 || tree.is_output[i]
-            })
-            .collect();
-        if wants.is_screened() {
-            let logits: Vec<T> = e
-                .outputs
-                .iter()
-                .enumerate()
-                .filter(|(i, o)| wants.has(*i) && o.role == Role::Logits)
-                .filter_map(|(_, o)| tree.at[o.node.0 as usize])
-                .collect();
-            if let [t] = logits[..]
-                && tree.readers[t.0 as usize] == 1
-                && tree.node(t).term == Term::Op(Op::Matmul)
-            {
-                tree.screen_node = Some(t);
-            }
-        }
-        Ok(tree)
     }
 
     /// Matrix-unit precision at `t`, with spot overrides.
@@ -661,7 +237,13 @@ impl<'a> Tree<'a> {
         self.elements.push(node.shape.iter().product());
         self.nodes.push(node);
         self.shares.push(share);
+        self.kv_rad.push(false);
         T(self.nodes.len() as u32 - 1)
+    }
+
+    /// Whether node `t` uses Bent/Semi-Bent KV sign flips.
+    pub fn is_kv_rad(&self, t: T) -> bool {
+        self.kv_rad.get(t.0 as usize).copied().unwrap_or(false)
     }
 
     /// Whether `t` reuses its input buffer without copying.
@@ -834,7 +416,9 @@ impl<'a> Tree<'a> {
     /// A weight's bytes, at its exact span when mixed.
     pub fn weight_span(&self, t: T, pins: &Pins) -> usize {
         let n = self.node(t);
-        if let Term::Leaf(Home::Weight(w)) = n.term {
+        if !pins.mixed.is_empty()
+            && let Term::Leaf(Home::Weight(w)) = n.term
+        {
             let p = tessera_graph::PathSeg::dotted(&self.g.weights[w as usize].path);
             if let Some(b) = pins.mixed_bytes(&p, self.share(t), &n.shape) {
                 return b;
@@ -869,6 +453,13 @@ impl<'a> Tree<'a> {
             t = self.node(t).args[0];
         }
         t
+    }
+    /// Whether `t` writes fixed kept state, not appended rows.
+    pub(crate) fn kept_state(&self, t: T) -> bool {
+        matches!(
+            &self.node(t).term,
+            Term::Op(Op::GroupIndex(_) | Op::Qsa(_) | Op::Compact(_) | Op::CacheComp(_))
+        )
     }
     /// Whether a region rule claims `t` as an output.
     pub(crate) fn end(&self, t: T) -> bool {
@@ -914,6 +505,9 @@ impl<'a> Tree<'a> {
     }
     /// Graph region indices anchored at `t`.
     pub fn regions_at(&self, t: T) -> &[usize] {
+        if self.regions_at.is_empty() {
+            return &[];
+        }
         self.regions_at.get(&t).map_or(&[], Vec::as_slice)
     }
     /// The tree node holding graph node `id`'s value.
@@ -928,21 +522,6 @@ impl<'a> Tree<'a> {
     /// This rank's `(first, count)` of `whole` along a split axis.
     pub(crate) fn split_part(&self, whole: usize, groups: u32) -> Option<(usize, usize)> {
         self.parts.split_part(whole, groups, self.rank as usize)
-    }
-
-    /// Roots inside a cover at `t`. `None` if one leaks.
-    pub(crate) fn absorbs(&self, t: T, reads: &[T], writes: &[T]) -> Option<Vec<T>> {
-        pin::absorbs(self, t, reads, writes)
-    }
-
-    /// Roots inside a cover with `(used, total)` shares.
-    pub(crate) fn absorbs_shares(
-        &self,
-        t: T,
-        reads: &[T],
-        writes: &[T],
-    ) -> Option<Vec<(T, usize, usize)>> {
-        pin::absorbs_shares(self, t, reads, writes)
     }
 
     /// Tree nodes a cover computes, with extra writes.
@@ -976,6 +555,7 @@ impl<'a> Tree<'a> {
     pub(crate) fn covered_with(&self, t: T, reads: &[T], writes: &[T]) -> Vec<NodeId> {
         let nodes = self.inside_with(t, reads, writes);
         let mut from: Vec<NodeId> = nodes.iter().map(|n| self.node(*n).from).collect();
+        from.sort_unstable();
         from.dedup();
         from
     }

@@ -12,8 +12,8 @@ use tessera_codec_qwen35 as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc;
 use std::time::Instant;
+pub(crate) use tessera_engine_batch::ends;
 use tessera_engine_forward::owned::{Ranked, stage_ranked};
 use tessera_engine_forward::probe::FIRST;
 pub(crate) use tessera_engine_forward::probe::launch_of;
@@ -61,8 +61,7 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
-    DEFAULT_RAM_CAP, draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs,
-    lower_recipe,
+    draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs, lower_recipe,
 };
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner,
@@ -78,10 +77,11 @@ pub use tessera_engine_hooks::{
     PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales,
 };
 pub use tessera_speculate::{
-    BatchDFlash, BatchDfly, BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter,
-    DualSelector, DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats,
-    Speculate, is_live_spec,
+    BatchMtp, CostModel, DflyDrafter, DflySpeculate, DraftProbe, Drafter, DualSelector,
+    DualSpeculate, ModeTokens, MtpDrafter, MtpSpeculate, SpecLen, SpecStats, Speculate,
+    is_live_spec,
 };
+pub use tessera_speculate_flash::{BatchDFlash, BatchDfly};
 
 // The front end reaches the engine crates only through these.
 pub use tessera_codec as codec;
@@ -109,6 +109,7 @@ macro_rules! metric {
         $crate::settings::declare_metric!($($tt)*);
     };
 }
+pub use tessera_engine_forward::steer;
 pub use tessera_graph as graph;
 pub use tessera_graph::{
     Bf16, DType, DimExpr, DimName, E4M3, EpPart, F16, Graph, Op, Outer, Parts, PathSeg, Placement,
@@ -118,6 +119,7 @@ pub use tessera_graph_passes as graph_passes;
 pub use tessera_graph_passes::{MoeShard, shard_mode};
 pub use tessera_interp::{Tensor, bind, fold};
 pub use tessera_kv as kv;
+pub use tessera_kv::steering::{SteerSelection, SteeringPlan};
 pub use tessera_lower::kept::LAYOUTS;
 pub use tessera_lower::module::{BASES, Entry as KnobEntry, MODULES, Target};
 pub use tessera_lower::{
@@ -204,6 +206,8 @@ pub struct Engine {
     /// Carries rank 0's launches to the other ranks.
     control: Option<Box<dyn comm::Transport>>,
     control_broken: bool,
+    /// Ranks sharing this host's memory domain.
+    local_ranks: usize,
     /// Active profiling mode, dynamic or periodic.
     profile: Option<ranks::ProfileMode>,
     /// Requests that ask for a profile, under dynamic profiling.
@@ -218,6 +222,7 @@ pub struct Engine {
     ple_guard: Option<tessera_run::sizer::PleGuard>,
     /// Per-slot pre-encoded visual prompt state for multimodal models.
     slot_visual: Vec<Option<VisualPrompt>>,
+    controls: Vec<[u32; 2]>,
     kv_store: Option<tessera_kv::KvStore>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
@@ -251,19 +256,16 @@ pub struct Engine {
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
     pressure_steps: u32,
+    /// Whether the prior pressure check already MRU-trimmed under `Full`.
+    pressure_full: bool,
     /// MongrelKV plan and per-slot SWA skip offsets.
     pub(crate) mongrel: crate::mongrel::MongrelSlotState,
 }
 
 /// Launches between unified-memory pressure checks.
 const PRESSURE_CHECK_STEPS: u32 = 64;
-
-/// Each slot's last row in `rows`, in order.
-pub(crate) fn ends(rows: &[Row]) -> Vec<u32> {
-    let last = |(i, r): (usize, &Row)| !rows[i + 1..].iter().any(|o| o.slot == r.slot);
-    let at = rows.iter().enumerate().filter(|&p| last(p));
-    at.map(|(i, _)| i as u32).collect()
-}
+/// Active prefill + decode-1 plans kept on first `CacheTrim::Full`.
+const FULL_KEEP_PLANS: usize = 2;
 
 /// Flattens raw recipe kernel overrides with `<tessera/...>` imports.
 fn flatten_override(
@@ -373,7 +375,7 @@ impl Engine {
             .as_ref()
             .map_or(context, |p| context.min(p.config.c_max()));
         let (alloc_rows, min_pool_pages, max_pool_pages) =
-            lanes::dynamic_kv_bounds(recipe, slots, pool_ctx, &device);
+            lanes::dynamic_kv_bounds(recipe, slots, pool_ctx, &device, settings);
         let device = match alloc_rows {
             Some(rows) => device.with_kept_alloc(Some(rows)),
             None => device,
@@ -419,6 +421,7 @@ impl Engine {
             )?,
             None => Ranked::default(),
         };
+        let local_ranks = device.ranks().max(1);
         let engine = Self {
             graph,
             owned,
@@ -447,6 +450,7 @@ impl Engine {
             vocab,
             control: None,
             control_broken: false,
+            local_ranks,
             profile: settings.profile.map(|every| ranks::ProfileMode::Periodic {
                 every,
                 done: 0,
@@ -458,6 +462,7 @@ impl Engine {
             ranks: None,
             ple: None,
             ple_guard: None,
+            controls: Vec::new(),
             slot_visual: vec![None; slots],
             kv_store: None,
             pending_copies: Vec::new(),
@@ -480,6 +485,7 @@ impl Engine {
             bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
+            pressure_full: false,
             mongrel: crate::mongrel::MongrelSlotState::new(slots),
         };
         engine.check_bounded_layout()?;
@@ -965,36 +971,26 @@ impl Engine {
     fn trim_pressure(&mut self) -> Result<(), Error> {
         self.pressure_steps = self.pressure_steps.wrapping_add(1);
         let (n, steps) = (self.plans.len(), self.plans.total_steps());
-        match self.runner.check_memory_pressure(n, steps)? {
-            CacheTrim::None => {}
-            CacheTrim::Partial => {
-                if self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0 {
-                    trim_heap();
-                }
-            }
+        let trim = self.runner.check_memory_pressure(n, steps)?;
+        self.pressure_full = matches!(trim, CacheTrim::Full) && !self.pressure_full;
+        let trimmed = match trim {
+            CacheTrim::None => return Ok(()),
+            CacheTrim::Partial => self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0,
             CacheTrim::Full => {
-                self.plans.clear();
+                match self.pressure_full {
+                    true => _ = self.plans.trim_to(FULL_KEEP_PLANS, PRESSURE_KEEP_STEPS),
+                    false => self.plans.clear(),
+                }
                 self.plans.set_unified(self.runner.platform().integrated);
-                trim_heap();
+                true
             }
-        }
+        };
+        _ = trimmed.then(trim_heap);
         Ok(())
     }
 
     /// Rejects control exchanges after an earlier failed visual round.
     pub(crate) fn check_control(&self) -> Result<(), Error> {
         (!self.control_broken).then_some(()).ok_or(Error::Wire)
-    }
-
-    /// Decodes greedily after `request.tokens`, one event per token.
-    pub fn generate(&mut self, request: Request, emit: &mut dyn FnMut(Event)) -> Result<(), Error> {
-        let (events, taken) = mpsc::channel();
-        let mut batch = Batch::new(self, Box::new(Fair));
-        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
-        while batch.step()? {
-            taken.try_iter().for_each(&mut *emit);
-        }
-        taken.try_iter().for_each(emit);
-        Ok(())
     }
 }

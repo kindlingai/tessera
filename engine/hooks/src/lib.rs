@@ -34,6 +34,7 @@ pub mod rank_wire;
 #[cfg(test)]
 mod rank_wire_test;
 pub mod sample;
+pub use tessera_kv::steering;
 #[cfg(test)]
 mod sample_test;
 mod slot_snaps;
@@ -65,14 +66,15 @@ pub use mongrel::{
     SwaPolicy, decode_hex, escape_salt, load_page, parse_rope, read_key_file, verify_bytes,
 };
 pub use place::{
-    Place, open_rank, own_shared, own_unshard_elems, resolve_activations, resolve_engine,
-    stored_device,
+    Place, min_gather_elems, open_rank, own_shared, own_unshard_elems, resolve_activations,
+    resolve_engine, stored_device,
 };
 pub use ple::{PleConfig, PleRowFormat, PleShard, PleStore, PleTable, TrellisScales};
 pub use sample::{PhaseState, Sampler, ThinkLimit, ThinkPhase, Thought, TokenSeq};
 pub use slot_snaps::{
     SlotSnaps, StateOp, check_launch_head, decode_head, decode_launch, decode_state_frame,
-    encode_head, encode_launch, encode_state_frame, release_snaps, snap_need, state_ops_fit,
+    encode_head, encode_launch, encode_state_frame, exact_tail_split, release_snaps, snap_need,
+    state_ops_fit,
 };
 pub use taps::{
     Pick, TapsBuf, TapsIn, TapsSlice, VerifyOut, VerifyRows, copy_pad_rows, read_cols_at,
@@ -106,6 +108,8 @@ impl PartialEq for Cancel {
 /// Tokens to continue, and when to stop.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Request {
+    #[serde(skip)]
+    pub steering: steering::SteerSelection,
     pub tokens: Vec<u32>,
     pub max_tokens: usize,
     /// Minimum tokens before stop ids end the answer.
@@ -240,8 +244,14 @@ impl Request {
             think_phase.push(u32::from(p.inside));
         }
         w.u32(self.max_tokens.min(u32::MAX as usize) as u32)
-            .u32(self.min_tokens.min(u32::MAX as usize) as u32)
-            .u32s(&self.tokens)
+            .u32(self.min_tokens.min(u32::MAX as usize) as u32);
+        if self.steering.scale_bits != 0 {
+            w.u32(u32::MAX)
+                .u32(self.steering.slot)
+                .u32(self.steering.scale_bits)
+                .raw(&self.steering.namespace.0);
+        }
+        w.u32s(&self.tokens)
             .u32s(&self.stop)
             .u32s(&think)
             .u32s(&think_phase);
@@ -258,6 +268,19 @@ impl Request {
     /// A request that `encode` wrote.
     pub fn decode(r: &mut Reader) -> Option<Self> {
         let (max_tokens, min_tokens) = (r.u32()? as usize, r.u32()? as usize);
+        let mut steering = steering::SteerSelection::default();
+        if r.0.starts_with(&u32::MAX.to_le_bytes()) {
+            r.u32()?;
+            steering.slot = r.u32()?;
+            steering.scale_bits = r.u32()?;
+            steering.namespace.0.copy_from_slice(r.take(70)?);
+            if steering.namespace.0[0] != 1
+                || steering.namespace.0[66..] != steering.scale_bits.to_le_bytes()
+                || !(0.0..=4.0).contains(&f32::from_bits(steering.scale_bits).abs())
+            {
+                return None;
+            }
+        }
         let (tokens, stop) = (r.u32s()?, r.u32s()?);
         let raw_think = r.u32s()?;
         let think = if raw_think.is_empty() {
@@ -306,6 +329,7 @@ impl Request {
             think_phase,
             logprobs,
             prompt_logprobs,
+            steering,
             sampling: sample::Sampling::decode(r)?,
             ..Self::default()
         })
@@ -465,6 +489,7 @@ pub type TapCb<'a> = &'a mut dyn FnMut(u64, usize) -> Result<(), Error>;
 
 /// The engine calls that speculative decoders make.
 pub trait Hooks {
+    fn set_steering(&mut self, _slot: u32, _selection: steering::SteerSelection) {}
     /// Maximum sequence length in tokens.
     fn context(&self) -> usize;
     /// Kept-row lanes the graph declares.
@@ -488,19 +513,24 @@ pub trait Hooks {
         0
     }
     /// Saves (`save`) or restores `slot`'s `snap` recurrent kept state.
-    fn copy_state(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
+    fn copy_state_local(&mut self, _slot: u32, _snap: u32, _save: bool) -> Result<bool, Error> {
         Ok(false)
     }
     /// Restores `src_slot`'s `snap` recurrent kept state into `dst_slot`.
-    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+    fn restore_state_local(
+        &mut self,
+        dst_slot: u32,
+        src_slot: u32,
+        snap: u32,
+    ) -> Result<bool, Error> {
         if dst_slot == src_slot {
-            self.copy_state(dst_slot, snap, false)
+            self.copy_state_local(dst_slot, snap, false)
         } else {
             Ok(false)
         }
     }
     /// Drops `slot`'s host-backed landmark snapshots but `keep`.
-    fn clear_state_snaps(&mut self, _slot: u32, _keep: &[u32]) {}
+    fn clear_state_snaps_local(&mut self, _slot: u32, _keep: &[u32]) {}
     /// Whether host memory has room for `n` more state snapshots.
     fn snap_room(&self, _n: usize) -> bool {
         true
@@ -528,7 +558,7 @@ pub trait Hooks {
         Ok(false)
     }
     /// Seeds `slot`'s PLE token history after prefix adoption.
-    fn seed_ple(&mut self, _slot: u32, _prefix: &[u32]) {}
+    fn seed_ple_local(&mut self, _slot: u32, _prefix: &[u32]) {}
     /// Floats per tapped row, if the full entry emits taps.
     fn tap_width(&self) -> Option<usize>;
     /// Floats per tapped row, if drafts may rewind slots.
@@ -651,7 +681,7 @@ pub trait Hooks {
         self.commit(rows)
     }
     /// Grows paged slots for `rows`, syncing host KV pages.
-    fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
+    fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error>;
     /// Copies leading rows of shared KV pages on this runner.
     fn copy_kept_pages(
         &mut self,
@@ -725,14 +755,14 @@ pub trait Hooks {
         false
     }
     /// Hints the next prefill chunk for background PLE prefetch.
-    fn hint_next_ple(&mut self, _rows: Vec<Row>) {}
+    fn hint_next_ple_local(&mut self, _rows: Vec<Row>) {}
     /// Hints the next linear (tapped) prefill chunk for PLE.
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {
-        self.hint_next_ple(rows);
+        self.hint_next_ple_local(rows);
     }
     /// Hints the next order-free prefill chunk for PLE.
     fn hint_ple_discard(&mut self, rows: Vec<Row>) {
-        self.hint_next_ple(rows);
+        self.hint_next_ple_local(rows);
     }
     /// Warms the PLE cache for upcoming rows in background.
     fn warm_ple(&mut self, _rows: Vec<Row>) {}

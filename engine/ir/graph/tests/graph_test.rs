@@ -194,6 +194,9 @@ fn cached_ops_keep() {
 
     let gi = |raw_state, group_cache| {
         Op::GroupIndex(GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: 4,
             rope: 8,
             theta: 1e4,
@@ -210,6 +213,82 @@ fn cached_ops_keep() {
         gi(None, Some(1)).keeps() && gi(None, Some(1)).stateful() && !gi(None, Some(1)).recurrent()
     );
     assert!(gi(Some(0), Some(1)).keeps() && gi(Some(0), Some(1)).recurrent());
+}
+
+#[test]
+fn group_index_owned() {
+    use tessera_graph::{DimName::*, GroupIndex, Placement, infer};
+
+    let (mut g, rep, own) = (
+        Graph::new(vec![
+            Dim::bounded(Rows, 16),
+            Dim::bounded(Context, 32),
+            Dim::fixed(Seqs, 2),
+            Dim::fixed(Heads, 4),
+            Dim::fixed(HeadDim, 16),
+        ]),
+        Placement::Replicated,
+        Placement::Owned { axis: 0 },
+    );
+    let f = |s: Vec<DimExpr>, p| TensorType {
+        shape: s.into(),
+        dtype: DType::F32,
+        placement: p,
+    };
+    g.kept = vec![
+        f(vec![Seqs.into(), 4u64.into(), 32u64.into()], rep),
+        f(vec![Seqs.into(), Context.into(), 4u64.into()], rep),
+    ];
+    let q = f(vec![Rows.into(), Heads.into(), HeadDim.into()], own);
+    let hw = f(vec![Rows.into(), Heads.into()], own);
+    let kv = f(vec![Rows.into(), HeadDim.into()], rep);
+    let ape = f(vec![4u64.into(), HeadDim.into()], rep);
+    let kn = f(vec![HeadDim.into()], rep);
+    let ids = TensorType::new([Rows], DType::U32);
+    let op = Op::GroupIndex(GroupIndex {
+        layer_norm: false,
+        rope_leading: false,
+        include_complete_cur: false,
+        ratio: 4,
+        rope: 8,
+        theta: 1e4,
+        eps: 1e-6,
+        group_topk: 2,
+        candidate_topk: 8,
+        raw_state: Some(0),
+        group_cache: Some(1),
+        tree: false,
+    });
+    let out = infer(&g, &op, &[&q, &hw, &kv, &kv, &ape, &kn, &ids, &ids]).unwrap();
+    assert_eq!(out.placement, own);
+    let hw_rep = f(vec![Rows.into(), Heads.into()], rep);
+    let kv_own = f(vec![Rows.into(), HeadDim.into()], own);
+    assert!(infer(&g, &op, &[&q, &hw_rep, &kv, &kv, &ape, &kn, &ids, &ids]).is_err());
+    assert!(infer(&g, &op, &[&q, &hw, &kv_own, &kv, &ape, &kn, &ids, &ids]).is_err());
+    // Cache width times ratio is `D`, and rope fits `D`.
+    let (args, mut odd) = ([&q, &hw, &kv, &kv, &ape, &kn, &ids, &ids], g.clone());
+    odd.kept[1] = f(vec![Seqs.into(), Context.into(), 3u64.into()], rep);
+    let Op::GroupIndex(gi) = op else {
+        unreachable!()
+    };
+    let wide = Op::GroupIndex(GroupIndex { rope: 32, ..gi });
+    assert!(infer(&odd, &op, &args).is_err() && infer(&g, &wide, &args).is_err());
+    let encoded = serde_json::to_value(gi).unwrap();
+    for flag in ["layer_norm", "rope_leading", "include_complete_cur"] {
+        assert!(encoded.get(flag).is_none());
+    }
+    assert_eq!(serde_json::from_value::<GroupIndex>(encoded).unwrap(), gi);
+    let csa = Op::GroupIndex(GroupIndex {
+        layer_norm: true,
+        rope_leading: true,
+        include_complete_cur: true,
+        ..gi
+    });
+    assert!(infer(&g, &csa, &args).is_err());
+    let ln = f(vec![2u64.into(), HeadDim.into()], rep);
+    assert!(infer(&g, &csa, &[&q, &hw, &kv, &kv, &ape, &ln, &ids, &ids]).is_ok());
+    let bad = f(vec![3u64.into(), HeadDim.into()], rep);
+    assert!(infer(&g, &csa, &[&q, &hw, &kv, &kv, &ape, &bad, &ids, &ids]).is_err());
 }
 
 #[test]

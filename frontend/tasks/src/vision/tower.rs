@@ -6,7 +6,7 @@ use crate::worker::spawn_ready;
 use std::sync::{Mutex, mpsc};
 use tessera_bundle::DecoderVision;
 pub(crate) use tessera_engine::codec::MakeInputs;
-use tessera_engine::codec::{Params, RawSpan, Tower, VisionCodec};
+use tessera_engine::codec::{Params, RawSpan, Room, Tower, VisionCodec};
 use tessera_engine::progress::Progress;
 use tessera_engine::{Compute, Dtype, Graph, Model, Pins, Recipe, Settings, Tensor, VisualPrompt};
 use tessera_engine::{VisualSpan, Weight};
@@ -150,9 +150,12 @@ impl VisionTower {
         self.codec.image_marks()
     }
 
-    /// Encodes one image for reuse across turns.
-    pub fn encode_image(&self, raw_image: &[u8]) -> Result<EncodedImage, Error> {
-        let (embeddings, hidden, raw_spans) = self.codec.encode(self, &[raw_image.to_vec()])?;
+    /// Encodes one image within `room` tokens for reuse across turns.
+    pub fn encode_image(&self, raw_image: &[u8], room: usize) -> Result<EncodedImage, Error> {
+        // The codec refuses images past `room` before the tower.
+        let room = Room::new(room);
+        let (embeddings, hidden, raw_spans) =
+            self.codec.encode(self, &[raw_image.to_vec()], room)?;
         let [(len, embed_off, grid_h, grid_w, row_stride)] = raw_spans.as_slice() else {
             return Err(format!("expected one visual span, got {}", raw_spans.len()).into());
         };
@@ -171,13 +174,15 @@ impl VisionTower {
         })
     }
 
-    /// Encodes images and expands placeholder tokens.
+    /// Encodes images within `room` tokens and expands placeholders.
     pub fn encode(
         &self,
         prompt: Vec<u32>,
         raw_images: &[Vec<u8>],
+        room: usize,
     ) -> Result<(Vec<u32>, VisualPrompt), Error> {
-        let (embeddings, hidden, raw_spans) = self.codec.encode(self, raw_images)?;
+        let (embeddings, hidden, raw_spans) =
+            self.codec.encode(self, raw_images, Room::new(room))?;
         if self.codec.prepend_visual() {
             let (expanded, spans) = prepend_spans(prompt, self.image_token, &raw_spans);
             return Ok((

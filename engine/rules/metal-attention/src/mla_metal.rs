@@ -1,21 +1,13 @@
 //! Native Metal grouped-Q split-K MLA attention kernels.
 
-use crate::attn_metal::lead_args;
 use crate::indexer_metal::{k_fmt_idx, kept_params, plain_fmt};
+use crate::lead_args;
 use tessera_graph::{Op, Order, View};
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored, kv_read, plain, writable};
 use tessera_lower::kept::{Dense, Layout};
 use tessera_lower::{
     Arg, Draft, Extent, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T, Term, Tree,
 };
-
-tessera_lower::knob_table! {
-    kernel "mla_metal";
-    splits, knob 1..=32, unset;
-    split_goal, knob 1..=256, dynamic;
-    split_min_keys = 256, knob 64..=4096;
-    bk32_min_rows = 128, knob 1..=65536;
-}
 
 const MMA_THREADS: usize = 512;
 const GEN_THREADS: usize = 256;
@@ -105,6 +97,16 @@ fn select_entry(
     None
 }
 
+tessera_lower::knob_table! {
+    kernel "mla_metal";
+    splits, knob 1..=32, unset;
+    split_goal, knob 1..=256, dynamic;
+    split_min_keys = 256, knob 64..=4096;
+    bk32_min_rows = 128, knob 1..=65536;
+    sg = 1, knob 0..=1;
+    tx32_max_splits = 2, knob 1..=32;
+}
+
 fn split_kv(tune: Tune<'_>, rows: usize, hgroups: usize, seen: usize) -> usize {
     let max_splits = (seen / 128).clamp(1, 32);
     if let Some(s) = tune.splits() {
@@ -159,7 +161,9 @@ impl Spec {
     }
 
     fn tile_keys(&self) -> usize {
-        if self.entry.contains("_bk32_") {
+        if self.entry.contains("_sg_") {
+            256
+        } else if self.entry.contains("_bk32_") {
             32
         } else if self.group_heads >= 16 {
             if self.kv_form.name() == "f32" { 8 } else { 16 }
@@ -179,7 +183,14 @@ impl Spec {
     emits = mla_emits,
     needs = mla_needs(&self.0),
     order = Order::PerConfig,
-    source = Source::metal(if self.0.tensor { SOURCE_M4 } else { SOURCE }, self.0.entry),
+    source = Source::metal(
+        if self.0.tensor {
+            tessera_metal_attention_tx::mla_source_m4(SOURCE_M4)
+        } else {
+            SOURCE
+        },
+        self.0.entry,
+    ),
     launches = mla_launches,
     load = mla_load,
 )]
@@ -543,6 +554,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     emit(spec, 0, false);
     let bk32 = rows >= tune.bk32_min_rows();
+    let sg = bk32
+        && tune.sg() != 0
+        && heads.is_multiple_of(64)
+        && (q_form.name() == "bf16" || (q_form.name() == "f32" && (rows >= 8 || seen >= 1024)));
     let tx_entry = match (width, out_width, heads <= 32, kv_form.name()) {
         (MLA_WIDTH, MLA_LATENT, true, "bf16") => Some((32, 256, 22_528, "mla_tx32_512_bf16")),
         (MLA_WIDTH, MLA_LATENT, true, "f16") => Some((32, 256, 22_528, "mla_tx32_512_f16")),
@@ -558,23 +573,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         (MLA_LATENT, MLA_LATENT, true, "int4_512") => {
             Some((32, 256, 20_480, "mla_tx32_nope_512_int4"))
         }
-        (MLA_LATENT, MLA_LATENT, false, "bf16") if bk32 => {
-            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_bf16"))
-        }
-        (MLA_LATENT, MLA_LATENT, false, "f16") if bk32 => {
-            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_f16"))
-        }
-        (MLA_LATENT, MLA_LATENT, false, "fp8") if bk32 => {
-            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_fp8"))
-        }
-        (MLA_LATENT, MLA_LATENT, false, "int4_512") if bk32 => {
-            Some((64, 512, 30_720, "mla_tx_nope_512_bk32_int4"))
-        }
-        (MLA_LATENT, MLA_LATENT, false, "bf16") => Some((64, 512, 24_576, "mla_tx_nope_512_bf16")),
-        (MLA_LATENT, MLA_LATENT, false, "f16") => Some((64, 512, 24_576, "mla_tx_nope_512_f16")),
-        (MLA_LATENT, MLA_LATENT, false, "fp8") => Some((64, 512, 24_576, "mla_tx_nope_512_fp8")),
-        (MLA_LATENT, MLA_LATENT, false, "int4_512") => {
-            Some((64, 512, 24_576, "mla_tx_nope_512_int4"))
+        (MLA_LATENT, MLA_LATENT, false, kv) => {
+            tessera_metal_attention_tx::mla_nope_entry(kv, bk32, sg)
         }
         _ => None,
     };
@@ -582,7 +582,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && matches!(q_form.name(), "f32" | "bf16")
     {
         let tx_splits = split_kv(tune, rows, heads.div_ceil(tx_gh), seen);
-        if tx_gh > 32 || tx_splits <= 2 {
+        if tx_gh > 32 || tx_splits <= tune.tx32_max_splits() {
             let cast_q = q_form.name() == "f32" && (rows >= 8 || seen >= 1024);
             let tx_spec = Spec {
                 splits: tx_splits,

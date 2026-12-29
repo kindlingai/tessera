@@ -127,7 +127,10 @@ impl crate::Drafter {
             | (u64::from(self.has_markov) << 2)
             | (u64::from(self.has_logits) << 3)
             | (u64::from(self.attend_tree) << 4)
-            | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8);
+            | (u64::from(self.wide_cached) << 5)
+            | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8)
+            | ((self.wide_block.unwrap_or(0) as u64) << 16)
+            | ((self.wide_k.unwrap_or(0) as u64) << 24);
         (
             &self.core,
             [
@@ -137,6 +140,31 @@ impl crate::Drafter {
                 flags,
             ],
         )
+    }
+
+    /// Optional wide draft block width from wide entries.
+    pub fn wide_block(&self) -> Option<usize> {
+        self.wide_block
+    }
+
+    /// Largest draft block width supported by this graph.
+    pub fn max_block(&self) -> usize {
+        self.wide_block.unwrap_or(self.block)
+    }
+
+    /// Optional wide draft token count per launch.
+    pub fn wide_draft_k(&self) -> Option<usize> {
+        self.wide_k
+    }
+
+    /// Whether cached-KV wide Entry 4 is available.
+    pub fn wide_cached(&self) -> bool {
+        self.wide_cached
+    }
+
+    /// Number of wide-block draft launches executed so far.
+    pub fn wide_launches(&self) -> u64 {
+        self.wide_launches
     }
 
     /// Draft-to-target focused-vocab remap table, if installed.
@@ -313,6 +341,8 @@ pub(crate) fn ttt_read_batch(
 
 /// Owned inputs for one DFlash tap batch launch.
 pub(crate) struct PackedTap {
+    pub(crate) entry: usize,
+    pub(crate) draft_k: usize,
     pub(crate) feeds: Vec<Option<Tensor>>,
     pub(crate) d2d: Vec<D2dCopy>,
     pub(crate) sizes: [(DimName, u64); 5],
@@ -549,8 +579,10 @@ impl DraftCore {
     ) {
         let page = self.lanes.as_ref().map_or(1, |l| l.page);
         let old = self.device.clone();
-        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
-        self.plans.clear();
+        let new_rows = new_pages * page;
+        self.device = old.clone().with_kept_alloc(Some(new_rows));
+        self.plans
+            .rebind_kept_alloc(old.generation(), self.device.generation(), new_rows);
         let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
         let plan = self
             .plans
@@ -626,7 +658,14 @@ impl DraftCore {
     }
 
     pub(crate) fn restore_device(&mut self, old: tessera_lower::Device) {
-        (self.device, _) = (old, self.plans.clear());
+        let failed_gen = self.device.generation();
+        self.device = old;
+        if let Some(old_rows) = self.device.kept_alloc_rows {
+            self.plans
+                .rebind_kept_alloc(failed_gen, self.device.generation(), old_rows);
+        } else {
+            self.plans.clear();
+        }
     }
 
     fn want_solo_grow(&self, sizes: &[(DimName, u64)]) -> usize {

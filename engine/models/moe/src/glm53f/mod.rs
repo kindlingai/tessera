@@ -127,6 +127,10 @@ impl Config {
         let idx_heads: u64 = k.read_or(&at, "index_n_heads", 32);
         let idx_dim: u64 = k.read_or(&at, "index_head_dim", 128);
         let idx_ratio: u64 = k.read_or(&at, "index_kpool", 4).max(1);
+        if !idx_dim.is_multiple_of(idx_ratio) {
+            let why = format!("must divide index_head_dim {idx_dim}");
+            k.misfit(&at.path("index_kpool"), why);
+        }
         let idx_topk: u64 = k.read_or(&at, "index_topk", 2048);
         let always_tail: bool = k.read_or(&at, "index_kpool_always_select_tail", true);
         let base_groups = (idx_topk / idx_ratio).max(1);
@@ -477,6 +481,9 @@ impl GlmIndexer {
             .add_vector(&self.k_bias);
         let kg = idx_g;
         let cfg = GroupIndex {
+            layer_norm: false,
+            rope_leading: false,
+            include_complete_cur: false,
             ratio: ix.ratio as u32,
             rope: 0,
             theta: 1.0,

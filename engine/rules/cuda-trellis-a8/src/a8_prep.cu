@@ -8,6 +8,8 @@ using namespace tessera;
 #ifndef A8_PREP_BLK
 #if defined(A8_SINGLE_NBLK) && A8_SINGLE_NBLK > 8
 #define A8_PREP_BLK 2
+#elif A8_GRAN == 2
+#define A8_PREP_BLK 6
 #else
 #define A8_PREP_BLK 4
 #endif
@@ -15,7 +17,7 @@ using namespace tessera;
 
 // Loads, scales and rotates four inputs of row `R`.
 #define A8_ROT_ROW(V, R)                                        \
-    trellis::load_x4(x + u64(R) * k + col, V);                  \
+    a8::load_x4_prep(x + u64(R) * k + col, V);                  \
     V[0] *= sc[0]; V[1] *= sc[1]; V[2] *= sc[2]; V[3] *= sc[3]; \
     trellis::wht128(V, trellis::INV_SQRT128)
 
@@ -23,6 +25,7 @@ using namespace tessera;
 // Single-pass token-scale prep for 8 rows across all K blocks.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     (void)phase;
     constexpr u32 NB = A8_SINGLE_NBLK;
     constexpr u32 G = (NB % 4u == 0u) ? 4u : ((NB % 2u == 0u) ? 2u : 1u);
@@ -51,6 +54,7 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
 // Single-pass block-scale prep, one 8-row tile per block.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     (void)phase;
     u32 c0 = blockIdx.x, r0 = blockIdx.y << 3u, rt = blockIdx.y >> 3u, sub = blockIdx.y & 7u;
     u32 nblk = k >> 7u, mt = (m + 63u) >> 6u, mpad = mt << 6u;
@@ -73,6 +77,7 @@ extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_pr
 // Phase 0 finds block maxima, phase 1 quantizes.
 extern "C" __global__ __launch_bounds__(A8_PREP_THREADS, A8_PREP_BLK) void a8_prep(
     const trellis::x_t* x, const float* suh, u32* out, u32 m, u32 k, u32 phase) {
+    TESSERA_PDL();
     u32 c0 = blockIdx.x, rt = blockIdx.y, r0 = rt << 6u, nblk = k >> 7u;
     u32 mt = (m + 63u) >> 6u, mpad = mt << 6u;
     u32 tid = threadIdx.x, lane = tid & 31u, j = tid >> 5u, col = (c0 << 7u) + (lane << 2u);

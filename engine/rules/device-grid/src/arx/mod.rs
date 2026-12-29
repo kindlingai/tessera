@@ -34,6 +34,7 @@ const SPLIT_KERNEL: &str = include_str!("arx_split.cu");
 const SELF_COPY: &str = include_str!("self_copy.cuh");
 const WIRE: &str = include_str!("arx_wire.cuh");
 const SPLIT: &str = include_str!("split.cuh");
+const RS: &str = include_str!("rs.cuh");
 
 /// Resolves an `#include` name for the ARX CUDA kernels.
 pub fn include(name: &str) -> Option<String> {
@@ -45,6 +46,7 @@ pub fn include(name: &str) -> Option<String> {
         "self_copy.cuh" => Some(SELF_COPY.to_string()),
         "arx_wire.cuh" => Some(WIRE.to_string()),
         "split.cuh" => Some(SPLIT.to_string()),
+        "rs.cuh" => Some(RS.to_string()),
         _ => None,
     }
 }
@@ -76,7 +78,7 @@ tessera_lower::knob_table! {
     pipe_gather_bytes = PIPE_GATHER_BYTES, knob 0..=128 << 20;
     direct_stage, knob 0..=1, dynamic;
     split_phase = 1, knob 0..=1;
-    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4"];
+    wire_fp4 = 0, knob ["off", "e2m1", "rfp4", "lm4", "lm6"];
     wire_fp4_ops = 0, knob 0..=2;
     min_blocks, knob 1..=16, unset;
 }
@@ -146,6 +148,7 @@ pub struct Arx<D: Device> {
     move_fwd: D::Kernel,
     split: Option<SplitKernels<D>>,
     fp4: Option<Fp4Kernels<D>>,
+    wire_fp4: u8,
     state: DeviceBuffer<D>,
     blocks: DeviceBuffer<D>,
     max_grid_cap: u32,
@@ -232,20 +235,25 @@ where
             allgather_uneven_bf16,
             move_fwd,
         ] = compile_tail(ctx, &text, &step)?;
-        let split = if resolved.split_phase {
+        let (split, split_text) = if resolved.split_phase {
             let mut split_text = flatten("arx_split.cu", SPLIT_KERNEL, &include, &options)?.text;
             if !prefix.is_empty() {
                 split_text = format!("{prefix}{split_text}");
             }
-            Some(SplitKernels::compile(ctx, &split_text, &step)?)
+            let compiled = SplitKernels::compile(ctx, &split_text, &step)?;
+            (Some(compiled), Some(split_text))
         } else {
-            None
+            (None, None)
         };
         let fp4 = if resolved.wire_fp4 > 0 {
             let fp4_text = format!("#define ARX_FP4_WIRE {}\n{text}", resolved.wire_fp4);
+            let fp4_split = split_text
+                .as_deref()
+                .map(|s| format!("#define ARX_FP4_WIRE {}\n{s}", resolved.wire_fp4));
             Some(Fp4Kernels::compile(
                 ctx,
                 &fp4_text,
+                fp4_split.as_deref(),
                 resolved.wire_fp4_ops,
                 &step,
             )?)
@@ -281,6 +289,7 @@ where
             move_fwd,
             split,
             fp4,
+            wire_fp4: resolved.wire_fp4,
             state,
             blocks,
             max_grid_cap: resolved.max_grid_cap,
@@ -399,11 +408,12 @@ where
         let ranks = self.mem.ranks as usize;
         let two_shot = self.mem.mesh || ranks == 4;
         let fp4_two = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.two.is_some());
+        let fp4_mode = if fp4_two { self.wire_fp4 } else { 0 };
         let elem_bytes = if bf16 { 2 } else { 4 };
         let total_bytes = len
             .checked_mul(elem_bytes)
             .ok_or_else(|| Error::Plan("arx sum byte size overflow".into()))?;
-        let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_two);
+        let first = sum_chunk_fit(len, wire, ranks, two_shot, self.two_shot_bytes, fp4_mode);
         let src_base = if first.0 < len && forward_overlap(from, to, total_bytes as u64) {
             self.launch_move_fwd(from, to, total_bytes as u64)?;
             to
@@ -421,7 +431,7 @@ where
                     ranks,
                     two_shot,
                     self.two_shot_bytes,
-                    fp4_two,
+                    fp4_mode,
                 )
             };
             let off_b = (off * elem_bytes) as u64;
@@ -601,7 +611,7 @@ where
         };
         let fp4 = wire == DType::Fp8 && self.fp4.as_ref().is_some_and(|k| k.rs.is_some());
         let fit = if fp4 {
-            fp4_send_fit(ranks)
+            fp4_send_fit(ranks, self.wire_fp4)
         } else {
             send_fit(wire, ranks)
         };
@@ -653,8 +663,14 @@ where
             && use_pipe_gather(wire, total, self.pipe_gather_bytes);
         let fp4 = wire == DType::Fp8 && pipelined && self.fp4.is_some();
         let max_part = match (pipelined, fp4, wire) {
-            (true, true, _) => (fp4_elems(ArxLink::SLOT_BYTES) / part_align) * part_align,
-            (true, false, _) => (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align,
+            (true, true, _) => {
+                let cap = (fp4_elems(ArxLink::SLOT_BYTES, self.wire_fp4) / part_align) * part_align;
+                balanced_part(part, cap, part_align)
+            }
+            (true, false, _) => {
+                let cap = (wire_elems(wire, ArxLink::SLOT_BYTES) / part_align) * part_align;
+                balanced_part(part, cap, part_align)
+            }
             (false, _, DType::Fp8) => wire_elems(wire, ArxLink::SLOT_BYTES - 4096),
             (false, _, _) => wire_elems(wire, ArxLink::SLOT_BYTES),
         };
@@ -671,7 +687,7 @@ where
             }
             let use_fp4 = fp4 && use_pipe;
             let wbytes = if use_fp4 {
-                fp4_bytes(n)
+                fp4_bytes(n, self.wire_fp4)
             } else {
                 wire_bytes(wire, n)
             };
@@ -874,6 +890,45 @@ where
         arx_err(self.launch_wait_norm(args))
     }
 
+    fn supports_split_gather_rows(&self, op: SliceOp) -> bool {
+        self.supports_split_gr(op)
+    }
+
+    fn gather_rows_send(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_gr_send(op))
+    }
+
+    fn gather_rows_wait(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_gr_wait(op))
+    }
+
+    fn supports_split_gather(&self, op: GatherOp<'_>) -> bool {
+        self.supports_split_ag(op)
+    }
+
+    fn gather_send(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        arx_err(self.launch_ag_send(op))
+    }
+
+    fn gather_wait(&mut self, op: GatherOp<'_>) -> Result<bool, tessera_run::Error> {
+        arx_err(self.launch_ag_wait(op))
+    }
+
+    fn supports_split_reduce_scatter(&self, op: SliceOp) -> bool {
+        self.supports_split_rs(op)
+    }
+
+    fn reduce_scatter_send(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_rs_send(op))
+    }
+
+    fn reduce_scatter_wait(&mut self, op: SliceOp) -> Result<bool, tessera_run::Error> {
+        self.check_wire(op.wire)?;
+        arx_err(self.launch_rs_wait(op))
+    }
     fn direct_stage(&self, bytes: usize, wire: DType, bf16: bool) -> Option<DirectStage> {
         let identity = (bf16 && wire == DType::Bf16) || (!bf16 && wire == DType::F32);
         let max_bytes = self.two_shot_bytes.min(ArxLink::DIRECT_SLOT_BYTES);

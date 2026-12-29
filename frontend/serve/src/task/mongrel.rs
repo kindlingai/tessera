@@ -155,8 +155,7 @@ pub(super) fn open_engine(
         tessera_engine::Engine::open_mongrel(graph, o.max_model_len, at.0, at.1)
             .map_err(|e| e.to_string())
     } else {
-        o.ranks
-            .open_bounded(links, graph, o.max_model_len, at, bounded)
+        o.open_target(links, graph, at, bounded)
     }
 }
 
@@ -184,6 +183,9 @@ pub(crate) fn build_config(
     }
     if has_tune {
         return Err("mongrel_kv cannot combine with --tune".into());
+    }
+    if o.steers() {
+        return Err("mongrel_kv cannot combine with --steering-profile".into());
     }
     if !o.ranks.alone() {
         return Err("mongrel_kv requires single-rank serving".into());

@@ -340,6 +340,11 @@ impl Engine {
 }
 
 impl Hooks for Engine {
+    fn set_steering(&mut self, slot: u32, sel: crate::SteerSelection) {
+        if let Some(dst) = self.controls.get_mut(slot as usize) {
+            *dst = [sel.slot, sel.scale_bits];
+        }
+    }
     fn context(&self) -> usize {
         self.context
     }
@@ -366,15 +371,20 @@ impl Hooks for Engine {
         usize::from(self.recurrent) * self.zigzag_ratio
     }
 
-    fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
+    fn copy_state_local(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, Error> {
         self.require_synced()?;
         self.state_copy(slot, snap, save, false)
     }
-    fn restore_state(&mut self, dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, Error> {
+    fn restore_state_local(
+        &mut self,
+        dst_slot: u32,
+        src_slot: u32,
+        snap: u32,
+    ) -> Result<bool, Error> {
         self.require_synced()?;
         self.state_load(dst_slot, src_slot, snap, false)
     }
-    fn clear_state_snaps(&mut self, slot: u32, keep: &[u32]) {
+    fn clear_state_snaps_local(&mut self, slot: u32, keep: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.clear_state_at(slot, keep, false),
             Err(_) => self.pending_state_ops = None,
@@ -402,7 +412,7 @@ impl Hooks for Engine {
         self.require_synced()?;
         Engine::copy_mark(self, slot, upto, bytes, save)
     }
-    fn seed_ple(&mut self, slot: u32, prefix: &[u32]) {
+    fn seed_ple_local(&mut self, slot: u32, prefix: &[u32]) {
         match self.require_synced() {
             Ok(()) => self.seed_ple_at(slot, prefix, false),
             Err(_) => self.pending_state_ops = None,
@@ -570,7 +580,7 @@ impl Hooks for Engine {
     }
     fn slot_visual_cut(&self, slot: u32, len: usize) -> usize {
         let visual = self.slot_visual.get(slot as usize).and_then(Option::as_ref);
-        crate::schedule::visual_cut(visual, len)
+        tessera_engine_batch::visual_cut(visual, len)
     }
     fn take_held(&mut self) -> Option<Profile> {
         self.held.take().map(|(_, p)| p)
@@ -612,7 +622,7 @@ impl Hooks for Engine {
         Engine::commit_rows(self, keep)
     }
 
-    fn grow_kept(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
+    fn grow_kept_local(&mut self, kept: &mut Kept, rows: &[Row]) -> Result<(), Error> {
         self.require_synced()?;
         self.grow_kept_at(kept, rows, false)
     }
@@ -647,7 +657,7 @@ impl Hooks for Engine {
         if history.is_empty() {
             return;
         }
-        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept.filter(|k| k.can_store(slot))) else {
             return;
         };
         if let Some(pages) = kept.pages(slot) {
@@ -663,7 +673,7 @@ impl Hooks for Engine {
         snaps: &[(usize, u32)],
         lead: bool,
     ) {
-        let (Some(d), Some(kept)) = (&self.kv_store, kept) else {
+        let (Some(d), Some(kept)) = (&self.kv_store, kept.filter(|k| k.can_store(slot))) else {
             return;
         };
         let page = d.page;
@@ -678,9 +688,20 @@ impl Hooks for Engine {
         }
         aligned.sort_unstable_by_key(|&(pos, _)| pos);
         aligned.dedup_by_key(|x| x.0);
-        let Some(&(max_pos, _)) = aligned.last() else {
+        let full_pos = (history.len() / page) * page;
+        let max_pos = aligned.last().map_or(0, |&(pos, _)| pos);
+        if max_pos < full_pos {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "warning: truncated stateful KV spill to {max_pos}/{full_pos} tokens; set kv:snap_floor_mib to adjust"
+                );
+            }
+        }
+        if max_pos == 0 {
             return;
-        };
+        }
         let Some(pages) = kept.pages(slot) else {
             return;
         };
@@ -702,7 +723,7 @@ impl Hooks for Engine {
     fn has_ple(&self) -> bool {
         Engine::has_ple(self)
     }
-    fn hint_next_ple(&mut self, rows: Vec<Row>) {
+    fn hint_next_ple_local(&mut self, rows: Vec<Row>) {
         self.hint_next_ple_at(rows, false);
     }
     fn hint_ple_linear(&mut self, rows: Vec<Row>) {
