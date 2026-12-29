@@ -201,7 +201,7 @@ fn centered_mmr_recall() {
     let v4_bg = normalize_l2(&[0.99, 0.05, 0.05, 0.0]);
     let vecs = vec![v0, v1_dup, v2_distinct, v3_bg, v4_bg];
     let centroid = unit_centroid(&vecs, 0..vecs.len()).unwrap();
-    let (dn, c) = (vec![(0, 0.90), (1, 0.89), (2, 0.86)], Some(&centroid));
+    let (dn, c) = (vec![(0, 0.90), (1, 0.89), (2, 0.86)], Some(&centroid[..]));
     assert!(fuse_gated_mmr(&[], &dn, &dn, &vecs, c, 1.8, 0.35, 2) == [0, 2]);
     // Centroid hubness removal surfaces a zero-keyword needle.
     let mut cfg = RecallConfig::sysmem();
