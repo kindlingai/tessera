@@ -228,7 +228,8 @@ fn check_tiered(
 #[test]
 fn attention_reads_tier_host() {
     let mut draws = Noise(91);
-    let [plain, sunk] = [false, true].map(|s| ragged_kept([2, 32, 64], Mask::Causal, [4, 2, 16], s));
+    let [plain, sunk] =
+        [false, true].map(|s| ragged_kept([2, 32, 64], Mask::Causal, [4, 2, 16], s));
     for (g, rule, step, sinks, dec) in [
         (&plain, "attend", "attend_rows", false, 4),
         (&plain, "flash", "flash_rows", false, 16),
