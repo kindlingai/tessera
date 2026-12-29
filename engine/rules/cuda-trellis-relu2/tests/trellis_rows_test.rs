@@ -145,8 +145,9 @@ fn row_parity_of([cooked, dead]: [bool; 2], [h, f]: [usize; 2], exact: &[u32], s
         plat.row = Some(row);
     }
     let e = 4usize;
-    let cfg = R2Cfg::new(e as u64, 2, h as u64, f as u64, true, true, true);
-    let g = ergo_moe_graph(row_cfg(cfg));
+    let mut cfg = row_cfg(R2Cfg::small());
+    (cfg.experts, cfg.hidden, cfg.ffn) = (e as u64, h as u64, f as u64);
+    let g = ergo_moe_graph(cfg);
     let mut rng = Noise(41 + h as u64 + exact.len() as u64);
     let up_p = pack_trellis(e, h, f, 8, &mut rng);
     let dn_p = row_set(cooked, [e, f, h], exact, &mut rng);
