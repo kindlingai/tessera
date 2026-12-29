@@ -2,7 +2,7 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::dual::DualSelector;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf};
+use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
@@ -144,7 +144,7 @@ pub fn dual_shrink_pool(core: &mut BatchCore<'_>, peer: &mut impl KeptPeer) -> R
     dual_shrink_pool_raw(&mut *core.target, &mut core.kept, peer, pct, idle)
 }
 
-pub(crate) fn dual_with_growth<P: KeptPeer>(
+pub fn dual_with_growth<P: KeptPeer>(
     core: &mut BatchCore<'_>,
     peer: &mut P,
     grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,
@@ -280,7 +280,7 @@ fn sync_kept_copies(
     res
 }
 
-pub(crate) fn dual_ensure_pages(
+pub fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
@@ -295,7 +295,7 @@ pub(crate) fn dual_ensure_pages(
     })
 }
 
-pub(crate) fn dual_ensure_slot_pages(
+pub fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
@@ -314,13 +314,14 @@ pub(crate) fn dual_ensure_slot_pages(
     })
 }
 
-pub(crate) fn admit_dual_queue<T: Default>(
+/// Admits waiting requests with their kept adopts.
+pub fn admit_kept_queue(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     already_busy: bool,
     reuse: bool,
-    mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
-) -> Result<Vec<(Admitted, T)>, Error> {
+) -> Result<Vec<Admitted>, Error> {
+    let exact = reuse && core.target.exact_tail_reusable();
     let mut out = Vec::new();
     let c_max = core.target.bounded_c_max();
     while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
@@ -337,48 +338,26 @@ pub(crate) fn admit_dual_queue<T: Default>(
             already_busy || !out.is_empty(),
             core.target.lanes().is_some() && c_max.is_none(),
         );
-        let limit_of = |r: &tessera_engine_hooks::Request| {
-            let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
-            usize::from(ok) * r.tokens.len().saturating_sub(1)
-        };
-        let extra = match (&mut core.kept, core.waiting.front()) {
-            (Some(k), Some((req, _))) => {
-                let toks = &req.tokens[..front_len];
-                k.admit_need(toks, limit_of(req).min(front_len), 0)
-            }
-            _ => front_len,
-        };
-        let Some((slot, meta)) = core.admit_front((gated, busy, extra), |kept, req| {
-            try_admit(kept, &req.tokens, limit_of(req))
+        let (req, _) = core.waiting.front().expect("waiting request");
+        let ok = reuse && req.visual.is_none() && req.prompt_logprobs.is_none();
+        let limit = usize::from(ok) * raw_len.saturating_sub(1);
+        let ns = req.steering.namespace;
+        let extra = core.kept.as_mut().map_or(front_len, |k| {
+            k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
+        });
+        let Some((slot, adopt)) = core.admit_front((gated, busy, extra), |kept, req| {
+            kept.admit_scoped(&req.tokens, limit, (exact, 0), ns)
+                .map(|a| (a.slot, a))
         }) else {
             break;
         };
-        out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
-    }
-    Ok(out)
-}
-
-/// Admits waiting requests with their kept adopts.
-pub(crate) fn admit_kept_queue(
-    core: &mut BatchCore<'_>,
-    peer: &mut impl KeptPeer,
-    busy: bool,
-    reuse: bool,
-) -> Result<Vec<Admitted>, Error> {
-    let exact = reuse && core.target.exact_tail_reusable();
-    let rows = admit_dual_queue(core, peer, busy, reuse, |kept, tokens, limit| {
-        kept.admit_any(tokens, limit, (exact, 0))
-            .map(|a| (a.slot, a))
-    })?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (item, adopt) in rows {
-        out.push(Admitted { adopt, ..item });
+        out.push(core.pop_admitted(0, slot, adopt));
     }
     Ok(out)
 }
 
 /// Feeds one verified round to the draft trackers.
-pub(crate) fn observe_verified(
+pub fn observe_verified(
     adaptive: &mut BatchAdaptive,
     (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
     (n, acc): (usize, usize),
@@ -455,7 +434,7 @@ impl DualCfg {
     }
 
     /// Re-derives `spec_len` from the boot policy, keeping learned timing.
-    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+    pub fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
         let timing = *self.spec_len.timing();
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
@@ -465,15 +444,16 @@ impl DualCfg {
     }
 
     pub(crate) fn apply_spec_len(&mut self, spec_len: SpecLen) {
-        let tokens = self.adaptive.tokens().clone();
+        let (tokens, sunk) = (self.adaptive.tokens().clone(), self.adaptive.sunk_draft());
         self.adaptive = init_adaptive(&spec_len, self.moe);
         self.adaptive.set_tokens(tokens);
+        self.adaptive.set_sunk_draft(sunk);
         self.spec_len = spec_len;
     }
 }
 
 /// Syncs learned step timing across `cfg` and active slots.
-pub(crate) fn sync_round_spec<S>(
+pub fn sync_round_spec<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -485,7 +465,7 @@ pub(crate) fn sync_round_spec<S>(
 }
 
 /// Applies one tagged single- or multi-slot timing sample.
-pub(crate) fn apply_round_timing<S>(
+pub fn apply_round_timing<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -516,7 +496,7 @@ pub(crate) fn apply_round_timing<S>(
 }
 
 /// Counts fixed rows, slots, and expected tokens outside `in_jobs`.
-pub(crate) fn fixed_batch_stats<S>(
+pub fn fixed_batch_stats<S>(
     cfg: &DualCfg,
     active: &[super::round::Slot<S>],
     max_ctx: usize,
@@ -536,7 +516,7 @@ pub(crate) fn fixed_batch_stats<S>(
 }
 
 /// Packs one single-slot or batched verify/draft timing sample.
-pub(crate) fn pack_round_timing(
+pub fn pack_round_timing(
     (s_count, rows, max_f, block): (usize, usize, usize, usize),
     (adaptive, any_draft, steady_all, verify_cold, draft_cold): (bool, bool, bool, bool, bool),
     (verify_ms, draft_ms): (f64, f64),
@@ -561,5 +541,38 @@ pub(crate) fn pack_round_timing(
         Some(StepTiming::pack_batch(any_draft, rows, verify_ms, draft_ms))
     } else {
         None
+    }
+}
+
+impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
+    /// Warms PLE entries for live anchor (and draft) rows.
+    pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
+        if !self.core.target.has_ple() {
+            return;
+        }
+        let mut rows = Vec::with_capacity(self.active.len() * if with_drafts { 4 } else { 1 });
+        for (i, it) in self.active.iter().enumerate() {
+            if finished.is_some_and(|f| f[i]) || it.seq.start >= self.core.max_ctx {
+                continue;
+            }
+            let (slot, start) = (it.seq.slot, it.seq.start);
+            let row = |p, token| Row {
+                slot,
+                position: p as u32,
+                token,
+            };
+            rows.push(row(start, it.seq.anchor));
+            if with_drafts {
+                let ds = it.seq.drafts.iter().take(it.seq.room(self.core.max_ctx));
+                rows.extend(ds.enumerate().map(|(k, &t)| row(start + 1 + k, t)));
+            }
+        }
+        if !rows.is_empty() {
+            self.core.target.warm_ple(rows);
+        }
+    }
+
+    pub fn warm_ple(&mut self, finished: Option<&[bool]>) {
+        self.warm_ple_rows(finished, true);
     }
 }

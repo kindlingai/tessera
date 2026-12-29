@@ -10,6 +10,7 @@ use crate::wav::{decode_wav_rate, encode_wav};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use tessera_http::{Body, Request, base64};
 use tessera_tasks::Error;
@@ -28,6 +29,7 @@ impl Tokens for ByteTokens {
     }
 }
 
+static ENCODES: AtomicUsize = AtomicUsize::new(0);
 struct MockSpeech(Option<(u16, &'static str)>);
 impl Speech for MockSpeech {
     fn info(&self) -> SpeechInfo {
@@ -71,6 +73,7 @@ impl Speech for MockSpeech {
     }
     fn encode_audio(&self, pcm: &[f32]) -> Result<Vec<i32>, Error> {
         assert!(!pcm.is_empty());
+        ENCODES.fetch_add(1, Relaxed);
         Ok((0..CB as i32).collect())
     }
 }
@@ -230,6 +233,7 @@ fn speech_routes() {
     }
     assert!(validate_text("<|speaker:15|> ok", "text").is_ok());
     let mut h = Drama3History::new(1);
+    assert!((0..3).map(|i| h.keeps(i, 3)).eq([true, false, true]));
     for (t, v) in [("c0", 0), ("c1", 1), ("c2", 2)] {
         h.push(t.into(), vec![v; CB]);
     }
@@ -248,7 +252,8 @@ fn speech_routes() {
     let (p_sp, p_vc) = ("/v1/audio/speech", "/v1/audio/voices");
     assert_eq!(go(&off, "POST", p_sp, r#"{"input":"hi"}"#).0, 400);
     assert_eq!(go(&off, "GET", p_vc, "").0, 400);
-    let m = mock_model(Some(Arc::new(MockSpeech(None))));
+    let mut m = mock_model(Some(Arc::new(MockSpeech(None))));
+    m.info.context = 32_768;
     let sp = |b: &str| go(&m, "POST", p_sp, b);
     let (st, raw) = sp(r#"{"model":"drama-3","input":"Hi!","stream":true,"top_k":30}"#);
     let (stw, w) = sp(r#"{"model":"drama-3","input":"Hi!","response_format":"wav"}"#);
@@ -267,10 +272,13 @@ fn speech_routes() {
     let many = vec![format!(r#"{{"text":"R","audio":"{b64}"}}"#); 8193].join(",");
     let (st, why) = sp(&format!(r#"{{"input":"Hi","references":[{many}]}}"#));
     assert!(st == 400 && String::from_utf8_lossy(&why).contains("prompt rows"));
+    ENCODES.store(0, Relaxed);
+    let st = sp(&format!(r#"{{"input":"Hi","previous_takes":[{many}]}}"#)).0;
+    assert_eq!((st, ENCODES.load(Relaxed)), (200, 2));
     assert_eq!(go(&m, "DELETE", &del, "").0, 200);
     assert_eq!(go(&m, "DELETE", &del, "").0, 404);
     for (b, want) in [
-        (r#"{"input":"hi","max_new_tokens":100000}"#, 400),
+        (r#"{"input":"hi","max_new_tokens":9000}"#, 400),
         (r#"{"model":"other","input":"hi"}"#, 404),
         (r#"{"input":"hi","speed":1.5}"#, 400),
         (r#"{"input":"hi","response_format":"mp3"}"#, 400),
@@ -446,18 +454,24 @@ fn clauses_free_slots() {
     let open = || sc.open_clauses(None, params).unwrap();
     let mut first = open();
     let (tx, rx) = mpsc::channel();
-    first
-        .say("one", Box::new(move |s| tx.send(s).is_err()))
-        .unwrap();
+    first.say("one", sink_once(tx)).unwrap();
     rx.recv().unwrap();
     let mut held: Vec<_> = (0..4).map(|_| open()).collect();
     assert!(sc.open_clauses(None, params).is_err());
+    static STEPS: AtomicUsize = AtomicUsize::new(0);
+    sc.before_step(Box::new(|| _ = STEPS.fetch_add(1, Relaxed)))
+        .unwrap();
+    let (sink, job) = sink_all();
+    sc.synthesize(vec![7], 1, clause_params(0), sink).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(STEPS.load(Relaxed), 0);
     held.pop();
     let mut last = open();
     let (ok, long) = (say(&mut *last, "a"), say(&mut *last, &"b".repeat(500)));
     assert_eq!(drain_steps(ok).1, Some((Finish::Length, 8)));
     let end = long.into_iter().last();
     assert!(matches!(end, Some(SpeechStep::Error { message, .. }) if message.contains("full")));
+    assert_eq!(drain_steps(job).1, Some((Finish::Length, 0)));
 }
 
 #[test]
@@ -724,12 +738,10 @@ fn qwen3_tts_flow() {
     assert!(has_a && has_b, "{log:?}");
     drop(log);
     // Priority hook, voices, clause streaming, and slot release.
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
     let hc = hits.clone();
-    sc.before_step(Box::new(move || {
-        hc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }))
-    .unwrap();
+    sc.before_step(Box::new(move || _ = hc.fetch_add(1, Relaxed)))
+        .unwrap();
     assert!(sc.before_step(Box::new(|| {})).is_err());
     assert!(
         sc.tokens().is_some()
@@ -742,7 +754,7 @@ fn qwen3_tts_flow() {
     assert_eq!(drain(r_s).1, Some((Finish::Stop, 3)));
     assert_eq!(drain(r_a).1, Some((Finish::Stop, 15)));
     assert_eq!(drain(r_b).1, Some((Finish::Stop, 2)));
-    assert!(hits.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(hits.load(Relaxed) > 0);
     let log_seen = seen.lock().unwrap();
     let last = log_seen.last().unwrap();
     assert!(last.non_streaming_mode && last.speaker_embed.as_deref() == Some(&[60.0; 3][..]));
@@ -758,7 +770,11 @@ fn qwen3_tts_flow() {
         .map(|_| sc.open_clauses(None, clause_params(4)).unwrap())
         .collect();
     assert!(sc.open_clauses(None, clause_params(4)).is_err());
+    let (h0, rx_q) = (hits.load(Relaxed), send(mk("5", 9)));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(hits.load(Relaxed), h0);
     drop((cl, cl_v, held.pop()));
+    assert_eq!(drain(rx_q).1, Some((Finish::Stop, 5)));
     assert!(sc.open_clauses(None, clause_params(4)).is_ok());
     drop((m, sc));
     assert!(dropped.lock().unwrap().contains(&0));

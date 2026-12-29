@@ -44,6 +44,8 @@ tessera_lower::knob_table! {
     score_batch, knob 1..=2048, dynamic;
     scratch_mb = 64, knob 1..=256;
     radix11 = 0, knob 0..=3;
+    radix11 = 2, chip "sm_120";
+    radix11 = 2, chip "sm_121";
     tile_cols, knob 32..=65536, dynamic;
     mx8 = 1, knob 0..=2;
     stream_tile = 16384, knob 0..=65536;
@@ -260,6 +262,7 @@ impl IdxCore {
     load = idx_load,
     load_key = load_key((self.c.key(), self.batch, self.topk, self.ctopk, self.radix11, self.nvf4, self.stream_cols, self.fused_ctas)),
     unproven,
+    pdl,
 )]
 struct Ds41IdxStep {
     c: IdxCore,
@@ -441,6 +444,7 @@ fn idx_load(k: &Ds41IdxStep, _: usize) -> Option<Load> {
     load = sc_load,
     load_key = load_key(self.c.key()),
     unproven,
+    pdl,
 )]
 struct Ds41IdxScore {
     c: IdxCore,
@@ -521,6 +525,7 @@ fn sc_load(k: &Ds41IdxScore, _: usize) -> Option<Load> {
     load = sel_load,
     load_key = load_key((self.seqs, self.total_rows, self.max_cols, self.ratio, self.topk, self.ctopk, self.has_cand, self.cand_stride, self.cand_off, self.bs, self.ragged)),
     unproven,
+    pdl,
 )]
 struct Ds41IdxSelect {
     ragged: bool,

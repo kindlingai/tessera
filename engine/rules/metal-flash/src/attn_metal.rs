@@ -1,12 +1,13 @@
 //! Native Metal GQA split-K decode and FlashAttention-2 prefill.
 
+use crate::{io_match, io_source, plain_io};
+use tessera_attention::listed;
 use tessera_graph::{Mask, Op, Order};
 use tessera_lower::Backend;
 use tessera_lower::form::Load as Stored;
-use tessera_lower::kept::{Dense, Layout};
+use tessera_lower::kept::Layout;
 use tessera_lower::{
-    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Source, Step, T,
-    Term, Tree,
+    Arg, Draft, Extent, Kernel, Lanes, Launch, Load, Needs, Ops, Read, Shape, Step, T, Term, Tree,
 };
 use tessera_metal_attention::lead_args;
 
@@ -19,11 +20,14 @@ tessera_lower::knob_table! {
 }
 
 const THREADS: usize = 256;
+const TX_THREADS: usize = 128;
 const BQ: usize = 16;
 const BQ64: usize = 64;
 const BK: usize = 32;
+const TX_BK: usize = 64;
 const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = include_str!("attn_metal.metal");
+const PF_TX_SOURCE: &str = include_str!("pf_tx_metal.metal");
 /// Low default guess so Metal prefers native attention kernels.
 const GUESS: f64 = 1.0e-12;
 
@@ -31,98 +35,103 @@ fn pf_bq(width: usize) -> usize {
     if width <= 128 { BQ64 } else { BQ }
 }
 
-const KV_FORMS: [&str; 5] = ["f32", "bf16", "f16", "fp8", "nvfp4_g16"];
-const DEC_ENTRIES: [(usize, [&str; 5]); 3] = [
-    (
-        64,
-        [
-            "am_dec_64_f32",
-            "am_dec_64_bf16",
-            "am_dec_64_f16",
-            "am_dec_64_fp8",
-            "am_dec_64_nvfp4",
-        ],
-    ),
-    (
-        128,
-        [
-            "am_dec_128_f32",
-            "am_dec_128_bf16",
-            "am_dec_128_f16",
-            "am_dec_128_fp8",
-            "am_dec_128_nvfp4",
-        ],
-    ),
-    (
-        256,
-        [
-            "am_dec_256_f32",
-            "am_dec_256_bf16",
-            "am_dec_256_f16",
-            "am_dec_256_fp8",
-            "am_dec_256_nvfp4",
-        ],
-    ),
-];
-const DEC_MULTI_ENTRIES: [(usize, [&str; 5]); 1] = [(
-    256,
-    [
-        "am_dec_m256_f32",
-        "am_dec_m256_bf16",
-        "am_dec_m256_f16",
-        "am_dec_m256_fp8",
-        "am_dec_m256_nvfp4",
-    ],
-)];
-const PF_ENTRIES: [(usize, [&str; 5]); 3] = [
-    (
-        64,
-        [
-            "am_pf_64_f32",
-            "am_pf_64_bf16",
-            "am_pf_64_f16",
-            "am_pf_64_fp8",
-            "am_pf_64_nvfp4",
-        ],
-    ),
-    (
-        128,
-        [
-            "am_pf_128_f32",
-            "am_pf_128_bf16",
-            "am_pf_128_f16",
-            "am_pf_128_fp8",
-            "am_pf_128_nvfp4",
-        ],
-    ),
-    (
-        256,
-        [
-            "am_pf_256_f32",
-            "am_pf_256_bf16",
-            "am_pf_256_f16",
-            "am_pf_256_fp8",
-            "am_pf_256_nvfp4",
-        ],
-    ),
-];
-
-fn fixed(entry: &'static str) -> Source {
-    Source::metal(SOURCE, entry)
+fn pf_tx_smem(width: usize) -> usize {
+    (TX_BK * (width + 8) + BQ64 * 72) * 2 + (8 * 32 + BQ64 * 3 + 1) * 4
 }
 
-fn find_entry(
-    table: &[(usize, [&'static str; 5])],
-    width: usize,
-    form: &str,
-) -> Option<&'static str> {
-    let fi = KV_FORMS.iter().position(|f| *f == form)?;
-    let (_, names) = table.iter().find(|(w, _)| *w == width)?;
-    Some(names[fi])
+macro_rules! am_row {
+    ($stem:literal) => {
+        [
+            concat!($stem, "_f32"),
+            concat!($stem, "_bf16"),
+            concat!($stem, "_f16"),
+            concat!($stem, "_fp8"),
+            concat!($stem, "_nvfp4"),
+        ]
+    };
 }
 
-fn split_kv(tune: Tune<'_>, rows: usize, kv_heads: usize, max_keys: usize) -> usize {
-    let max_splits = (max_keys / 256).clamp(1, 64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Mode {
+    Prefill,
+    Multi,
+    Decode,
+}
+
+impl Mode {
+    fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Prefill => "attn_metal_pf",
+            Self::Multi | Self::Decode => "attn_metal_dec",
+        }
+    }
+
+    fn guess(self, width: usize, tensor: bool) -> f64 {
+        match self {
+            Self::Prefill if tensor => GUESS / 8.0,
+            Self::Prefill if width <= 128 => GUESS / 2.0,
+            _ => GUESS,
+        }
+    }
+
+    fn smem(self, width: usize, tensor: bool) -> usize {
+        match self {
+            Self::Prefill if tensor => pf_tx_smem(width),
+            Self::Prefill => pf_smem(width),
+            Self::Multi => dec_smem(width, true),
+            Self::Decode => dec_smem(width, false),
+        }
+    }
+
+    fn tile(self) -> bool {
+        !matches!(self, Self::Decode)
+    }
+
+    fn entry(self, width: usize, form: &str, tensor: bool) -> Option<&'static str> {
+        let fi = match form {
+            "f32" => 0,
+            "bf16" => 1,
+            "f16" => 2,
+            "fp8" => 3,
+            "nvfp4_g16" => 4,
+            _ => return None,
+        };
+        let row = match (self, width, tensor) {
+            (Self::Prefill, 64, true) => am_row!("am_pf_tx_64"),
+            (Self::Prefill, 128, true) => am_row!("am_pf_tx_128"),
+            (Self::Prefill, 64, false) => am_row!("am_pf_64"),
+            (Self::Prefill, 128, false) => am_row!("am_pf_128"),
+            (Self::Prefill, 256, _) => am_row!("am_pf_256"),
+            (Self::Multi, 128, _) => am_row!("am_dec_m128"),
+            (Self::Multi, 256, _) => am_row!("am_dec_m256"),
+            (Self::Decode, 64, _) => am_row!("am_dec_64"),
+            (Self::Decode, 128, _) => am_row!("am_dec_128"),
+            (Self::Decode, 256, _) => am_row!("am_dec_256"),
+            _ => return None,
+        };
+        Some(row[fi])
+    }
+}
+
+fn ragged_back(tree: &Tree, at: T) -> Option<usize> {
+    let Term::Op(Op::Attend(a)) = &tree.node(at).term else {
+        return None;
+    };
+    match a.mask {
+        Mask::Causal => Some(u32::MAX as usize),
+        Mask::Back(n) => Some(n.min(u32::MAX as u64) as usize),
+        _ => None,
+    }
+}
+
+fn split_kv(
+    tune: Tune<'_>,
+    rows: usize,
+    kv_heads: usize,
+    max_keys: usize,
+    min_chunk: usize,
+) -> usize {
+    let max_splits = (max_keys / min_chunk).clamp(1, 64);
     if let Some(s) = tune.splits() {
         return s.clamp(1, max_splits);
     }
@@ -137,31 +146,34 @@ pub(crate) fn kept_params(
     layout: &'static dyn Layout,
     context: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    if let Some(page) = layout.page() {
-        if !page.is_power_of_two() {
-            return None;
+    (context > 0).then_some(())?;
+    match (layout.page(), layout.name()) {
+        (Some(p), _) if p.is_power_of_two() => {
+            Some((1, context.div_ceil(p), p.trailing_zeros() as usize, p - 1))
         }
-        let pages = context.div_ceil(page);
-        Some((1, pages, page.trailing_zeros() as usize, page - 1))
-    } else if layout.name() == "dense" {
-        Some((0, context, 0, 0))
-    } else {
-        None
+        (None, "dense") => Some((0, context, 0, 0)),
+        (None, "ring") => Some((2, context, 0, 0)),
+        _ => None,
     }
+}
+
+fn mma_smem(width: usize) -> usize {
+    let stride = width + 8;
+    (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 20 + 128 * 4
 }
 
 fn pf_smem(width: usize) -> usize {
     let stride = width + 8;
     if width <= 128 {
-        (2 * BK * stride + BQ64 * 36) * 2 + (8 * 64 + BQ64 * 2) * 4
+        (2 * BK * stride + BQ64 * 36) * 2 + (8 * 64 + BQ64 * 3) * 4
     } else {
-        (BQ * stride + BK * stride) * 2 + BQ * 36 * 6 + BQ * 16 + 128 * 4
+        mma_smem(width)
     }
 }
 
-fn dec_smem(width: usize, multi_g6: bool) -> usize {
-    if multi_g6 {
-        pf_smem(width) + 132
+fn dec_smem(width: usize, multi: bool) -> usize {
+    if multi {
+        mma_smem(width) + 260
     } else {
         usize::from(width == 256) * 6 * width * 2 + (8 * width + 16) * 4
     }
@@ -173,6 +185,7 @@ struct Spec {
     rows: usize,
     keys: Extent,
     context: usize,
+    back: usize,
     heads: usize,
     kv_heads: usize,
     width: usize,
@@ -180,35 +193,71 @@ struct Spec {
     bias_stride: Option<Extent>,
     kept: &'static dyn Layout,
     kv_form: &'static dyn Stored,
-    prefill: bool,
-    multi_g6: bool,
+    q_bf16: bool,
+    out_bf16: bool,
+    tensor: bool,
+    mode: Mode,
     splits: usize,
     entry: &'static str,
 }
 
+impl Spec {
+    fn seen(&self) -> usize {
+        self.keys.most().min(self.back.saturating_add(1))
+    }
+
+    fn emits_bf16(&self) -> bool {
+        self.splits == 1 && self.out_bf16
+    }
+
+    fn base_source(&self) -> &'static str {
+        if self.tensor { PF_TX_SOURCE } else { SOURCE }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = if self.0.prefill { "attn_metal_pf" } else { "attn_metal_dec" },
-    sizes = [self.0.rows, self.0.keys.most(), self.0.heads, self.0.width],
-    work = self.0.rows * self.0.heads * self.0.keys.most() * self.0.width,
-    guess = if self.0.prefill && self.0.width <= 128 { GUESS / 2.0 } else { GUESS },
+    name = self.0.mode.kernel_name(),
+    sizes = [self.0.rows, self.0.seen(), self.0.heads, self.0.width],
+    work = self.0.rows * self.0.heads * self.0.seen() * self.0.width,
+    guess = self.0.mode.guess(self.0.width, self.0.tensor),
     accepts = attn_accepts,
-    emits = f32_only,
+    emits = attn_emits,
     needs = attn_needs(&self.0),
     order = Order::PerConfig,
-    source = fixed(self.0.entry),
+    source = io_source(self.0.base_source(), self.0.entry, self.0.q_bf16, self.0.emits_bf16()),
     launches = attn_launches,
     load = attn_load,
+    load_key = attn_load_key(&self.0),
 )]
 struct MetalAttn(Spec);
 
-fn f32_only<K>(_: &K, form: &dyn Stored) -> bool {
-    form.name() == "f32"
+fn attn_load_key(s: &Spec) -> u64 {
+    tessera_lower::load_key((
+        [
+            s.seqs,
+            s.rows,
+            s.keys.most(),
+            s.back,
+            s.heads,
+            s.kv_heads,
+            s.width,
+            s.splits,
+        ],
+        s.mode,
+        s.kept.name(),
+        s.kv_form.name(),
+        [s.q_bf16, s.out_bf16, s.tensor],
+    ))
+}
+
+fn attn_emits(k: &MetalAttn, form: &dyn Stored) -> bool {
+    io_match(k.0.emits_bf16(), form)
 }
 
 fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
     match input {
-        0 => form.name() == "f32",
+        0 => io_match(k.0.q_bf16, form),
         1 | 2 => form.name() == k.0.kv_form.name(),
         5 if k.0.bias_stride.is_none() => true,
         5 => form.name() == "f32",
@@ -219,74 +268,97 @@ fn attn_accepts(k: &MetalAttn, input: usize, form: &dyn Stored) -> bool {
 fn attn_needs(s: &Spec) -> Needs {
     Needs {
         lanes: Lanes::OneOf(&[32]),
-        group_bytes: if s.prefill {
-            pf_smem(s.width)
-        } else {
-            dec_smem(s.width, s.multi_g6)
-        },
-        group_threads: THREADS,
-        tile: s.prefill || s.multi_g6,
+        group_bytes: s.mode.smem(s.width, s.tensor),
+        group_threads: if s.tensor { TX_THREADS } else { THREADS },
+        tile: s.mode.tile(),
         compiler: true,
+        msl_bfloat: s.tensor,
+        tensor_ops: s.tensor,
         lacks: LACKS,
         ..Needs::default()
     }
 }
 
+fn multi_groups(s: &Spec) -> usize {
+    let gqa = s.heads / s.kv_heads;
+    let q_blocks = (s.rows * gqa).div_ceil(BQ);
+    let slot_groups = if s.rows == 1 { 1 } else { s.seqs };
+    slot_groups * s.kv_heads * q_blocks * s.splits
+}
+
 fn attn_load(k: &MetalAttn, _: usize) -> Option<Load> {
     let s = &k.0;
-    let keys = s.keys.most() as f64;
+    let keys = s.seen() as f64;
     let kv_eb = s.kv_form.element_bytes();
-    if s.prefill {
-        let blocks = s.rows.div_ceil(pf_bq(s.width));
-        let groups = blocks * s.heads;
-        let kv_bytes = 2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * blocks as f64;
-        Some(Load {
-            threads: groups * THREADS,
-            group: THREADS,
-            trips: keys / BK as f64,
-            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
-            written: (4 * s.rows * s.heads * s.width) as f64,
-            flight: 256.0,
-            group_bytes: pf_smem(s.width) as f64,
-            ..Load::default()
-        })
-    } else if s.multi_g6 {
-        let q_blocks = (s.rows * 6).div_ceil(BQ);
-        let groups = s.seqs * s.kv_heads * q_blocks * s.splits;
-        let kv_bytes =
-            2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * s.seqs.min(s.rows) as f64;
-        Some(Load {
-            threads: groups * THREADS,
-            group: THREADS,
-            trips: keys / (8 * s.splits) as f64,
-            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
-            written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
-            flight: 256.0,
-            group_bytes: dec_smem(s.width, true) as f64,
-            ..Load::default()
-        })
+    let q_eb = if s.q_bf16 { 2 } else { 4 };
+    let out_eb = if s.out_bf16 { 2 } else { 4 };
+    let q_bytes = (q_eb * s.rows * s.heads * s.width) as f64;
+    let out_bytes = (out_eb * s.rows * s.heads * s.width) as f64;
+    let kv_pass = 2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64;
+    let dec_written = if s.splits == 1 {
+        out_bytes
     } else {
-        let groups = s.rows * s.kv_heads * s.splits;
-        let g_chunks = (s.heads / s.kv_heads).div_ceil(6);
-        let kv_bytes =
-            2.0 * kv_eb * keys * (s.kv_heads * s.width) as f64 * (s.rows * g_chunks) as f64;
-        Some(Load {
-            threads: groups * THREADS,
-            group: THREADS,
-            trips: keys / (8 * s.splits) as f64,
+        (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64
+    };
+    let dec_trips = keys / (8 * s.splits) as f64;
+    let (groups, trips, kv_copies, written, trip) = match s.mode {
+        Mode::Prefill => {
+            let bq = pf_bq(s.width);
+            let bk = if s.tensor { TX_BK } else { BK };
+            let blocks = s.rows.div_ceil(bq);
+            let th = if s.tensor { TX_THREADS } else { THREADS };
+            let trip = if s.tensor {
+                Ops {
+                    tensor_flops: (4 * bq * bk * s.width) as f64 / th as f64,
+                    ..Ops::default()
+                }
+            } else {
+                Ops::default()
+            };
+            (
+                blocks * s.heads,
+                keys / bk as f64,
+                blocks as f64,
+                out_bytes,
+                trip,
+            )
+        }
+        Mode::Multi => (
+            multi_groups(s),
+            dec_trips,
+            s.seqs.min(s.rows) as f64,
+            dec_written,
+            Ops::default(),
+        ),
+        Mode::Decode => {
+            let g_chunks = (s.heads / s.kv_heads).div_ceil(6);
             // Keys stream without barriers, so loads hide the math.
-            trip: Ops {
+            let trip = Ops {
                 loads: (2 * s.width.div_ceil(128)) as f64,
                 fresh: 1.0,
                 width: 4.0 * kv_eb,
                 ..Ops::default()
-            },
-            reads: vec![(4 * s.rows * s.heads * s.width) as f64, kv_bytes],
-            written: (4 * s.rows * s.heads * s.splits * (s.width + 2)) as f64,
-            flight: 256.0,
-            group_bytes: dec_smem(s.width, false) as f64,
-        })
-    }
+            };
+            (
+                s.rows * s.kv_heads * s.splits,
+                dec_trips,
+                (s.rows * g_chunks) as f64,
+                dec_written,
+                trip,
+            )
+        }
+    };
+    let th = if s.tensor { TX_THREADS } else { THREADS };
+    Some(Load {
+        threads: groups * th,
+        group: th,
+        trips,
+        trip,
+        reads: vec![q_bytes, kv_pass * kv_copies],
+        written,
+        flight: 256.0,
+        group_bytes: s.mode.smem(s.width, s.tensor) as f64,
+    })
 }
 
 fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
@@ -298,13 +370,10 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         .into_iter()
         .next()
         .unwrap_or_else(|| step.read(3));
-    let across = if s.prefill {
-        s.rows.div_ceil(pf_bq(s.width)) * s.heads
-    } else if s.multi_g6 {
-        let q_blocks = (s.rows * 6).div_ceil(BQ);
-        s.seqs * s.kv_heads * q_blocks * s.splits
-    } else {
-        s.rows * s.kv_heads * s.splits
+    let across = match s.mode {
+        Mode::Prefill => s.rows.div_ceil(pf_bq(s.width)) * s.heads,
+        Mode::Multi => multi_groups(s),
+        Mode::Decode => s.rows * s.kv_heads * s.splits,
     };
     let mut args = lead_args(step, 5, page_table, &s.scale, s.rows, s.keys);
     args.extend([
@@ -318,13 +387,14 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
         Arg::count(s.seqs),
         step.read(5),
         s.bias_stride.map_or(Arg::count(0), Arg::size),
+        Arg::count(s.back),
     ]);
     vec![Launch {
         args,
         shape: Shape::Grid {
             across,
             down: 1,
-            threads: THREADS,
+            threads: if s.tensor { TX_THREADS } else { THREADS },
         },
     }]
 }
@@ -332,21 +402,27 @@ fn attn_launches(k: &MetalAttn, step: &Step) -> Vec<Launch> {
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
     name = "attn_metal_reduce",
-    source = fixed("am_dec_reduce"),
+    source = io_source(SOURCE, "am_dec_reduce", false, self.out_bf16),
     order = Order::PerConfig,
     sizes = [self.lists, self.splits, self.width],
     work = self.lists * self.splits * self.width,
     guess = GUESS,
-    emits = f32_only,
+    emits = combine_emits,
     accepts = f32_only_in,
     needs = combine_needs(),
     load = combine_load,
+    load_key = tessera_lower::load_key((self.lists, self.splits, self.width, self.out_bf16)),
     launches = combine_launches,
 )]
 pub(crate) struct MetalAttnCombine {
     pub(crate) lists: usize,
     pub(crate) splits: usize,
     pub(crate) width: usize,
+    pub(crate) out_bf16: bool,
+}
+
+fn combine_emits(c: &MetalAttnCombine, form: &dyn Stored) -> bool {
+    io_match(c.out_bf16, form)
 }
 
 fn f32_only_in(_: &MetalAttnCombine, _: usize, form: &dyn Stored) -> bool {
@@ -365,7 +441,7 @@ fn combine_needs() -> Needs {
 
 fn combine_load(c: &MetalAttnCombine, _: usize) -> Option<Load> {
     let part = 4 * c.lists * c.splits * (c.width + 2);
-    let out = 4 * c.lists * c.width;
+    let out = if c.out_bf16 { 2 } else { 4 } * c.lists * c.width;
     Some(Load {
         threads: c.lists * THREADS,
         group: THREADS,
@@ -394,109 +470,94 @@ fn combine_launches(c: &MetalAttnCombine, step: &Step) -> Vec<Launch> {
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    let node = tree.node(at);
-    let Term::Op(Op::Attend(a)) = &node.term else {
-        return None;
-    };
-    if !a.ragged || a.tree || a.picked || a.sinks || a.rel_bias || a.mask != Mask::Causal {
-        return None;
-    }
-    if node.form.name() != "f32" {
-        return None;
-    }
-    let (q, k, v, slots, positions) = (
-        node.args[0],
-        node.args[1],
-        node.args[2],
-        node.args[3],
-        node.args[4],
-    );
-    if tree.node(q).form.name() != "f32" {
+    let back = ragged_back(tree, at)?;
+    let (s, [q, k, v, _, slots, positions, _, _, slot_bias]) = listed::site(tree, at)?;
+    if !s.ragged
+        || s.from_list
+        || s.sink_mode > 0
+        || s.rel_win > 0
+        || s.width == 0
+        || s.kv_heads == 0
+        || !s.heads.is_multiple_of(s.kv_heads)
+        || !plain_io(s.q_form)
+        || !plain_io(s.out_form)
+    {
         return None;
     }
     let kv_form = tree.node(k).form;
     if tree.node(v).form.name() != kv_form.name() {
         return None;
     }
-    let (&[rows, heads, width], &[seqs, most, kv_heads, _]) =
-        (&tree.node(q).shape[..], &tree.node(k).shape[..])
-    else {
-        return None;
-    };
-    if tree.node(v).shape.last() != Some(&width) || kv_heads == 0 || !heads.is_multiple_of(kv_heads)
-    {
+    if s.bias_stride.is_some() && tree.node(slot_bias).form.name() != "f32" {
         return None;
     }
-    let (kept, context): (&'static dyn Layout, usize) =
-        match (&tree.node(k).term, &tree.node(v).term) {
-            (Term::Op(Op::Append(ki)), Term::Op(Op::Append(vi))) => {
-                let (_, layout, ctx) = tree.kept_layout(*ki)?;
-                let (_, vlayout, vctx) = tree.kept_layout(*vi)?;
-                if vlayout != layout || vctx != ctx {
-                    return None;
-                }
-                (layout, ctx)
-            }
-            (Term::Op(Op::Append(_)), _) | (_, Term::Op(Op::Append(_))) => return None,
-            _ => (&Dense, most),
-        };
+    let (heads, kv_heads, width, seqs) = (s.heads, s.kv_heads, s.width, s.seqs);
+    let rows = (s.len / width) / heads;
+    let (kept, context, bias_stride) = (s.kept, s.context, s.bias_stride);
+    let (q_bf16, out_bf16) = (s.q_form.name() == "bf16", s.out_form.name() == "bf16");
     kept_params(kept, context)?;
-
-    let (slot_bias, bias_stride) = match a.slot_bias_arg() {
-        Some(i) => {
-            let sb = node.args[i];
-            if tree.node(sb).form.name() != "f32" {
-                return None;
-            }
-            (sb, Some(tree.node(sb).extents[1]))
-        }
-        None => (q, None),
-    };
     let tune = Tune::at(&tree.knobs, tessera_lower::plan_target(tree, rows));
-    let prefill = rows >= tune.prefill_min_rows();
-    // Dense width-128 f32/bf16 prefill defers on Apple9+.
-    if prefill
+    let gqa = heads / kv_heads;
+    let pf_min = tune.prefill_min_rows();
+    let native_bf16 = tessera_lower::metal_native_bf16(&tree.chip);
+    // Width-128 f32/bf16 dense prefill (non-Metal-4) and ring defer on Apple9+.
+    if native_bf16
         && bias_stride.is_none()
-        && kept.name() == "dense"
         && width == 128
         && matches!(kv_form.name(), "f32" | "bf16")
-        && tessera_lower::metal_native_bf16(&tree.chip)
+        && ((!tree.tensor_ops && rows >= pf_min && kept.name() == "dense")
+            || (kept.name() == "ring" && (!tree.tensor_ops || rows < pf_min)))
     {
         return None;
     }
-    let multi_g6 =
-        !prefill && rows >= 2 && width == 256 && heads / kv_heads == 6 && seqs <= rows * 4;
-    let table: &[(usize, [&str; 5])] = if prefill {
-        &PF_ENTRIES
-    } else if multi_g6 {
-        &DEC_MULTI_ENTRIES
+    let multi_128 = width == 128
+        && gqa >= 8
+        && (1..=32).contains(&rows)
+        && (rows == 1 || seqs <= rows * 4)
+        && (rows < pf_min || (gqa >= 16 && pf_min == 17));
+    let mode = if multi_128 {
+        Mode::Multi
+    } else if rows >= pf_min {
+        Mode::Prefill
+    } else if (2..=32).contains(&rows) && width == 256 && gqa == 6 && seqs <= rows * 4 {
+        Mode::Multi
     } else {
-        &DEC_ENTRIES
+        Mode::Decode
     };
-    let entry = find_entry(table, width, kv_form.name())?;
+    let tensor = mode == Mode::Prefill && tree.tensor_ops && width <= 128;
+    let entry = mode.entry(width, kv_form.name(), tensor)?;
     let keys = tree.node(k).extents[1];
-    let splits = if prefill {
-        1
-    } else if multi_g6 {
-        let q_blocks = (rows * 6).div_ceil(BQ);
-        split_kv(tune, q_blocks, kv_heads, keys.most())
-    } else {
-        split_kv(tune, rows, kv_heads, keys.most())
+    let seen = keys.most().min(back.saturating_add(1));
+    let splits = match mode {
+        Mode::Prefill => 1,
+        Mode::Multi => {
+            let q_blocks = (rows * gqa).div_ceil(BQ);
+            let min_chunk = if width == 128 && seen <= 2048 {
+                128
+            } else {
+                256
+            };
+            split_kv(tune, q_blocks, kv_heads, seen, min_chunk)
+        }
+        Mode::Decode => split_kv(tune, rows, kv_heads, seen, 256),
     };
     let spec = Spec {
         seqs,
         rows,
         keys,
         context,
+        back,
         heads,
         kv_heads,
         width,
-        scale: a.scale,
+        scale: s.scale,
         bias_stride,
         kept,
         kv_form,
-        prefill,
-        multi_g6,
+        q_bf16,
+        out_bf16,
+        tensor,
+        mode,
         splits,
         entry,
     };
@@ -514,6 +575,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             lists,
             splits,
             width,
+            out_bf16,
         };
         Some(vec![
             Draft::new(

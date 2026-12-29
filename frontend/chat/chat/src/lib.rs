@@ -22,7 +22,8 @@ pub use native::{RENDERERS, Renderer, Signs};
 pub use parts::ContentFormat;
 pub use response::{FORMATS, Format, escape_attr, pick as pick_format};
 pub use response::{
-    Markers, ResponseEvent, ResponseParser, ResponseStream, ToolBody, ToolGrammar, repair_tool_args,
+    Markers, ParsedResponse, ResponseEvent, ResponseParser, ResponseStream, ToolBody, ToolGrammar,
+    repair_tool_args,
 };
 pub use template::{FunctionCall, Message, MessagePart, RenderOptions, Template, ToolCall};
 pub use template::{compact, sort_json, spaced};
@@ -111,7 +112,10 @@ pub enum EffortStyle {
     #[default]
     Plain,
     None,
-    NoThink,
+    /// `top` is the highest level the template accepts.
+    NoThink {
+        top: &'static str,
+    },
     /// `max` holds the level that stands in for it.
     Off {
         medium: bool,
@@ -131,7 +135,11 @@ impl EffortStyle {
         let has_enable = src.contains("enable_thinking");
         let has_none = mentions_quoted(src, "none");
         if !has_enable && mentions_quoted(src, "no_think") {
-            Self::NoThink
+            let top = match mentions_quoted(src, "max") {
+                true => "max",
+                false => "high",
+            };
+            Self::NoThink { top }
         } else if mentions_quoted(src, "off") && !has_none {
             let top = match mentions_quoted(src, "xhigh") {
                 true => "xhigh",
@@ -155,11 +163,13 @@ impl EffortStyle {
     ) -> (Option<bool>, Option<&str>) {
         match self {
             Self::Plain => (think, effort),
-            Self::NoThink => {
+            Self::NoThink { top } => {
                 let e = if think == Some(false) || effort.is_some_and(zero) {
                     Some("no_think")
                 } else if matches!(effort, Some("low" | "medium")) {
                     Some("high")
+                } else if matches!(effort, Some("xhigh" | "max")) {
+                    Some(top)
                 } else {
                     effort
                 };

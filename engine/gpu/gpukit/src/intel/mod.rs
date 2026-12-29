@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::{self, CacheKey};
-use crate::device::{Caches, Device, IpcHandle, KernelStats};
+use crate::device::{Caches, Device, Ipc, IpcHandle, KernelStats, Residency};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
@@ -262,13 +262,8 @@ fn platform(
         limits: Limits {
             lanes,
             group_bytes: compute.local_bytes as usize,
-            dynamic_group_bytes: 0,
             group_threads: compute.group_size as usize,
-            compiler: true,
-            pdl: false,
-            msl_bfloat: false,
-            tensor_ops: false,
-            max_buffer_bytes: None,
+            ..Limits::assumed()
         },
         units: props.slices as usize * props.subslices as usize,
         bandwidth,
@@ -493,32 +488,78 @@ impl Drop for CaptureGuard {
     }
 }
 
+impl Ipc for Context {
+    fn export(&self, ptr: u64) -> Result<IpcHandle, Error> {
+        let (handle, export) = ze::ipc_export(self.0.api, &self.0.context, ptr)?;
+        self.0
+            .ipc_exports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(export);
+        Ok(handle)
+    }
+
+    fn import(&self, handle: IpcHandle) -> Result<u64, Error> {
+        ze::ipc_open(self.0.api, self.0.context.raw(), self.0.device, handle)
+    }
+
+    fn unmap(&self, ptr: u64) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wait_queues(&mut queues);
+        unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
+    }
+}
+
+impl Residency for Context {
+    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
+        // At import time no store is in flight yet.
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_queues(&mut queues)?;
+        check(
+            unsafe {
+                (self.0.api.make_resident)(
+                    self.0.context.raw(),
+                    self.0.device,
+                    ptr as *mut c_void,
+                    len,
+                )
+            },
+            "zeContextMakeMemoryResident",
+        )
+    }
+
+    fn evict(&self, ptr: u64, len: usize) {
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.wait_queues(&mut queues);
+        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
+    }
+
+    fn page(&self, size: usize) -> usize {
+        // Residency ranges align to the page size this query reports.
+
+        // A failed query falls back to the smallest device page.
+        let state = &self.0;
+        let mut page = 0usize;
+        let queried = check(
+            unsafe {
+                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
+            },
+            "zeVirtualMemQueryPageSize",
+        );
+        if queried.is_ok() && page.is_power_of_two() {
+            page
+        } else {
+            64 * 1024
+        }
+    }
+}
+
 impl Device for Context {
-    type Kernel = Kernel;
-    type Graph = Graph;
-
-    const BACKEND: Backend = Backend::Intel;
-
-    fn open() -> Result<Self, Error> {
-        Self::new(crate::device::ordinal())
-    }
-
-    fn error(msg: String) -> Error {
-        Error::Intel(msg)
-    }
-
-    fn caches() -> &'static Caches<Self> {
-        static CACHE: Caches<Context> = Caches::new();
-        &CACHE
-    }
-
-    fn name(&self) -> String {
-        self.0.platform.name.clone()
-    }
-
-    fn platform(&self) -> Platform {
-        self.0.platform.clone()
-    }
+    crate::device_platform_methods!(
+        Backend::Intel,
+        Error::Intel,
+        Self::new(crate::device::ordinal()),
+    );
 
     fn alloc(&self, size: usize) -> Result<u64, Error> {
         let (state, desc) = (&self.0, ze::AllocDesc::default());
@@ -729,66 +770,12 @@ impl Device for Context {
         self.free(host);
     }
 
-    fn ipc_export(&self, ptr: u64) -> Result<IpcHandle, Error> {
-        let (handle, export) = ze::ipc_export(self.0.api, &self.0.context, ptr)?;
-        self.0
-            .ipc_exports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(export);
-        Ok(handle)
+    fn ipc(&self) -> Option<&dyn Ipc> {
+        Some(self)
     }
 
-    fn ipc_open(&self, handle: IpcHandle) -> Result<u64, Error> {
-        ze::ipc_open(self.0.api, self.0.context.raw(), self.0.device, handle)
-    }
-
-    fn ipc_close(&self, ptr: u64) {
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.wait_queues(&mut queues);
-        unsafe { (self.0.api.ipc_close)(self.0.context.raw(), ptr as *const c_void) };
-    }
-
-    fn make_resident(&self, ptr: u64, len: usize) -> Result<(), Error> {
-        // At import time no store is in flight yet.
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        self.wait_queues(&mut queues)?;
-        check(
-            unsafe {
-                (self.0.api.make_resident)(
-                    self.0.context.raw(),
-                    self.0.device,
-                    ptr as *mut c_void,
-                    len,
-                )
-            },
-            "zeContextMakeMemoryResident",
-        )
-    }
-
-    fn evict(&self, ptr: u64, len: usize) {
-        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.wait_queues(&mut queues);
-        unsafe { (self.0.api.evict)(self.0.context.raw(), self.0.device, ptr as *mut c_void, len) };
-    }
-
-    fn resident_page(&self, size: usize) -> usize {
-        // Residency ranges align to the page size this query reports.
-
-        // A failed query falls back to the smallest device page.
-        let state = &self.0;
-        let mut page = 0usize;
-        let queried = check(
-            unsafe {
-                (state.api.page_size)(ze::Ctx(state.context.raw()), state.device, size, &mut page)
-            },
-            "zeVirtualMemQueryPageSize",
-        );
-        if queried.is_ok() && page.is_power_of_two() {
-            page
-        } else {
-            64 * 1024
-        }
+    fn residency(&self) -> Option<&dyn Residency> {
+        Some(self)
     }
 
     fn stats(&self, kernel: &Kernel) -> Option<KernelStats> {

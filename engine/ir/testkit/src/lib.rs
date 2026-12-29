@@ -3,11 +3,13 @@
 mod attend;
 mod attn_res;
 mod compare;
+pub mod csa;
 mod epi;
 mod fill;
 mod gate;
 mod gate_blend;
 mod gate_down;
+pub mod group_index;
 mod hc_mix;
 mod hc_post;
 mod hyper;
@@ -33,7 +35,7 @@ pub use fill::{
 pub mod graphs;
 pub use net::{HttpReply, TCP_TIMEOUT, http_serve, tcp_bind, tcp_connect, tcp_pair, tcp_timeouts};
 pub use noise::Noise;
-pub use scratch::{Scratch, scratch, stage};
+pub use scratch::{Scratch, scratch, stage, steer_fixture};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub use tools::{reference, references, run, toolkit};

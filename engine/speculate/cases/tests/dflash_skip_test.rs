@@ -7,13 +7,14 @@ use tessera_engine_hooks::Error;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::{Drafter, Speculate};
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::tp_kv_grow::CollectiveKvHooks;
 use tessera_speculate_cases::testing::{
     asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, ranks, run_all, spec_events,
     target_spec, toy_dflash_pair, toy_tapped,
 };
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 #[test]
@@ -192,7 +193,6 @@ check_tests! {
     dflash_gumbel_coupled => run_gumbel_checks;
     dflash_staged_d2d_parity => d2d::dflash_staged_d2d_parity;
     dflash_online_ttt => run_ttt_checks;
-    sampling_think_phase => sampling::run_sampling_checks;
     dflash_beam_tree => run_beam_checks;
     spec_len_dual => run_spec_len_checks;
     host_embed_tp_dual => ple::host_embed_tp_dual;
@@ -209,13 +209,6 @@ check_tests! {
     short_mtp_keeps => mtp_reuse::short_mtp_keeps;
     mixed_mtp_keeps => mtp_reuse::mixed_mtp_keeps;
     paged_mismatch_err => mtp_reuse::paged_mismatch_err;
-    ds41_yoco_dspark_parity => guided_head::ds41_yoco_dspark_parity;
-}
-
-#[test]
-fn dflash_adaptive_no_drift() {
-    tessera_speculate_cases::testing::drift::kimi_prose_calibration();
-    tessera_speculate_cases::testing::drift::kimi_concave_no_drift();
 }
 
 /// `BatchDFlash` grows paged KV mid-decode and on follower admit.

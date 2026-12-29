@@ -252,7 +252,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
 
     fn run(mut self, rx: mpsc::Receiver<Cmd>) {
         loop {
-            if self.active_slots().is_empty() && self.pending.is_empty() && !self.has_queued() {
+            if self.idle() {
                 self.finish_in_flight();
                 self.cohort_phase = None;
                 match rx.recv() {
@@ -266,7 +266,7 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             if self.stopping {
                 break;
             }
-            if self.active_slots().is_empty() && self.pending.is_empty() && !self.has_queued() {
+            if self.idle() {
                 continue;
             }
             self.yield_asr();
@@ -323,6 +323,13 @@ impl<M: Q3Model, A: Q3Audio> Worker<M, A> {
             .enumerate()
             .filter_map(|(i, s)| s.is_some().then_some(i))
             .collect()
+    }
+
+    /// True when only a new command can start work.
+    fn idle(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+            && !self.has_queued()
+            && (self.pending.is_empty() || self.streams.iter().all(Option::is_some))
     }
 
     fn admit(&mut self) {
@@ -923,8 +930,10 @@ pub(crate) fn open(
             &settings,
         )
         .map_err(|e| e.to_string())?;
-        let speaker = Qwen3TtsSpeaker::open(&model_dir, manifest.as_deref(), &settings).ok();
         let meta = runner.meta();
+        let speaker =
+            Qwen3TtsSpeaker::open(&model_dir, manifest.as_deref(), meta.speaker_dim, &settings)
+                .map_err(|e| e.to_string())?;
         let codec_cb = codec.num_codebooks();
         if meta.num_code_groups != codec_cb {
             return Err(format!(

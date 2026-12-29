@@ -63,7 +63,7 @@ struct Seat {
     running: usize,
     /// The first load has not happened.
     prime: bool,
-    /// Loaded, and has not stepped since.
+    /// Loaded, and has not been granted an admitting step.
     fresh: bool,
     /// When it began to wait for its weights.
     since: f64,
@@ -274,9 +274,11 @@ impl Table {
 
     /// Applies every rule. Call it after each change.
     pub fn settle(&mut self, now: f64) {
-        for s in &mut self.seats {
+        for (at, s) in self.seats.iter_mut().enumerate() {
+            // Busy steps skip the table, so the holder's count lags.
+            let done = s.running == 0 && self.holder != Some(at);
             if let Place::Draining(since) = s.place
-                && (s.running == 0 || now - since >= s.seconds)
+                && (done || now - since >= s.seconds)
             {
                 s.place = Place::Leaving;
             }
@@ -312,7 +314,15 @@ impl Table {
             _ => return None,
         };
         match turn {
-            Turn::Step { .. } => self.seats[at].asked = false,
+            Turn::Step { admit } => {
+                let s = &mut self.seats[at];
+                // A granted step is busy until it reports.
+                (s.asked, s.busy) = (false, true);
+                // Busy steps skip the table, so the grant ends fresh.
+                if admit {
+                    s.fresh = false;
+                }
+            }
             _ if held => self.holder = None,
             _ => {}
         }

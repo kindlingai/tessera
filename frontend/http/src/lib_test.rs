@@ -67,7 +67,7 @@ fn exchange(request: &str) -> String {
 fn keep_alive_stream() {
     let body = r#"{"stream":true}"#;
     let request = format!(
-        "GET /health HTTP/1.1\r\n\r\nPOST /stream HTTP/1.1\r\n\
+        "HEAD /health HTTP/1.1\r\n\r\nGET /health HTTP/1.1\r\n\r\nPOST /stream HTTP/1.1\r\n\
          Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
@@ -78,8 +78,9 @@ fn keep_alive_stream() {
         .1
         .split_once("\r\n\r\n")
         .unwrap();
-    assert!(first.contains("Content-Length: 15"));
-    assert!(second.starts_with(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
+    assert!(first.contains("Content-Length: 15"), "{out}");
+    assert!(second.starts_with("HTTP/1.1 200 OK"), "{out}");
+    assert!(second.contains(r#"{"status":"ok"}HTTP/1.1 200 OK"#));
     assert!(second.contains("Transfer-Encoding: chunked"));
     assert!(second.ends_with("data: [DONE]\n\n\r\n0\r\n\r\n"));
     let audio = exchange("POST /audio HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
@@ -209,7 +210,7 @@ fn large_body_reads() {
     let listener = tcp_bind().unwrap();
     let address = listener.local_addr().unwrap();
     let limits = Limits {
-        max_body: 2 << 20,
+        max_body: usize::MAX,
         head_timeout: TCP_TIMEOUT,
         body_timeout: TCP_TIMEOUT,
         write_timeout: TCP_TIMEOUT,
@@ -229,12 +230,16 @@ fn large_body_reads() {
     stream.write_all(&payload).unwrap();
     stream.write_all(b"\r\n0\r\n\r\n").unwrap();
     stream
-        .write_all(b"POST /echo HTTP/1.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi")
+        .write_all(b"POST /echo HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
         .unwrap();
+    // A length the host cannot hold fails only its request.
+    let huge = b"POST /echo HTTP/1.1\r\nContent-Length: 1152921504606846976\r\n\r\n";
+    stream.write_all(huge).unwrap();
     let mut out = String::new();
     stream.read_to_string(&mut out).unwrap();
     assert_eq!(out.matches(r#"{"len":524288}"#).count(), 2, "{out}");
     assert!(out.contains(r#"{"len":2}"#), "{out}");
+    assert!(out.contains(" 413 "), "{out}");
 }
 
 #[test]

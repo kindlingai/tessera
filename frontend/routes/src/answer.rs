@@ -205,7 +205,7 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling!(model, common)?;
+    let (sampling, steering) = (sampling!(model, common)?, common.steering(model));
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -230,6 +230,7 @@ fn start(
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
     let params = Params {
+        steering: steering.map_err(|(msg, field)| bad(msg, field))?,
         max_tokens,
         min_tokens,
         stop: common.stop.map(wire::Strings::list).unwrap_or_default(),
@@ -353,7 +354,8 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     } else {
         Vec::new()
     };
-    if tool_choice != ToolChoice::Auto && c.common.response_format.is_some() {
+    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
+    if tool_choice != ToolChoice::Auto && guided {
         return Err(bad(
             "`tool_choice` cannot force a tool call with `response_format`",
             "tool_choice",
@@ -364,7 +366,6 @@ fn chat(model: &Model, request: &Request, ctx: (Option<Ask>, Cancel)) -> Result<
     if has_tools && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(bad("this model does not support tool calling", "tools"));
     }
-    let guided = !matches!(c.common.response_format, None | Some(ResponseFormat::Text));
     let (mut prompt, images, thinking_budget) = crate::render(
         model,
         c.messages,

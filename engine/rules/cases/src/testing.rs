@@ -3,11 +3,13 @@
 mod case;
 mod check;
 pub mod cuda;
+pub mod delta;
 pub mod dense;
 pub mod indexer;
 pub mod int8;
 mod kit;
 pub mod linear;
+pub mod live;
 pub mod metal;
 pub mod mx4;
 mod parity;

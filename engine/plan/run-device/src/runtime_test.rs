@@ -22,20 +22,24 @@ use tessera_run::{
     Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
 };
 #[derive(Debug, Default)]
-struct FixedKernel {
-    name: &'static str,
-    entry: &'static str,
-    source: &'static str,
-    across: usize,
-    threads: usize,
-    dyn_shared: usize,
-    resident: Option<Resident>,
-    dim: Option<DimName>,
-    made: bool,
+pub(crate) struct FixedKernel {
+    pub(crate) name: &'static str,
+    pub(crate) entry: &'static str,
+    pub(crate) source: &'static str,
+    pub(crate) across: usize,
+    pub(crate) threads: usize,
+    pub(crate) dyn_shared: usize,
+    pub(crate) resident: Option<Resident>,
+    pub(crate) dim: Option<DimName>,
+    pub(crate) made: bool,
+    pub(crate) pdl: bool,
 }
 impl Kernel for FixedKernel {
     fn name(&self) -> &'static str {
         self.name
+    }
+    fn pdl(&self) -> bool {
+        self.pdl
     }
     fn source(&self) -> Source {
         if self.made {
@@ -484,6 +488,18 @@ fn host_kv_opens() {
         assert_eq!(held(&*r, k, 256), pat);
         assert_eq!(&held(&*r, v, 256), want_v);
     }
+}
+#[test]
+fn grid_refuses_host_kv() {
+    let (_guard, _ctx) = lock_ctx();
+    let open = || kv_runner([(false, false); 2]);
+    let mut gridded = open();
+    gridded.persist(Box::new(NoopGrid::default())).unwrap();
+    let pool = gridded.open_host_kv(2, 16, Backed::Own).unwrap();
+    assert_eq!(pool, HostPool::None);
+    let mut hosted = open();
+    hosted.open_host_kv(2, 16, Backed::Own).unwrap();
+    assert!(hosted.persist(Box::new(NoopGrid::default())).is_err());
 }
 #[test]
 fn host_kv_share_policy() {
