@@ -103,7 +103,7 @@ fn ragged_splits_uneven_parts() {
         (Parts::even(2), 4, vec![Replicated; 2]), // Blocks of four do not fit.
     ];
     for (parts, block, want) in cases {
-        let fits = |w, _: &[usize], _, count: usize| w == 0 || count % block == 0;
+        let fits = |w, _: &[usize], _, count: usize| w == 0 || count.is_multiple_of(block);
         let s = shard_aligned(&g, &parts, &fits).unwrap();
         assert_eq!(placements(&s.graph), want, "block {block}");
         if want[0] == Replicated {
