@@ -53,6 +53,21 @@ fn ling_config() {
     }
 }
 
+#[test]
+fn ling_manifests() {
+    let tiers = ["dspark-k4", "dspark-k4p5", "dspark-k3"].map(String::from);
+    let pick = |all: &[String]| ling::draft_manifest("{}", all);
+    for name in &tiers {
+        let json = json!({"dspark_manifest": name}).to_string();
+        let explicit = ling::draft_manifest(&json, &tiers).unwrap();
+        assert_eq!(explicit.as_ref(), Some(name));
+        assert_eq!(pick(std::slice::from_ref(name)).unwrap(), explicit);
+    }
+    assert_eq!(pick(&tiers).unwrap().as_deref(), Some("dspark-k3"));
+    assert!(pick(&tiers[..2]).is_err());
+    assert!(ling::draft_manifest(r#"{"dspark_manifest":"bad"}"#, &tiers).is_err());
+}
+
 fn pack(dir: &Path, dense: &St) {
     dense.write(&dir.join("dense/exlr8-dense.safetensors"));
     let (mut index, mut codes) = (St::default(), St::default());

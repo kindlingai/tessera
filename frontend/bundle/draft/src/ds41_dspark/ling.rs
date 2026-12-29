@@ -155,6 +155,33 @@ pub(super) fn rules(c: &Config, rotated: bool) -> Vec<Rule> {
     r
 }
 
+// The target tier never selects the drafter's experts.
+pub(super) fn draft_manifest(json: &str, all: &[String]) -> Result<Option<String>> {
+    let root: Value = serde_json::from_str(json)?;
+    if let Some(name) = root.get("dspark_manifest") {
+        let name = name.as_str().ok_or("dspark_manifest must be a string")?;
+        if !all.iter().any(|m| m == name) {
+            return Err(format!("unknown dspark_manifest {name}").into());
+        }
+        return Ok(Some(name.into()));
+    }
+    match all {
+        [] => Ok(None),
+        [one] => Ok(Some(one.clone())),
+        _ => {
+            let mut drafts = all.iter().filter(|m| m.starts_with("dspark-"));
+            let chosen = match (drafts.next(), drafts.next()) {
+                (one, None) => one,
+                _ => all.iter().find(|m| *m == "dspark-k3"),
+            };
+            chosen
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("set dspark_manifest to one of {}", all.join(", ")).into())
+        }
+    }
+}
+
 pub(super) fn open(
     json: &str,
     [target, draft]: [&Path; 2],
@@ -166,9 +193,13 @@ pub(super) fn open(
     let target_json = overrides.merged("config.json", &target.join("config.json"))?;
     let cfg = config(json, &target_json, size)?;
     let s = &cfg.base.stack;
-    // The target's quantization tier is independent of the draft manifest.
     let release = tessera_exlr8::is_release(draft);
-    let raw = offer(draft, release.then_some("dspark-k3"))?;
+    let tier = if release {
+        draft_manifest(json, &tessera_exlr8::list_manifests(draft))?
+    } else {
+        None
+    };
+    let raw = offer(draft, tier.as_deref())?;
     let rotated = has_rotated_experts(&raw.slices());
     if rotated != release {
         return Err("Ling DSpark expert layout does not match the checkpoint".into());

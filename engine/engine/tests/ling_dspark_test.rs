@@ -1,15 +1,15 @@
 //! Ling DSpark, speculative verification and offline GB10 lowering.
 
 use tessera_engine::ds41::dspark::ling;
-use tessera_engine::testing::{host_settings, open_target, row};
+use tessera_engine::testing::{host_settings, ling_draft, open_target, row};
 use tessera_engine::{Place, bailing, dflash_shard, mla};
 use tessera_graph::DimName::{Context, Picks, Rows, Segments, Seqs};
 use tessera_graph::{DType, Graph, Parts, PathSeg, Placement, Role};
 use tessera_graph_passes::{DEFAULT_MIN_GATHER_ELEMS, MoeShard, shard_with};
 use tessera_lower::form::{BF16_FORM as BF, named};
-use tessera_lower::{Cache, Compute, Device, PEEK, Pins, Platform, Wants};
+use tessera_lower::{Backend, Cache, Compute, Device, PEEK, Pick, Pins, Platform, Settings, Wants};
 use tessera_rules as _;
-use tessera_testkit::{Noise, weights};
+use tessera_testkit::Noise;
 
 // Target vocabulary and KDA decay guards.
 fn guarded(report: &tessera_lower::Report, ranks: usize) -> bool {
@@ -114,29 +114,11 @@ fn lower(g: &Graph, draft: bool, ranks: usize) {
     }
 }
 
-fn draft(c: &bailing::Config, mask: u32, rank: u64, window: u64) -> ling::Config {
-    let mut base = c.base.clone();
-    base.stack.layers = 3;
-    base.dense_layers = 0;
-    (base.experts, base.top_k, base.groups, base.keep_groups) = (128, 4, 1, 1);
-    ling::Config {
-        mask,
-        taps: base.stack.taps.clone(),
-        base,
-        block: 5,
-        wide: None,
-        window,
-        rank,
-        shortlist: None,
-        shift: false,
-    }
-}
-
 #[test]
 fn ling_lower() {
     let mut c = bailing::Config::ling33_flash(1, 4096);
     c.base.stack.taps = vec![56, 64, 72];
-    let mut cfg = draft(&c, 156894, 256, 2048);
+    let mut cfg = ling_draft(&c, 156894, 256, 2048);
     cfg.wide = Some(7);
     let g = ling::stepper::<mla::RotatedMoe>(&cfg, true);
     let target = bailing::stepper::<bailing::RotatedMoe>(&c);
@@ -156,9 +138,35 @@ fn ling_verify_across_groups() {
     let s = &mut c.base.stack;
     (s.layers, s.hidden, s.ffn, s.max_seqs, s.max_context) = (72, 16, 16, 1, 40);
     s.taps = vec![56, 64, 72];
+    verify_groups(c, host_settings());
+}
+
+#[test]
+fn ling_cuda_group_pool() {
+    if !tessera_gpukit::testing::gpu_required(Backend::Cuda) {
+        return;
+    }
+    tessera_gpukit::testing::require_gpu();
+    let mut c = bailing::Config::small_csa();
+    let s = &mut c.base.stack;
+    (s.max_seqs, s.max_context, s.taps) = (1, 40, vec![1, 2, 4]);
+    let mut settings = host_settings();
+    settings.backend = Pick::Gpu(Backend::Cuda);
+    verify_groups(c, settings);
+}
+
+fn verify_groups(c: bailing::Config, settings: Settings) {
+    let width = (c.base.stack.hidden as usize) * c.base.stack.taps.len();
+    let cuda = settings.gpu() == Some(Backend::Cuda);
+    let same = |a: &[f32], b: &[f32]| {
+        let diff = tessera_testkit::max_abs_diff(a, b);
+        assert!(diff <= if cuda { 1e-5 } else { 0.0 }, "diff {diff}");
+    };
     let g = bailing::stepper::<bailing::Moe>(&c);
-    let w = weights(&g, &mut Noise(37));
-    let open = || open_target(&g, &w, 40, &host_settings());
+    let w = tessera_testkit::weights_with(&g, &mut Noise(37), |_| {
+        (0.0, if cuda { 0.125 } else { 1.0 })
+    });
+    let open = || open_target(&g, &w, 40, &settings);
     let (mut ar, mut spec) = (open(), open());
     let input = |i| row(0, i + 1, i);
     let prefix: Vec<_> = (0..10).map(input).collect();
@@ -168,13 +176,15 @@ fn ling_verify_across_groups() {
     }
     let mut pos = 10;
     for keep in [0, 1, 3, 5] {
-        let before = ar.recurrent_state().unwrap();
+        let before = spec.recurrent_state().unwrap();
         assert!(!before.is_empty());
-        assert_eq!(spec.recurrent_state().unwrap(), before);
+        same(&ar.recurrent_state().unwrap(), &before);
         let rows: Vec<_> = (pos..pos + 5).map(input).collect();
         let (ids, taps) = spec.verify(&rows).unwrap();
         assert_eq!(spec.recurrent_state().unwrap(), before);
-        let width = 3 * 16;
+        if cuda {
+            assert!(spec.kernels().contains_key("fast_group_pool"));
+        }
         assert_eq!(taps.len(), rows.len() * width);
         if keep == 1 {
             spec.commit_rows(&[true, false, false, false, false])
@@ -185,59 +195,21 @@ fn ling_verify_across_groups() {
         for (i, r) in rows.into_iter().take(keep).enumerate() {
             let (token, hidden) = ar.step_taps(&[r]).unwrap();
             assert_eq!(token, [ids[i]]);
-            assert_eq!(hidden, taps[i * width..(i + 1) * width]);
+            same(&hidden, &taps[i * width..(i + 1) * width]);
             pos += 1;
         }
-        assert_eq!(
-            spec.recurrent_state().unwrap(),
-            ar.recurrent_state().unwrap()
+        same(
+            &spec.recurrent_state().unwrap(),
+            &ar.recurrent_state().unwrap(),
         );
         // Overwrite rejected rows, then query across the next complete group.
         for _ in 0..4 {
             let r = [row(0, 61 - pos, pos)];
-            assert_eq!(spec.step_taps(&r).unwrap(), ar.step_taps(&r).unwrap());
+            let (got, a) = spec.step_taps(&r).unwrap();
+            let (want, b) = ar.step_taps(&r).unwrap();
+            assert_eq!(got, want);
+            same(&a, &b);
             pos += 1;
         }
     }
-}
-
-#[test]
-fn ling_speculative_prefix() {
-    use tessera_engine::testing::{collect_ids, float_weights, gen_ids, kept_k, req};
-    use tessera_engine::{Drafter, Recipe, Speculate};
-    let mut c = bailing::Config::small_csa();
-    c.base.stack.max_context = 40;
-    c.base.stack.taps = vec![1, 2, 4];
-    let mut d = draft(&c, 63, 8, 8);
-    d.base.experts = 8;
-    let dg = ling::stepper::<mla::Moe>(&d, false);
-    let dw = float_weights(&dg, 43);
-    let host = host_settings();
-    let mut dr = Drafter::open(dg, 40, 5, 63, &Recipe::default(), &host).unwrap();
-    dr.set_causal(false);
-    dr.load(&dw).unwrap();
-    assert!(dr.has_conf() && dr.has_ctx_pre());
-    let tg = bailing::stepper::<bailing::Moe>(&c);
-    let tw = weights(&tg, &mut Noise(29));
-    let open = || open_target(&tg, &tw, 40, &host);
-    let mut target = open();
-    let mut sp = Speculate::new(&mut target, &mut dr).unwrap();
-    assert!(sp.reuse());
-    let mut run = |prompt: &[u32]| {
-        let mut events = vec![];
-        let stats = sp
-            .generate(req(prompt, 8), &mut |e| {
-                events.push(e);
-                true
-            })
-            .unwrap();
-        assert!(stats.steps > 0);
-        let ids = collect_ids(&events);
-        assert_eq!(ids, gen_ids(&mut open(), req(prompt, 8)));
-        (ids, kept_k(&events))
-    };
-    let p = [3, 7, 11, 13, 2, 8, 17, 5, 6, 9];
-    let (first, _) = run(&p);
-    let longer = [&p[..], &first, &[31]].concat();
-    assert_eq!(run(&longer).1, Some(p.len() + first.len() - 1));
 }
