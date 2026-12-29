@@ -2,9 +2,9 @@
 # Prints "<label> <path>" for each path on stdin that needs a human
 # review. The label names the kind of change: rules and checkers, CI,
 # hooks and scripts, the CLI surface, the toolchain, or markdown.
-# lint.toml and *allow.toml need no review when lint-ratchet.sh finds
+# lint.toml and *allow.toml get a label unless lint-ratchet.sh finds
 # only stricter changes between MERGE_BASE and SHA, read from GitHub.
-# Without MERGE_BASE, SHA and GITHUB_REPOSITORY, each change counts.
+# Without MERGE_BASE, SHA and GITHUB_REPOSITORY, each change gets one.
 stricter() {
     for ref in "${MERGE_BASE:-}" "${SHA:-}"; do
         case "$ref" in "" | *[!0-9a-f]*) return 1 ;; esac
