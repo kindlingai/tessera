@@ -98,8 +98,10 @@ fn attend_sinks_parity() {
         let gp = mp.finish([(Role::Tokens, &pout)]);
         let plain =
             tessera_interp::run(&gp, &[], 0, &[qt_whole.clone(), kt.clone(), vt.clone()]).unwrap();
-        let h3 = |f: &[f32]| -> Vec<f32> { f.chunks(dim).skip(3).step_by(heads).flatten().copied().collect() };
-        assert!(max_abs_diff(&h3(&want_f), &h3(plain[0].floats().unwrap())) < 1e-6);
+        let rows = want_f.chunks(dim).zip(plain[0].floats().unwrap().chunks(dim));
+        for (want_h, plain_h) in rows.skip(3).step_by(heads) {
+            assert!(max_abs_diff(want_h, plain_h) < 1e-6);
+        }
     }
 
     // Ragged attention with sinks, both dense and picked.

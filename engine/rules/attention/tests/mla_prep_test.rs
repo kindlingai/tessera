@@ -83,10 +83,8 @@ fn kv_scatter_matches() {
             _ => Pins::default().activations(BF16_FORM).kept(form),
         };
         for &layout in &layouts {
-            let (nm, dp) = (
-                layout.name(),
-                layout.name() != "dense" && layout.name() != "paged",
-            );
+            let nm = layout.name();
+            let dp = nm != "dense" && nm != "paged";
             let wide_skip = if form.name() == "int4" {
                 dp
             } else if pairs.is_none() {
@@ -288,9 +286,7 @@ fn join_rope_mrope_matches() {
     ] {
         let mut g = partial_mrope((2, 24, 16, axes), ([8, 0, 0], false, true, hlv, false));
         for n in &mut g.nodes {
-            let Op::Row(Row(st)) = &mut n.op else {
-                continue;
-            };
+            let Op::Row(Row(st)) = &mut n.op else { continue };
             for s in st {
                 if let Stage::Mrope {
                     sections,

@@ -242,12 +242,10 @@ fn cuda_conv_parity() {
     ];
     for (taps, dilation, dynamic, post, w_bf16) in cases {
         let g = conv_graph(width as u64, 512, taps, dilation, dynamic, post, w_bf16);
-        let base_dev = Device::guess(&settings);
-        let dev = if w_bf16 {
-            base_dev.pinned(Pins::all(BF16_FORM))
-        } else {
-            base_dev
-        };
+        let mut dev = Device::guess(&settings);
+        if w_bf16 {
+            dev = dev.pinned(Pins::all(BF16_FORM));
+        }
         let mut draws = Noise(0xC001_0000 ^ (taps << 8) ^ u64::from(post));
         let (mut store, mut runner): (Store, Option<Box<dyn Run>>) = (Store::default(), None);
         let static_w = w_bf16.then(|| {

@@ -196,7 +196,7 @@ fn delta_matches_interp() {
     }
 }
 
-/// Two sequences of `len` rows, two key and six value heads.
+/// Two sequences of `len` rows over six value heads.
 fn delta_inputs(len: usize, draws: &mut Noise) -> Vec<Tensor> {
     delta_feeds(&[2, len], [&[2, 16], &[48], &[6], &[6]], draws)
 }
