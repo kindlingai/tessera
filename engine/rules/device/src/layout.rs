@@ -192,8 +192,19 @@ macro_rules! mix_kinds {
     };
 }
 
+macro_rules! rowset_kinds {
+    ($(($book:ident, $suffix:literal, $rows:ident, $kind:literal),)*) => {
+        const ROWSET_KINDS: &[Kind] = &[$((
+            concat!("FORM_", stringify!($rows)),
+            &tessera_mem::trellis::$rows,
+            $kind,
+        )),*];
+    };
+}
+
 tessera_mem::block_forms!(block_kinds);
 tessera_mem::trellis_mixes!(mix_kinds);
+tessera_mem::trellis_rowsets!(rowset_kinds);
 tessera_mem::trellis_forms!(trellis_kinds);
 
 const KV_KINDS: &[Kind] = &[
@@ -228,17 +239,29 @@ const PLANAR_KINDS: &[Kind] = &[
     ("FORM_MXFP4P", &tessera_mem::mxfp4p::MXFP4P, 69),
     ("FORM_B128_F16", &tessera_mem::form::Block128F16, 70),
 ];
+const PLE_KINDS: &[Kind] = &[
+    ("FORM_FP8_ROW4_BF16", &tessera_mem::ple::FP8_ROW4_BF16, 75),
+    ("FORM_FP8_ROW64_BF16", &tessera_mem::ple::FP8_ROW64_BF16, 76),
+    ("FORM_FP8_ROW96_BF16", &tessera_mem::ple::FP8_ROW96_BF16, 77),
+    (
+        "FORM_FP8_ROW128_BF16",
+        &tessera_mem::ple::FP8_ROW128_BF16,
+        78,
+    ),
+];
 
 fn kinds() -> impl Iterator<Item = &'static Kind> {
     BLOCK_KINDS
         .iter()
         .chain(TRELLIS_KINDS)
         .chain(MIX_KINDS)
+        .chain(ROWSET_KINDS)
         .chain(KV_KINDS)
         .chain(HEAD_KINDS)
         .chain(ROCMFPX_KINDS)
         .chain(FITQ_KINDS)
         .chain(PLANAR_KINDS)
+        .chain(PLE_KINDS)
 }
 
 /// `form_kind`, in code order. Zero is no packed form.

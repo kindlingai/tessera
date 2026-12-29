@@ -199,18 +199,41 @@ kernel void add(global uint *out, uint value) {
         assert_eq!(back, bytes);
 
         if let Ok(peer) = intel::Context::new(1) {
-            let handle = ctx.ipc_export(src.device_ptr())?;
-            let remote = peer.ipc_open(handle)?;
+            let handle = ctx.ipc().unwrap().export(src.device_ptr())?;
+            let remote = peer.ipc().unwrap().import(handle)?;
             let kp = peer.compile(SOURCE, "add")?;
             let mut args = KernelArgs::new();
             args.device_ptr(remote).u32(7);
             launch_1d(&peer, &kp, 4, &mut args)?;
             peer.finish()?;
-            peer.ipc_close(remote);
+            peer.ipc().unwrap().unmap(remote);
             ctx.download(src.device_ptr(), &mut bytes)?;
             assert_eq!(bytes, [17u32.to_ne_bytes(); 4].concat().as_slice());
         }
         Ok(())
+    }
+
+    /// Fills page tables as faulty kernels do, up to 2^64.
+    #[test]
+    fn shared_pages_show() {
+        let shared = |first: usize, pages: usize, part: usize| {
+            let mut mapped = std::collections::HashSet::new();
+            (first..first + pages).any(|entry| {
+                let from = first.max(entry / 512 * 512);
+                // A table covered whole is written at once.
+                let whole = from.is_multiple_of(512) && from + 512 + part <= first + pages;
+                !mapped.insert(from + (entry - from) % if whole { 512 } else { 510 })
+            })
+        };
+        for (first, pages) in (0..512).flat_map(|f| [511, 512, 1023, 1537].map(|n| (f, n))) {
+            // A last page used in part can have its entry.
+            let part = shared(first, pages, 1) || shared(first, pages - 1, 0);
+            let (size, whole) = (pages << 21, shared(first, pages, 0));
+            for (size, bad) in [(size, whole), (size - 4096, part)] {
+                assert_eq!(intel::shares_page((first as u64 | !2047) << 21, size), bad);
+                assert!(!intel::shares_page(1 << 30, intel::unshared_size(size)));
+            }
+        }
     }
 }
 

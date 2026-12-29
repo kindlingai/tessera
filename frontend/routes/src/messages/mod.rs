@@ -13,7 +13,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
 use tessera_chat::{
-    FunctionCall, Message, MessagePart, RenderOptions, ResponseEvent, ResponseParser, ToolCall,
+    FunctionCall, Message, MessagePart, ParsedResponse, RenderOptions, ResponseEvent,
+    ResponseParser, ToolCall,
 };
 use tessera_engine::Cancel;
 use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, ToolSpec};
@@ -85,7 +86,14 @@ enum System {
 #[serde(untagged)]
 enum ResultText {
     Text(String),
-    Blocks(Vec<TextBlock>),
+    Blocks(Vec<ResultBlock>),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResultBlock {
+    Text { text: String },
+    Image { source: ImageSource },
 }
 
 #[derive(Deserialize)]
@@ -150,17 +158,17 @@ struct ToolDef {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Choice {
     Auto {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
     Any {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
     None,
     Tool {
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "wire::nullable")]
         disable_parallel_tool_use: bool,
     },
 }
@@ -211,9 +219,9 @@ struct Input {
     think_temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::nullable")]
     stop_sequences: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "wire::nullable")]
     stream: bool,
     #[serde(default, deserialize_with = "thinking_budget")]
     thinking_budget: Option<u32>,
@@ -249,6 +257,24 @@ fn decode_image(source: ImageSource) -> Result<Vec<u8>, Fail> {
         }
         ImageSource::Url { url } => decode_uri(&url).map_err(|e| Fail::bad(e.to_string())),
     }
+}
+
+/// Converts `tool_result` blocks into parts and decoded images.
+fn result_parts(
+    blocks: Vec<ResultBlock>,
+    images: &mut Vec<Vec<u8>>,
+) -> Result<Vec<MessagePart>, Fail> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        out.push(match block {
+            ResultBlock::Text { text } => MessagePart::Text { text },
+            ResultBlock::Image { source } => {
+                images.push(decode_image(source)?);
+                MessagePart::ImageUrl {}
+            }
+        });
+    }
+    Ok(out)
 }
 
 /// Converts Anthropic turns and system prompt into template messages.
@@ -289,12 +315,12 @@ fn push_blocks(
     let empty_input = blocks.is_empty();
     let mut thinking = String::new();
     let (mut calls, mut results) = (Vec::new(), Vec::new());
-    let mut parts = Vec::new();
+    let (mut parts, mut own) = (Vec::new(), Vec::new());
     for block in blocks {
         match block {
             Block::Text { text } => parts.push(MessagePart::Text { text }),
             Block::Image { source } => {
-                images.push(decode_image(source)?);
+                own.push(decode_image(source)?);
                 parts.push(MessagePart::ImageUrl {});
             }
             Block::Thinking { thinking: s } => thinking.push_str(&s),
@@ -318,7 +344,7 @@ fn push_blocks(
                 let body = match content {
                     None => ResultBody::Text(String::new()),
                     Some(ResultText::Text(s)) => ResultBody::Text(s),
-                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(text_parts(bs)?),
+                    Some(ResultText::Blocks(bs)) => ResultBody::Parts(result_parts(bs, images)?),
                 };
                 results.push((tool_use_id, body));
             }
@@ -334,6 +360,8 @@ fn push_blocks(
             ..base
         });
     }
+    // Images follow message order: tool results first, then this turn.
+    images.extend(own);
     let has_blocks = !parts.is_empty();
     if has_blocks || empty_input || !thinking.is_empty() || !calls.is_empty() || out.is_empty() {
         let (content, msg_parts) = if has_blocks || empty_input {
@@ -668,6 +696,16 @@ impl Started {
         Fail::internal(STOPPED).response()
     }
 
+    /// The complete part of a forced answer cut short.
+    fn completed(&self, parser: &ResponseParser, text: &str) -> ParsedResponse {
+        let mut cut = parser.parse_cut(text, self.tools, self.thinking, self.content);
+        cut.tool_calls.retain(|c| c.function.arguments.is_object());
+        if !cut.calls_within_depth(125) {
+            cut.tool_calls.clear();
+        }
+        cut
+    }
+
     fn reply(
         &self,
         text: &str,
@@ -693,7 +731,7 @@ impl Started {
                 match parsed {
                     Some(parsed) => parsed,
                     // A cut answer may end before its call parses.
-                    None if !stopped => Default::default(),
+                    None if !stopped => self.completed(parser, text),
                     None => {
                         return Fail::internal(missing_call(&self.tool_choice).message).response();
                     }
@@ -728,8 +766,9 @@ impl Started {
             }
             content.push(json!({"type": "text", "text": text}));
         }
+        // Anthropic's `input_tokens` does not count cached tokens.
         let mut usage = json!({
-            "input_tokens": self.input_tokens,
+            "input_tokens": self.input_tokens - cached,
             "output_tokens": tokens,
             "cache_read_input_tokens": cached,
         });
@@ -823,7 +862,7 @@ impl Started {
                     .filter(|p| p.calls_within_depth(125));
                 let checked = match parsed {
                     Some(parsed) => Ok(parsed),
-                    None if !stopped => Ok(Default::default()),
+                    None if !stopped => Ok(self.completed(p, &full)),
                     None => Err(missing_call(&self.tool_choice)),
                 };
                 let choice = (&self.tool_choice, &self.allowed_tools);
@@ -863,7 +902,11 @@ impl Started {
                     let _ = send("error", Fail::internal(err.message).body());
                     return;
                 }
-                let mut usage = json!({"output_tokens": tokens, "cache_read_input_tokens": cached});
+                let mut usage = json!({
+                    "input_tokens": self.input_tokens - cached,
+                    "output_tokens": tokens,
+                    "cache_read_input_tokens": cached,
+                });
                 crate::answer::insert_spec(&mut usage, spec.as_ref());
                 let reason = stop_reason(finish, blocks.called);
                 let delta = json!({

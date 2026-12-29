@@ -7,7 +7,7 @@ pub use crate::gate::{Branch, Gate, Out, Rms, resid_gate, trace_gate};
 pub use crate::gate_blend::{GateBlend, gate_blend};
 pub use crate::gate_down::{GateDown, gate_down};
 pub use crate::hc_mix::{HcMix, HcPart, hc_mix, named_down_inject};
-pub use crate::hc_post::{HcInject, HcPost, hc_post};
+pub use crate::hc_post::{HcInject, HcPost, hc_post, hc_strip_graph};
 pub use crate::hyper::{
     Hyper, hc_pre_cases, hc_pre_norm, hc_pre_padded, hyper, mhc_block, mhc_cases, mhc_pre,
 };
@@ -192,6 +192,31 @@ pub fn blocks(bounded: &[Dim], [heads, key, value]: [u64; 3]) -> Graph {
     let keys = q.matmul_rows(&set().slice(1, 0u64, NOPE).permute(&[0, 2, 1]));
     let values = o.matmul_rows(&set().slice(1, NOPE, HeadDim));
     m.finish([(Role::Logits, &keys), (Role::Logits, &values)])
+}
+
+/// A step with two steering profiles and row selections.
+pub fn steer(width: usize, intermediate: bool) -> Graph {
+    let m = model(&[Dim::bounded(Rows, 8)], &[(Hidden, width as u64)]);
+    let control = Port {
+        role: Role::Steer,
+        ty: TensorType::new(vec![Rows.into(), 2.into()], DType::U32),
+    };
+    let [x, _] = m.entry(EntryKind::Step, [floats([Rows, Hidden]), control]);
+    for (name, dim) in [("dirs", Hidden.into()), ("params", 2.into())] {
+        let ty = TensorType::new(vec![2.into(), dim], DType::F32);
+        m.weight(&[PathSeg::Field(name.into())], ty);
+    }
+    let mut g = m.finish([(Role::Logits, &x)]);
+    let stages = if intermediate {
+        vec![Stage::Scale(1.0), Stage::Steer, Stage::Scale(1.0)]
+    } else {
+        vec![Stage::Steer]
+    };
+    let op = Op::Row(Row(stages));
+    let node = push_node(&mut g, op, (0..4).map(NodeId).collect(), x.ty().clone());
+    g.nodes[node.0 as usize].numerics = Some(Default::default());
+    g.entries[0].outputs[0].node = node;
+    g
 }
 
 /// Norms, activations, centering, unit sum, softmax, mask, edits,

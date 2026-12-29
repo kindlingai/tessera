@@ -3,7 +3,7 @@
 mod zskip;
 
 use crate::picked_group::{GRP_BM, HEADER, SORT_SMEM, SORT_THREADS, tile_layout};
-use tessera_cuda_int8::{match_mix, match_mx4_pick_any, match_swiglu_pair};
+use tessera_cuda_mx4::{match_mix, match_mx4_pick_any, match_swiglu_pair};
 use tessera_device::trellis_form::{PickGroup, PickGroupBackend};
 use tessera_device::{Backend, cuda_rule, form_bf16, io_defs, needs};
 use tessera_graph::Order;
@@ -129,11 +129,13 @@ tessera_lower::knob_table! {
     enabled = 1, knob 0..=1;
     group_min_rows = 16, knob 1..=4096;
     gu_max_rpe = 4, knob 0..=64;
+    gu_max_rpe = 6, chip "sm_120";
     gu_max_rpe = 6, chip "sm_121";
     down_mix_max_rows = 16, knob 0..=256;
     dmix_grp = 1, knob 0..=1;
     dmix_min_rows = 16, knob 1..=4096;
     dmix_max_rpe = 4, knob 0..=64;
+    dmix_max_rpe = 6, chip "sm_120";
     dmix_max_rpe = 6, chip "sm_121";
     dgrp_bn128 = 1, knob 0..=1;
     bf16_tc = 1, knob 0..=1;

@@ -38,6 +38,7 @@ pub use tessera_linear::trellis_form::{dense_pick, find_matmul};
 use tessera_linear::{Epi, match_trellis_site};
 pub use tessera_linear::{MixSite, match_mix};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Shape, Step, T, Tree};
+pub use tessera_mem::trellis::parse_rows;
 pub use tune::{DtrTune, any_knob_set, plan_target, pre_sk_splits};
 
 const TRELLIS: &str = include_str!("mma.cu");
@@ -56,7 +57,10 @@ tessera_device::device_module!(
     pub(crate) trellis_source_with = Cuda(
         "trellis.kernel",
         TRELLIS,
-        &[("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh"))]
+        &[
+            ("pmcgx_dec.cuh", include_str!("pmcgx_dec.cuh")),
+            ("prefill_wide.cuh", include_str!("prefill_wide.cuh")),
+        ]
     )
 );
 tessera_device::device_module!(
@@ -327,16 +331,17 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     let m1f_db = is_mul1_f16(d.book)
         && tile < 32
         && ((d.k2 == 12 && tune.m1f_db() != 0) || (dec_tma && matches!(d.k2, 8 | 10 | 12)));
-    let min_blocks = if k4p5_tma > 0 || dec_tma {
-        match tile {
-            8 => tune.t8_min_blocks().or_else(|| tune.min_blocks()),
-            16 => tune.t16_min_blocks().or_else(|| tune.min_blocks()),
-            _ => tune.min_blocks(),
-        }
-    } else {
-        tune.min_blocks()
+    let min_blocks = match tile {
+        8 => tune.t8_min_blocks(),
+        16 => tune.t16_min_blocks(),
+        32 => tune.t4_min_blocks(),
+        _ => None,
     }
+    .or_else(|| tune.min_blocks())
     .map(|v| v as u32);
+    let early = tree.weighed(d.w)
+        && d.turn
+            .is_none_or(|[su, sv]| tree.weighed(su) && tree.weighed(sv));
     let mma = TrellisMma {
         m,
         n,
@@ -347,6 +352,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         m1f_db,
         k4p5_tma,
         dec_tma,
+        dec_evict: tune.dec_evict() != 0,
         bits: d.k2,
         book: d.book,
         turned,
@@ -356,6 +362,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         epi: epi.mode,
         o_bf16: epi.o_bf16,
         pre_rotated: d.pre_rotated,
+        early,
         form: d.form,
     };
     Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))
@@ -446,6 +453,7 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
     launches = cast_bf16_launches,
     load = cast_bf16_load,
     load_key = tessera_lower::load_key((self.len, self.min_blocks)),
+    pdl,
 )]
 pub struct PtrCastBf16 {
     pub(crate) len: usize,

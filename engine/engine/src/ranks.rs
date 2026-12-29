@@ -73,14 +73,19 @@ impl Engine {
         self.check_control()?;
         if let Some(control) = self.control.as_mut() {
             let fp = hooks::rank_wire::guard_fingerprint(&self.graph);
-            let parts = control.exchange(&fp).map_err(tessera_run::Error::from)?;
-            if parts.iter().any(|p| p.as_slice() != fp) {
+            let host = tessera_run::sizer::host_id();
+            let mut msg = [0u8; 16];
+            msg[..8].copy_from_slice(&fp);
+            msg[8..].copy_from_slice(&host.to_le_bytes());
+            let parts = control.exchange(&msg).map_err(tessera_run::Error::from)?;
+            if parts.iter().any(|p| p.get(..8) != Some(fp.as_slice())) {
                 return Err(tessera_run::Error::fatal(
                     "router guard configuration differs across ranks",
                     tessera_run::Error::Inconsistent,
                 )
                 .into());
             }
+            self.local_ranks = hooks::rank_wire::count_host_peers(&parts, host);
         }
         if self.owned_sync.is_some() {
             return self.sync_owned_attn();
@@ -105,8 +110,12 @@ impl Engine {
                 Heard::Tune(ask) => return Ok(Some(ask)),
             };
             if let Some(d) = decode_msg(&told) {
-                let _ = self.kv_exec(d, false)?;
-                continue;
+                // Saves are best effort, as on rank 0.
+                let save = matches!(d, KvMsg::Save(_) | KvMsg::SaveState(..));
+                match self.kv_exec(d, false) {
+                    Err(e) if !save => return Err(e),
+                    _ => continue,
+                }
             }
             if told.is_empty() {
                 return Ok(None);
@@ -134,9 +143,7 @@ impl Engine {
             let t = match prep {
                 Ok(t) => t,
                 Err(e) => {
-                    if let Some(b) = &mut self.bounded {
-                        b.active_frame_pos.clear();
-                    }
+                    self.clear_bounded_frame();
                     let (solo, due) = self.pre_sync_flags();
                     if !(solo || due) {
                         let _ = self.runner.abort_replan();
@@ -145,10 +152,12 @@ impl Engine {
                 }
             };
             if let Err(e) = self.run(&t.rows, &t.picks, t.head, t.wants) {
-                if let Some(b) = &mut self.bounded {
-                    b.active_frame_pos.clear();
+                self.clear_bounded_frame();
+                // Rank 0 fails one request on a budget error.
+                match e {
+                    Error::Run(r) if r.is_oom() => continue,
+                    e => return Err(e),
                 }
-                return Err(e);
             }
             self.commit_bounded(&t.rows);
             self.report();
@@ -309,6 +318,7 @@ impl Engine {
                         self.set_slot_visual_local(slot, vis);
                     }
                 }
+                SET_STEER => self.apply_steer(rest)?,
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,
@@ -859,14 +869,17 @@ impl Engine {
         let Some(d) = self.kv_store.as_ref() else {
             return Ok(skip);
         };
+        if !kept.as_ref().is_some_and(|k| k.can_store(slot)) {
+            return Ok(skip);
+        }
         let (page, (vram, keys)) = (d.page, d.missing_keys(tokens, skip));
         let hit = self.kv_exec(KvMsg::Prefix(keys.clone()), lead)?;
         let Some(kept) = kept.filter(|_| hit > 0) else {
             return Ok(skip);
         };
-        if kept.grow(slot, (vram + hit) * page).is_err() {
+        let Ok((_, copies)) = kept.grow(slot, (vram + hit) * page) else {
             return Ok(skip);
-        }
+        };
         let Some(pages) = kept.pages(slot).map(<[u32]>::to_vec) else {
             return Ok(skip);
         };
@@ -875,7 +888,18 @@ impl Engine {
         if let Some(lanes) = &mut self.lanes {
             lanes.set(slot, &pages);
         }
+        // A loaded page already holds the rows the grow moved.
         if loaded == 0 {
+            if !copies.is_empty() {
+                self.ensure_kept_plan()?;
+                if !self.runner.copy_kept_pages(page, &copies, None)? {
+                    return Err(Error::RowPlace);
+                }
+                if lead && self.is_lead() {
+                    let queued = copies.iter().map(|&c| (page, c, None));
+                    self.pending_copies.extend(queued);
+                }
+            }
             return Ok(skip);
         }
         if self.stateful {
@@ -935,29 +959,10 @@ impl Engine {
             },
         }
     }
-
-    /// Loads `count` KV pages past `vram` into `pages`.
-    pub(crate) fn load_kv_pages(
-        &mut self,
-        pages: &[u32],
-        tokens: &[u32],
-        vram: usize,
-        count: usize,
-    ) -> Result<usize, Error> {
-        if self.kv_store.is_none() {
-            return Ok(0);
-        }
-        self.ensure_kept_plan()?;
-        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
-        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
-            run.upload_kept_pages(p, g, b)?
-                .then_some(())
-                .ok_or(Error::RowPlace)
-        })
-    }
 }
 
 /// Tags on rank 0's control messages.
+pub(crate) const SET_STEER: u32 = 9;
 const LAUNCH: u32 = 0;
 const PROFILE_ON: u32 = 1;
 const PROFILE_OFF: u32 = 2;

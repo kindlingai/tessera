@@ -545,7 +545,12 @@ fn draft_mx8_128(tree: &Tree, at: T, wide: bool) -> Option<Vec<Draft>> {
     let f = if wide { mx8_wide_site } else { mx8_site };
     let (site, epi) = match_mm_site(tree, at, f)?;
     let target = crate::plan_target(tree, site.m);
-    if Mx8Tune::at(&tree.knobs, target).min_rows() == 64 && r64_eligible(tree, at, &site, &epi) {
+    if tree
+        .knobs
+        .at("fast_mm_mxfp8_mx8", "min_rows", &target)
+        .is_none()
+        && r64_eligible(tree, at, &site, &epi)
+    {
         return None;
     }
     Some(draft_mx8(site, epi, false, false, false))
@@ -856,6 +861,7 @@ pub(super) fn mm_entry_blk(kind: MmKind, form: &str) -> (&'static str, &'static 
         Int4Tall => ("tessera_mm_int4_r64", "MM_I4_R64_BLK"),
         Int4TallSplit => ("tessera_mm_int4_r64_sk", "MM_I4_R64_SK_BLK"),
         F32Narrow => ("tessera_mm_f32_narrow", "MM_F32_NARROW_BLK"),
+        F32NarrowW8 => ("tessera_mm_f32_w8", "MM_F32_NARROW_W8_BLK"),
         Bf16Narrow => ("tessera_mm_bf16_narrow", "MM_BF16_NARROW_BLK"),
     }
 }

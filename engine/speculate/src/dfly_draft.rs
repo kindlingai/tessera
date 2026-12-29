@@ -10,7 +10,7 @@ use tessera_engine_hooks::{Error, Event, GumbelKey, Hooks, TapsBuf};
 use tessera_lower::Wants;
 use tessera_speculate_core::dfly::DflySeq;
 use tessera_speculate_core::follow::{check_solo_pair, solo_max_ctx, solo_target_unmanaged};
-use tessera_speculate_draft::{DflyDrafter, PagedPool, SoloPool};
+use tessera_speculate_draft::{DflyDrafter, PagedPool, SoloPool, warm_solo_ple};
 
 /// Built-in Hy4-flash DFly2 speculative decoding over a tapped target.
 pub struct DflySpeculate<'a> {
@@ -50,7 +50,8 @@ impl<'a> DflySpeculate<'a> {
 
 /// Max tokens past a boundary before the drafter ring wraps.
 pub fn dfly_ring_slack(drafter: &DflyDrafter) -> usize {
-    tessera_lower::sliding_ring_slack(&drafter.core.graph)
+    let core = &drafter.core;
+    tessera_lower::sliding_ring_slack_with(&core.graph, &core.device.knobs)
 }
 
 spec_entry!(
@@ -250,6 +251,7 @@ impl SoloDraft for DflySolo<'_> {
         let k = st.spec.choose(lps.as_deref(), avail, ids.len());
         st.last_lp = lps;
         ids.truncate(k);
+        warm_solo_ple(t, 0, start, bonus_tok, &ids);
         Ok(Some(ids))
     }
 

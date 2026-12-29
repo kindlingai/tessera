@@ -5,7 +5,7 @@ use tessera_graph::{
     Stage, TensorType, View,
 };
 use tessera_lower::form::{BF16_FORM, F32_FORM, FP8_FORM, INT4_FORM, Load};
-use tessera_lower::{Device, Pins, Tree, kept};
+use tessera_lower::{Device, Pins, Tree, Wants, kept, lower_upto};
 use tessera_rule_cases::testing::cuda::with_knobs;
 pub(super) use tessera_rule_cases::testing::cuda::{
     Check, arch_dev, draft_entry, draft_out, draft_step, draft_text, kept_dev, sized_tree,
@@ -93,18 +93,11 @@ fn ring_graph_sinks(heads: u64, kv_heads: u64, width: u64, mla: bool, sinks: boo
     }
     specs.extend([(Role::Slots, ids.clone()), (Role::Positions, ids)]);
     let ins = add_inputs(&mut g, &specs);
-    let (v_in, sl, pos) = if mla {
-        (ins[1], ins[2], ins[3])
-    } else {
-        (ins[2], ins[3], ins[4])
-    };
+    let i = usize::from(!mla);
+    let (v_in, sl, pos) = (ins[1 + i], ins[2 + i], ins[3 + i]);
     g.kept.push(kept_ty.clone());
-    let k = push_node(
-        &mut g,
-        Op::Append(0),
-        vec![ins[1], sl, pos],
-        kept_ty.clone(),
-    );
+    let (a, kt) = (vec![ins[1], sl, pos], kept_ty.clone());
+    let k = push_node(&mut g, Op::Append(0), a, kt);
     let v = if mla {
         k
     } else {
@@ -404,7 +397,10 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     assert!(flat64.contains("MLA64_FP8_MX8_DEF(tessera_mla_attend_64_nope_fp8_v512,"));
     assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_int4_v512,"));
     assert!(flat64.contains("MLA64_I4_MX8_DEF(tessera_mla_attend_64_nope_int4_v512,"));
+    assert!(flat64.contains("mla64_i4_raw_issue") && flat64.contains("mla64_i4_raw_cvt"));
+    assert!(flat64.contains("attn_unpack_int4_u4") && flat64.contains("mla_softmax_core"));
     assert!(flat.contains("void tessera_mla_attend_32_512_int4("));
+    assert!(flat.contains("mla_i4_issue_tile") && flat.contains("mla_attend_32_int4_pipe"));
     assert!(super::indexer_topk::idxtk_source().contains("void tessera_indexer_topk_mx8("));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
@@ -546,7 +542,8 @@ fn sm121_indexer_qt_plan() {
     };
     chk("sm_121", BF16_FORM, "tessera_indexer_qt_bf16");
     chk("sm_121", FP8_FORM, "tessera_indexer_mx8");
-    chk("sm_120", BF16_FORM, "tessera_indexer_bf16");
+    chk("sm_120", BF16_FORM, "tessera_indexer_qt_bf16");
+    chk("sm_90", BF16_FORM, "tessera_indexer_bf16");
     let t_sm = ring_tree(&g, &arch_dev("sm_121", BF16_FORM), 1);
     let tune = tune::indexer(&t_sm, 1);
     let rs = [1, 1, 1, 8, 8, 16, 64, 128, 512, 2048, 2048];
@@ -576,14 +573,19 @@ fn indexer_qt_small_plan() {
             (F32_FORM, "tessera_indexer_f32", "f32", 17_936),
         ] {
             let qt_e = format!("tessera_indexer_{tag}_{suf}");
-            let (sm121, sm120) = (arch_dev("sm_121", kv), arch_dev("sm_120", kv));
+            let (sm121, sm120, sm90) = (
+                arch_dev("sm_121", kv),
+                arch_dev("sm_120", kv),
+                arch_dev("sm_90", kv),
+            );
             let off = tuned(&sm121, &["fast_indexer:qt_small_heads=0"]);
-            let opt = tuned(&sm120, &["fast_indexer:qt_small_heads=1"]);
+            let off120 = tuned(&sm120, &["fast_indexer:qt_small_heads=0"]);
             assert_eq!(idx(&g, &sm121, 2048), qt_e);
             assert_eq!(idx(&g, &sm121, 1), def_e);
             assert_eq!(idx(&g, &off, 2048), def_e);
-            assert_eq!(idx(&g, &sm120, 2048), def_e);
-            assert_eq!(idx(&g, &opt, 2048), qt_e);
+            assert_eq!(idx(&g, &sm120, 2048), qt_e);
+            assert_eq!(idx(&g, &off120, 2048), def_e);
+            assert_eq!(idx(&g, &sm90, 2048), def_e);
             let d_off = draft_out(&ring_tree(&g, &off, 37), check_indexer);
             let d_on = draft_out(&ring_tree(&g, &sm121, 37), check_indexer);
             let (k_off, k_on) = (&d_off[0].kernel, &d_on[0].kernel);
@@ -846,4 +848,15 @@ fn indexer_qt_small_parity() {
             }
         }
     }
+}
+#[test]
+fn kept_alloc_preserves_splits() {
+    let (mut g, mut a) = (ring_graph(128, 1, 576, true), mla_att(false));
+    let mut b = arch_dev("sm_120", BF16_FORM);
+    (a.mask, b.kept) = (Mask::Causal, &kept::PAGED16);
+    g.nodes.last_mut().unwrap().op = Op::Attend(a);
+    let sz = [(Rows, 4), (Seqs, 2), (Context, 1024)];
+    let d = |k| b.clone().with_kept_alloc(Some(k));
+    let p = |k| lower_upto(&g, 0, Wants::ALL, &sz, &[Context], &d(k)).unwrap();
+    assert!(p(256).steps == p(4096).steps && p(4096).buffers > p(256).buffers);
 }

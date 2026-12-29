@@ -8,6 +8,7 @@ use super::moe_decode_pick::{
     decode_knob_sk, decode_slots, fused_gu_pick, fused_gu_ready, pick_split_k, pick_wt_words,
 };
 use super::moe_decode_plain::{DecodeChain, emit_decode_drafts, propose_plain_decode};
+use super::moe_prefill::{PrefillMoeTune, chain_is_mx8};
 use super::{
     CodedChain, MixSite, Pick, down_two_phase, dtr_needs, elem, match_mix, meta_len,
     prefill_min_rows, walk_chain,
@@ -18,6 +19,9 @@ use tessera_device::trellis_form::{batched_sk_cap, exp_active_tiles, global_expe
 use tessera_graph::{Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Shape, Step, T, Term, Tree};
+
+/// Enables pre-wait static weight prefetch in `DecDown`.
+pub(crate) const DEC_EARLY_PDL: u32 = 1 << 25;
 
 fn fc1_pick(k: &DecFc1) -> Pick {
     let codes = [(k.gk2, k.gbook), (k.uk2, k.ubook)];
@@ -34,10 +38,18 @@ fn fc1_pick(k: &DecFc1) -> Pick {
         if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
             let mult = if k.knobs.wide_par && k.gk2 == 4 { 4 } else { 2 };
             p.smem = (2048 + 2 * mult * 128 * k.gk2 as usize) * 4;
+        } else if k.knobs.eff_reg_gu(4, p) {
+            p.smem = (2048 + 16) * 4;
         } else {
             let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
-            let mbar = if k.knobs.eff_tma(4, p) { 16 } else { 0 };
-            p.smem = (2048 + 2 * wt) * 4 + mbar;
+            let tma = k.knobs.eff_tma(4, p);
+            let btab = if tma && p.k2.is_none_or(|k2| k2 >= 8) {
+                1024
+            } else {
+                2048
+            };
+            let mbar = if tma { 16 } else { 0 };
+            p.smem = (btab + 2 * wt) * 4 + mbar;
         }
         return p;
     }
@@ -66,7 +78,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg_fc1, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg_fc1, self.knobs.reg_gu, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,
@@ -485,10 +497,57 @@ pub(crate) fn match_moe_chain(tree: &Tree, at: T) -> Option<MoeChain> {
     }
     Some(MoeChain::new(tree, coded, w_t, rows, k_top))
 }
+fn decode_rpe_cap(tree: &Tree, rows: usize, is_f16: bool) -> usize {
+    let tgt = crate::plan_target(tree, rows);
+    let tune = DecodeMoeTune::at(&tree.knobs, tgt);
+    let base = if is_f16 {
+        tune.max_rows_per_expert_f16(|| tune.max_rows_per_expert())
+    } else {
+        tune.max_rows_per_expert()
+    };
+    if base == 0 {
+        return 0;
+    }
+    let set_in = |kernel, k| tree.knobs.lookup_at(kernel, k, &tgt).is_some();
+    let dec_set = set_in("picked_trellis_decode", "max_rows_per_expert")
+        || (is_f16 && set_in("picked_trellis_decode", "max_rows_per_expert_f16"));
+    let pf_set = set_in("picked_trellis_moe_prefill", "min_rows_per_expert")
+        || (is_f16 && set_in("picked_trellis_moe_prefill", "min_rows_per_expert_f16"));
+    if dec_set || !pf_set {
+        return base;
+    }
+    let pf = PrefillMoeTune::at(&tree.knobs, tgt);
+    let pf_rpe = if is_f16 {
+        pf.min_rows_per_expert_f16(|| pf.min_rows_per_expert())
+    } else {
+        pf.min_rows_per_expert()
+    };
+    base.max(pf_rpe)
+}
+
 /// True when `picked_trellis_decode` takes `rows` with `total_rows` routed.
 pub(crate) fn decode_takes(tree: &Tree, rows: usize, total_rows: usize, experts: usize) -> bool {
     let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
     let max_rpe = tune.max_rows_per_expert();
+    let rpe_cap =
+        (rows > tune.rpe_cap_rows() && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
+    rows > 0
+        && rows <= tune.max_rows()
+        && total_rows < prefill_min_rows(tree, rows, experts)
+        && !rpe_cap.is_some_and(|cap| total_rows >= cap)
+}
+
+/// True when `picked_trellis_decode` takes `rows` for `codes`.
+pub(crate) fn decode_takes_for(
+    tree: &Tree,
+    rows: usize,
+    total_rows: usize,
+    experts: usize,
+    codes: [(u32, u32); 3],
+) -> bool {
+    let tune = DecodeMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
+    let is_f16 = !chain_is_mx8(tree, rows, total_rows, experts, codes);
+    let max_rpe = decode_rpe_cap(tree, rows, is_f16);
     let rpe_cap =
         (rows > tune.rpe_cap_rows() && max_rpe > 0).then(|| experts.saturating_mul(max_rpe));
     rows > 0
@@ -509,7 +568,8 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tgt = crate::plan_target(tree, m.rows);
     let tune = DecodeMoeTune::at(&tree.knobs, tgt);
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
-    if !decode_takes(tree, m.rows, m.total_rows, ex) {
+    let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    if !decode_takes_for(tree, m.rows, m.total_rows, ex, codes) {
         return None;
     }
     let (grouped, max_slots) = decode_slots(&tune, m.rows, m.total_rows, m.down.count);
@@ -520,6 +580,17 @@ fn propose_decode(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let base_ctas = (m.gate.n / BLOCK) * 2 * max_slots;
     let dims = [m.gate.n, m.total_rows, m.down.count, ex, 2];
     let (knob_sk, u) = decode_knob_sk(tree, tgt, &tune, dims, base_ctas);
+    let blk_per = m.gate.k / BLOCK;
+    let user_reg = tree
+        .knobs
+        .at("picked_trellis_decode", "reg_fc1", &tgt)
+        .is_some_and(|v| v != 0);
+    let tma_fc1 = tune.tma() != 0 && !user_reg && (grouped || base_ctas <= 128);
+    let knob_sk = if !u && tma_fc1 && tune.fc1_sk_target() == 0 && knob_sk > 2 && blk_per >= 8 {
+        knob_sk.min(blk_per / 4)
+    } else {
+        knob_sk
+    };
     let cap_sk = is_batched(tree) || (tune.sk_cap_rows() > 0 && m.rows >= tune.sk_cap_rows());
     let sk = batched_sk_cap(
         [m.gate.n, local_rows, m.down.count, max_slots, 2],

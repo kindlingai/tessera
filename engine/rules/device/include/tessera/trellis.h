@@ -62,6 +62,11 @@ TESSERA_FN bool from_form_kind_k2(u32 form_kind, u32* k2_out, u32* book_out) {
         *book_out = offset / 3u;
         return true;
     }
+    if (form_kind == FORM_TRELLIS_K5_MUL1 || form_kind == FORM_TRELLIS_K6_MUL1) {
+        *k2_out = (form_kind == FORM_TRELLIS_K5_MUL1) ? 10u : 12u;
+        *book_out = BOOK_MUL1;
+        return true;
+    }
     if (form_kind >= FORM_TRELLIS_K2_PMUL1X_F16 && form_kind <= FORM_TRELLIS_K4_PMUL1X_F16) {
         *k2_out = 2u * (2u + (form_kind - FORM_TRELLIS_K2_PMUL1X_F16));
         *book_out = BOOK_PMUL1X_F16;
@@ -684,7 +689,7 @@ TESSERA_FN void decode_pair_words(u32 a, u32 b, u32 c, const word_map& wm, u32 f
 // Decodes the staged tile `tw` (`K2`) into four f16x2 pairs.
 template <u32 K2, u32 BOOK>
 TESSERA_FN void decode_tile_k2(const u32* tw, const word_map& wm, u32 frag[4]) {
-    if constexpr (K2 > 8u && BOOK == BOOK_MUL1_F16) {
+    if constexpr (K2 > 8u && (BOOK == BOOK_MUL1_F16 || BOOK == BOOK_MUL1)) {
         decode_tile_wide<K2, BOOK>(tw, wm, frag);
     } else if constexpr (e4m3_pair(BOOK) || BOOK == BOOK_PMUL1X_F16) {
         u32 c = (K2 == 9u) ? tw[(wm.i1 + 1u) % (4u * K2)] : 0u;
@@ -709,7 +714,7 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
     for (u32 i = 0u; i < 4u; i++) v[i] *= sc[i];
     if (post == 0u) return;
     if (post == 1u) load_ex(u64(base), ex);
-    else if (post == 2u || post == 4u || post == 7u) load_ex(u64(r) * n + base, ex);
+    else if (post == 2u || post == 4u || post == 7u || post == 9u) load_ex(u64(r) * n + base, ex);
     float inv = (post == 3u || post == 4u) ? (1.0f / cap) : 0.0f;
 #pragma unroll
     for (u32 i = 0u; i < 4u; i++) {
@@ -721,6 +726,7 @@ TESSERA_FN void picked_post(float v[4], const float* sv, u32 n, u32 e, u32 r, u3
         else if (post == 5u) { float rel = fmaxf(x, 0.0f); v[i] = rel * rel; }
         else if (post == 6u) v[i] = fminf(fmaxf(x, -cap), cap);
         else if (post == 7u) { float g = fminf(x, cap); v[i] = (g * ::tessera::prim::fast_sigmoid(g)) * ex[i]; }
+        else if (post == 9u) { v[i] = fminf(x * ::tessera::prim::fast_sigmoid(x), cap) * ex[i]; }
     }
 }
 
