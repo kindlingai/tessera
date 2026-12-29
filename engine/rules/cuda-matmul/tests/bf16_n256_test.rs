@@ -176,8 +176,8 @@ fn bf16_n256_lowering() {
 
 #[test]
 fn bf16_knobs() {
-    let base = Device::default().on(gb10()).pinned(pins_bf(F32_FORM, F32_FORM));
-    let base = base.with_compute(Compute::Bf16).favoring(N256);
+    let base = Device::default().on(gb10()).with_compute(Compute::Bf16);
+    let base = base.pinned(pins_bf(F32_FORM, F32_FORM)).favoring(N256);
     let run = |m, n, k, kvs: &[&str]| {
         let d = with_knobs(base.clone(), N256, kvs);
         lower(&bf_graph(n, k, Epi::Plain, DType::F32), 0, &[(Rows, m)], &d).unwrap()
@@ -237,7 +237,7 @@ fn bf16_n256_cuda_parity() {
         let plan = lower(&g, 0, &[(Rows, 260)], &dev).expect("fallback lowers");
         let entries: Vec<_> = plan.steps.iter().map(step_entry).collect();
         let hit = entries.iter().any(|e| e.starts_with("cuda_bf16_n256"));
-        assert!(!hit, "unsupported CUDA GPU must not pick bf16_n256: {entries:?}");
+        assert!(!hit, "unsupported GPU must not pick bf16_n256: {entries:?}");
         return;
     }
     let variants = [

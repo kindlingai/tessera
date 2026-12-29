@@ -69,7 +69,8 @@ fn decode_relu2_scoped_knobs() {
     add_relu2(&mut g);
     let run =
         |gr: &Graph, ds: &[(_, u64)], d: &Device| lower(gr, 0, ds, d).unwrap().steps.remove(0);
-    let base_key = run(&g, &[(Rows, 1)], &spark_dev(pins.clone())).kernel.load_key();
+    let base = run(&g, &[(Rows, 1)], &spark_dev(pins.clone()));
+    let base_key = base.kernel.load_key();
     let dev_with = |sfx: &str| {
         let mut d = spark_dev(pins.clone());
         for kv in ["min_blocks=3", "load_hint=1", "unroll=4"] {
