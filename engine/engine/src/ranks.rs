@@ -318,15 +318,7 @@ impl Engine {
                         self.set_slot_visual_local(slot, vis);
                     }
                 }
-                SET_STEER => {
-                    let mut r = tessera_engine_comm::Reader(rest);
-                    let at = r.u32().ok_or(Error::Wire)? as usize;
-                    *self.controls.get_mut(at).ok_or(Error::Wire)? =
-                        [r.u32().ok_or(Error::Wire)?, r.u32().ok_or(Error::Wire)?];
-                    if !r.is_empty() {
-                        return Err(Error::Wire);
-                    }
-                }
+                SET_STEER => self.apply_steer(rest)?,
                 BOUNDED_OPS => self.apply_bounded(rest)?,
                 RESIZE_KV => self.apply_kv_resize(rest)?,
                 KV_MOVES => self.apply_kv_moves(rest)?,

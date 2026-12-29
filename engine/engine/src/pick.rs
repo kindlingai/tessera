@@ -894,4 +894,12 @@ impl Engine {
         crate::Hooks::set_steering(self, slot, sel);
         Ok(())
     }
+
+    pub(crate) fn apply_steer(&mut self, rest: &[u8]) -> Result<(), Error> {
+        let mut r = tessera_engine_comm::Reader(rest);
+        let at = r.u32().ok_or(Error::Wire)? as usize;
+        *self.controls.get_mut(at).ok_or(Error::Wire)? =
+            [r.u32().ok_or(Error::Wire)?, r.u32().ok_or(Error::Wire)?];
+        r.is_empty().then_some(()).ok_or(Error::Wire)
+    }
 }
