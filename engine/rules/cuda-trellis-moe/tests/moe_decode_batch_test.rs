@@ -160,3 +160,63 @@ fn sm121_k4p5_tma_rpe() {
         .unwrap();
     assert!(has(&low(&g, 64, &d_mx8), pf) && !has(&low(&g, 64, &d_mx8), dec));
 }
+
+#[test]
+fn sm121_k4_prefill_tma() {
+    use tessera_lower::Arg;
+    let (p121, p120) = (gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9));
+    let g = moe_graph(
+        moe_spec([512, 16, 1536, 1536], [true, true], None, true),
+        None,
+    );
+    let prep_keep_l2 = |p: &Plan| -> bool {
+        let s = p
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_pf_prep2_f16")
+            .unwrap();
+        let launches = s.kernel.launches(s);
+        match launches[0].args.last().unwrap() {
+            Arg::Value(b) => (u32::from_le_bytes(b[..4].try_into().unwrap()) & (1 << 8)) != 0,
+            _ => panic!("expected flags Arg::Value"),
+        }
+    };
+    for (form, book) in [
+        ("trellis_k4_pmul1x_f16", 3usize),
+        ("trellis_k4_mul1_f16", 5usize),
+    ] {
+        let d121 = moe_dev(&p121, Compute::Bf16, form, true);
+        let d120 = moe_dev(&p120, Compute::Bf16, form, true);
+        // Small rows keep L2 prep on sm_121.
+        let p64 = low(&g, 64, &d121);
+        assert!(has_def(
+            &p64,
+            "pf_fc1_k2",
+            &format!("#define PF_K2_BOOK {book}")
+        ));
+        assert!(has_def(&p64, "pf_fc1_k2", "#define PF_K2_BITS 8"));
+        assert!(has_def(&p64, "pf_fc1_k2", "#define PF_W_TMA 1"));
+        assert!(has_def(&p64, "pf_fc1_k2", "#define PF_BM 16"));
+        assert!(has_def(&p64, "pf_fc1_k2", "#define PF_FC1_BLK 3"));
+        assert!(has_def(&p64, "pf_dn2_k2", "#define PF_DOWN_BLK 3"));
+        assert!(prep_keep_l2(&p64), "{form} sm_121 rows=64 keep_l2");
+        assert!(!prep_keep_l2(&low(&g, 64, &d120)), "{form} sm_120 keep_l2");
+        // Larger rows stream prep and switch to bm=32/64 TMA.
+        let p512 = low(&g, 512, &d121);
+        assert!(has_def(&p512, "pf_fc1_k2", "#define PF_BM 32"));
+        assert!(has_def(&p512, "pf_fc1_k2", "#define PF_W_TMA 1"));
+        assert!(!prep_keep_l2(&p512), "{form} sm_121 rows=512 stream");
+        let p2k = low(&g, 2048, &d121);
+        assert!(has_def(&p2k, "pf_fc1_k2", "#define PF_DYN_SMEM 1"));
+        assert!(!prep_keep_l2(&p2k), "{form} sm_121 rows=2048 stream");
+        let fc1_n = p2k
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == "picked_trellis_pf_fc1")
+            .unwrap()
+            .kernel
+            .needs();
+        assert_eq!(fc1_n.dynamic_shared, 49_168);
+        assert!(fc1_n.group_bytes + fc1_n.dynamic_shared <= 50_688);
+    }
+}

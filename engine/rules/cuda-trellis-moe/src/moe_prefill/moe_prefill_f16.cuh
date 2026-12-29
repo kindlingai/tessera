@@ -37,14 +37,16 @@ static __device__ __forceinline__ void dec_hilo(
     if constexpr (K2 > 8u && BOOK == trellis::BOOK_MUL1_F16) {
         hi = trellis::shf_l(b, a, sh);
         lo = trellis::shf_l(c, b, sh);
+    } else if constexpr (K2 == 8u) {
+        (void)c; (void)sh;
+        hi = trellis::shf_l(b, a, 20u);
+        lo = b;
     } else if constexpr (trellis::e4m3_pair(BOOK) || BOOK == trellis::BOOK_PMUL1X_F16) {
-        u32 s = (K2 == 8u) ? 20u : sh;
-        hi = trellis::shf_l(b, a, s);
-        lo = (K2 == 8u) ? b : ((K2 == 9u) ? trellis::shf_l(c, b, sh) : (b << sh));
+        hi = trellis::shf_l(b, a, sh);
+        lo = (K2 == 9u) ? trellis::shf_l(c, b, sh) : (b << sh);
     } else {
-        u32 s = (K2 == 8u) ? 20u : sh;
-        hi = trellis::shf_l(b, a, s);
-        lo = b << s;
+        hi = trellis::shf_l(b, a, sh);
+        lo = b << sh;
     }
 }
 
@@ -64,6 +66,17 @@ static __device__ __forceinline__ u32 dec_part(u32 hi, u32 lo) {
             w = trellis::word_at<12u>(hi, lo, P * K2);
         }
         return trellis::decode_pair_state<BOOK>(w);
+    } else if constexpr (K2 == 8u) {
+        if constexpr (P == 0u) {
+            return trellis::decode_pair<BOOK, false>(hi >> 16u, (hi >> 12u) & 0xFFFFu);
+        } else if constexpr (P == 1u) {
+            return trellis::decode_pair<BOOK, false>(trellis::prmt(hi, 0u, 0x4421u), lo >> 16u);
+        } else if constexpr (P == 2u) {
+            return trellis::decode_pair<BOOK, false>(
+                (lo >> 12u) & 0xFFFFu, trellis::prmt(lo, 0u, 0x4421u));
+        } else {
+            return trellis::decode_pair<BOOK, false>((lo >> 4u) & 0xFFFFu, lo & 0xFFFFu);
+        }
     } else {
         constexpr u32 K = K2 / 2u, S0 = 2u * P;
         return trellis::decode_pair<BOOK, false>(
@@ -170,6 +183,31 @@ static __device__ __forceinline__ void run_tail(
     }
 }
 
+template <u32 K2, u32 BOOK, bool ACTIVE2, u32 U0, u32 DU, u32 U_CNT>
+static __device__ __forceinline__ void step_nt2(
+    u32 wa0, u32 wa1, u32 wa2, u32 ba, u32 sh, u32 fa[4], float (*acc)[4]) {
+    constexpr u32 U_BYTES = 128u * K2, BO = (U0 + DU) * 256u;
+    constexpr bool NEXT = (DU + 1u < U_CNT);
+    u32 a = 0u, b = 0u, c = 0u, hi = 0u, lo = 0u;
+    if constexpr (NEXT) ld_w3<K2, (DU + 1u) * U_BYTES>(wa0, wa1, wa2, a, b, c);
+    mma_tile<0u * 2048u + BO>(ba, fa, acc[0]);
+    if constexpr (ACTIVE2) {
+        if constexpr (NEXT) dec_hilo<K2, BOOK>(a, b, c, sh, hi, lo);
+        mma_tile<1u * 2048u + BO>(ba, fa, acc[1]);
+        if constexpr (NEXT) dec_quad<K2, BOOK>(hi, lo, fa);
+    } else if constexpr (NEXT) {
+        dec_hilo<K2, BOOK>(a, b, c, sh, hi, lo);
+        dec_quad<K2, BOOK>(hi, lo, fa);
+    }
+}
+
+template <u32 K2, u32 BOOK, bool ACTIVE2, u32 U0, u32 DU, u32 U_CNT>
+static __device__ __forceinline__ void run_nt2(
+    u32 wa0, u32 wa1, u32 wa2, u32 ba, u32 sh, u32 fa[4], float (*acc)[4]) {
+    step_nt2<K2, BOOK, ACTIVE2, U0, DU, U_CNT>(wa0, wa1, wa2, ba, sh, fa, acc);
+    if constexpr (DU + 1u < U_CNT) run_nt2<K2, BOOK, ACTIVE2, U0, DU + 1u, U_CNT>(wa0, wa1, wa2, ba, sh, fa, acc);
+}
+
 // Overlaps trellis decode with FP16 MMA using 32-bit SMEM addrs.
 template <u32 K2, u32 BOOK, bool CHECK_ACTIVE = true, u32 U0 = 0u, u32 U_CNT = 8u, u32 NT = PF_NT>
 static __device__ __forceinline__ void blk_mma_f16(
@@ -177,26 +215,44 @@ static __device__ __forceinline__ void blk_mma_f16(
     const trellis::word_map& wm, float (*acc)[4]) {
     constexpr u32 TW = 4u * K2, T_BYTES = TW * 4u;
     u32 wbase = pf_tma::smem_addr(wtiles) + j * T_BYTES;
-    u32 wa0 = wbase + (wm.i0 << 2u), wa1 = wbase + (wm.i1 << 2u), wa2 = 0u;
+    u32 i0 = (K2 == 8u) ? ((lane + 31u) & 31u) : wm.i0;
+    u32 i1 = (K2 == 8u) ? lane : wm.i1;
+    u32 sh = (K2 == 8u) ? 20u : wm.sh;
+    if constexpr (K2 == 8u) (void)wm;
+    u32 wa0 = wbase + (i0 << 2u), wa1 = wbase + (i1 << 2u), wa2 = 0u;
     if constexpr (K2 > 8u) {
-        u32 i2 = (wm.i1 + 1u == TW) ? 0u : (wm.i1 + 1u);
+        u32 i2 = (i1 + 1u == TW) ? 0u : (i1 + 1u);
         wa2 = wbase + (i2 << 2u);
     }
     u32 ba = pf_tma::smem_addr(btab) + (lane << 3u);
+    if constexpr (NT == 2u) {
+        u32 a, b, c, hi, lo, fa[4];
+        ld_w3<K2, 0u>(wa0, wa1, wa2, a, b, c);
+        dec_hilo<K2, BOOK>(a, b, c, sh, hi, lo);
+        dec_quad<K2, BOOK>(hi, lo, fa);
+        if constexpr (CHECK_ACTIVE) {
+            if (active_ti < 2u) {
+                run_nt2<K2, BOOK, false, U0, 0u, U_CNT>(wa0, wa1, wa2, ba, sh, fa, acc);
+                return;
+            }
+        }
+        run_nt2<K2, BOOK, true, U0, 0u, U_CNT>(wa0, wa1, wa2, ba, sh, fa, acc);
+        return;
+    }
     if constexpr (CHECK_ACTIVE) {
         if (active_ti < NT) {
-            run_tail<K2, BOOK, NT, U0, U_CNT, false>(wa0, wa1, wa2, ba, wm.sh, active_ti, acc);
+            run_tail<K2, BOOK, NT, U0, U_CNT, false>(wa0, wa1, wa2, ba, sh, active_ti, acc);
             return;
         }
     }
     if constexpr (NT == 8u || NT == 4u) {
         u32 a, b, c, hi, lo, fa[4];
         ld_w3<K2, 0u>(wa0, wa1, wa2, a, b, c);
-        dec_hilo<K2, BOOK>(a, b, c, wm.sh, hi, lo);
+        dec_hilo<K2, BOOK>(a, b, c, sh, hi, lo);
         dec_quad<K2, BOOK>(hi, lo, fa);
-        run_steps<K2, BOOK, NT, U0, 0u, U_CNT>(wa0, wa1, wa2, ba, wm.sh, fa, acc);
+        run_steps<K2, BOOK, NT, U0, 0u, U_CNT>(wa0, wa1, wa2, ba, sh, fa, acc);
     } else {
-        run_tail<K2, BOOK, NT, U0, U_CNT, true>(wa0, wa1, wa2, ba, wm.sh, NT, acc);
+        run_tail<K2, BOOK, NT, U0, U_CNT, true>(wa0, wa1, wa2, ba, sh, NT, acc);
     }
 }
 

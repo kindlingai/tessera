@@ -35,10 +35,18 @@ fn fc1_pick(k: &DecFc1) -> Pick {
         if p.book == 6 && k.knobs.gu_par && k.gk2 <= 4 {
             let mult = if k.knobs.wide_par && k.gk2 == 4 { 4 } else { 2 };
             p.smem = (2048 + 2 * mult * 128 * k.gk2 as usize) * 4;
+        } else if k.knobs.eff_reg_gu(4, p) {
+            p.smem = (2048 + 16) * 4;
         } else {
             let wt = pick_wt_words(p, &codes, k.knobs.q7x_smem);
-            let mbar = if k.knobs.eff_tma(4, p) { 16 } else { 0 };
-            p.smem = (2048 + 2 * wt) * 4 + mbar;
+            let tma = k.knobs.eff_tma(4, p);
+            let btab = if tma && p.k2.is_none_or(|k2| k2 >= 8) {
+                1024
+            } else {
+                2048
+            };
+            let mbar = if tma { 16 } else { 0 };
+            p.smem = (btab + 2 * wt) * 4 + mbar;
         }
         return p;
     }
@@ -67,7 +75,7 @@ fn fc1_pick(k: &DecFc1) -> Pick {
     load = fc1_load,
     load_key = tessera_lower::load_key((
         [self.rows, self.total_rows, self.hidden, self.ffn, self.count, self.repeat, self.max_slots, self.local_slots, self.split_k],
-        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg_fc1, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
+        (self.flags, self.fused_gu, self.knobs.q7x_smem, self.knobs.gu_par, self.knobs.fc1_par, self.knobs.wide_par, self.knobs.tma, self.knobs.reg_fc1, self.knobs.reg_gu, self.knobs.eff_chunk(), self.gate_form.name(), self.up_form.name()),
     )),
     sizes = [self.rows, self.hidden, self.ffn, self.split_k],
     work = self.max_slots * (2 - usize::from((self.flags & DEC_PLAIN_RELU2) != 0)) * self.hidden * self.ffn,

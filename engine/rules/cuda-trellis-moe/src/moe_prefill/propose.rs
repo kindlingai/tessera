@@ -12,6 +12,7 @@ const PF_GATE_CLAMP: u32 = 1 << 5;
 const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_F16_PICK: u32 = 1 << 9;
 const PF_STREAM_OUT: u32 = 1 << 12;
+const PF_PREP_KEEP_L2: u32 = 1 << 8;
 
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
@@ -331,6 +332,11 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
         u8::from(can_fuse) * set.map_or(auto_f, |v| v as u8)
     };
     let fused = fuse_prep != 0;
+    let xpre_bytes = 2 * 2 * packed_rows * m.gate.k;
+    if !mx8 && !fused && tune.single_ob_l2_mb() > 0 && xpre_bytes <= (tune.single_ob_l2_mb() << 20)
+    {
+        prep_flags |= PF_PREP_KEEP_L2;
+    }
     let sm120_plus = sm_arch(&tree.chip).is_some_and(|v| v >= 120);
     let f16_fc1_ok = !mx8
         && sm120_plus

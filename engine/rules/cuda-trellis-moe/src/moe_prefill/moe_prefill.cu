@@ -168,11 +168,14 @@ extern "C" __global__ __launch_bounds__(PF_THREADS, PF_PREP_BLK) void PF_FN(pf_p
             trellis::store_cs_v4(dst1 + i, reinterpret_cast<const uint4*>(btab[1])[i]);
         }
 #else
+        bool keep_l2 = (flags & PF_PREP_KEEP_L2) != 0u;
         for (u32 i = tid; i < 2u * n_v4; i += 256u) {
             u32 s = i >= n_v4 ? 1u : 0u;
             u32 idx = s ? (i - n_v4) : i;
-            trellis::store_cs_v4((s ? dst1 : dst0) + idx,
-                                 reinterpret_cast<const uint4*>(btab[s])[idx]);
+            uint4* dst = (s ? dst1 : dst0) + idx;
+            uint4 v = reinterpret_cast<const uint4*>(btab[s])[idx];
+            if (keep_l2) *dst = v;
+            else trellis::store_cs_v4(dst, v);
         }
 #endif
     }
@@ -604,7 +607,7 @@ template <bool K2> static __device__ __forceinline__ void pf_fc1_mixed(PF_PR_P, 
 #endif
 #define PF_SHARED_START(GK2, UK2, GB, UB) __shared__ pf_fc1_tile pt; __shared__ bool ok; if (threadIdx.x == 0u) ok = pf_fc1_start(xpre_f, meta, gate_w, up_w, rows, hidden, ffn, count, first, GK2, UK2, GB, UB, pt); prim::block_sync(); if (!ok) return;
 #define PF_FC1_PROLOGUE(GK2, UK2, GB, UB) PF_SHARED_START(GK2, UK2, GB, UB) PF_FC1_SMEM(trellis::runtime_words)
-#if (PF_WG2 && (defined(PF_ONLY_UK2) || defined(PF_TOK_PREP))) || (PF_F16_TMA && PF_NT >= 8u)
+#if (PF_WG2 && (defined(PF_ONLY_UK2) || defined(PF_TOK_PREP))) || (PF_F16_TMA && PF_NT >= 4u)
 #define PF_FAST_START(K2, BOOK) PF_SHARED_START(K2, PF_UP(K2), BOOK, BOOK)
 #else
 #define PF_FAST_START(K2, BOOK) pf_fc1_tile pt; if (!pf_fc1_start(xpre_f, meta, gate_w, up_w, rows, hidden, ffn, count, first, K2, PF_UP(K2), BOOK, BOOK, pt)) return;
