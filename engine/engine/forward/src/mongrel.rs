@@ -739,12 +739,27 @@ fn check_mhsp(plan: &MongrelPlan, mhsp: &Qwen4StatePage) -> Result<(), MongrelEr
             "MHSP carries MTP next-n state unsupported here".into(),
         ));
     }
+    if mhsp.header.hc > 1 {
+        return Err(MongrelError::Unsupported(format!(
+            "MHSP hyper-connections hc={} unsupported here",
+            mhsp.header.hc
+        )));
+    }
+    if mhsp.header.enable_thinking != 0 {
+        return Err(MongrelError::Validation(
+            "MHSP enable_thinking must be 0".into(),
+        ));
+    }
     if !mhsp.ple_conv.is_empty() {
         return Err(MongrelError::Unsupported(
             "MHSP carries stateful PLE conv unsupported here".into(),
         ));
     }
-    if mhsp.layers.iter().any(|l| l.indexer.is_some()) || plan.has_qsa {
+    if mhsp.header.idx_hd != 0
+        || mhsp.header.idx_kpool != 0
+        || mhsp.layers.iter().any(|l| l.indexer.is_some())
+        || plan.has_qsa
+    {
         return Err(MongrelError::Unsupported(
             "MHSP QSA indexer ring hydration is not supported".into(),
         ));
@@ -827,8 +842,11 @@ fn check_mhsp(plan: &MongrelPlan, mhsp: &Qwen4StatePage) -> Result<(), MongrelEr
             }
         }
     }
+    let own_attn = plan.attn.iter().filter(|l| l.shared_from.is_none()).count();
     if covered_delta.len() != plan.delta.len()
-        || covered_attn.len() != plan.attn.iter().filter(|l| l.shared_from.is_none()).count()
+        || covered_attn.len() != own_attn
+        || mhsp.header.n_gdn as usize != plan.delta.len()
+        || mhsp.header.n_qsa as usize != own_attn
     {
         return Err(MongrelError::Geometry(
             "MHSP does not cover all model hybrid layers".into(),
@@ -919,11 +937,19 @@ fn check_chsp(plan: &MongrelPlan, chsp: &CascadeStatePage) -> Result<(), Mongrel
                 al.layer_id
             )));
         }
-        if h.rope_dim > 0 && al.rope.is_none() {
-            return Err(MongrelError::Geometry(format!(
-                "CHSP RoPE page targets NoPE layer {}",
-                al.layer_id
-            )));
+        if h.rope_dim > 0 {
+            let Some(spec) = al.rope else {
+                return Err(MongrelError::Geometry(format!(
+                    "CHSP RoPE page targets NoPE layer {}",
+                    al.layer_id
+                )));
+            };
+            if h.rope_dim as usize != spec.turned * 2 {
+                return Err(MongrelError::Geometry(format!(
+                    "CHSP rope_dim {} disagrees with layer {}",
+                    h.rope_dim, al.layer_id
+                )));
+            }
         }
     }
     Ok(())

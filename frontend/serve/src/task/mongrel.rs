@@ -194,11 +194,11 @@ pub(crate) fn build_config(
     let mut allowed_dirs = Vec::with_capacity(raw_dirs.len());
     for raw in raw_dirs {
         let p = PathBuf::from(raw);
-        let meta =
-            std::fs::metadata(&p).map_err(|e| format!("--enable-mongrel-kv-dir '{raw}': {e}"))?;
-        if !meta.is_dir() {
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("--enable-mongrel-kv-dir '{raw}': {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
-                "--enable-mongrel-kv-dir '{raw}' is not a directory"
+                "--enable-mongrel-kv-dir '{raw}' must be a real directory"
             ));
         }
         allowed_dirs.push(p);

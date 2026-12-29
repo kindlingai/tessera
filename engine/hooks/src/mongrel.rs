@@ -1,10 +1,10 @@
 //! MongrelKV v1/v2 binary page loading and security verification.
 
 use mongrelkv::{
-    CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MANIFEST_BYTES, MAX_MKKV_BLOB_BYTES,
-    MemoryPageManifest, MkkvPage, PageFormat, PageSecurityPolicy, Qwen4StatePage, RopeStyle,
-    constant_time_eq, decode_mkkv, escape_standard_cache_salt, parse_manifest_json,
-    read_confined_file, sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security,
+    CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, MemoryPageManifest, MkkvPage,
+    PageFormat, PageSecurityPolicy, Qwen4StatePage, RopeStyle, constant_time_eq, decode_mkkv,
+    escape_standard_cache_salt, parse_manifest_json, read_confined_page_bundle, sha256_hex,
+    try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -254,43 +254,6 @@ fn eq_hex(a: &str, b: &str) -> bool {
     constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
-fn sidecar_paths(page_path: &Path, suffix: &str) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(2);
-    let mut full = page_path.as_os_str().to_os_string();
-    full.push(suffix);
-    out.push(PathBuf::from(full));
-    if let (Some(parent), Some(stem)) = (page_path.parent(), page_path.file_stem()) {
-        let mut by_stem = stem.to_os_string();
-        by_stem.push(suffix);
-        let alt = parent.join(by_stem);
-        if alt != out[0] {
-            out.push(alt);
-        }
-    }
-    out
-}
-
-fn load_sidecar(
-    page_path: &Path,
-    suffix: &str,
-    allowed_dirs: &[PathBuf],
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, MongrelError> {
-    for candidate in sidecar_paths(page_path, suffix) {
-        match read_confined_file(&candidate, allowed_dirs, max_bytes) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            Err(mongrelkv::Error::Security(msg))
-                if msg.ends_with("not found inside allowed_dirs")
-                    || msg.ends_with("escapes or is not found inside allowed_dirs") =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(None)
-}
-
 fn merge_policy(
     base: &PageSecurityPolicy,
     req: &MongrelRequest,
@@ -337,17 +300,21 @@ pub fn load_page(req: &MongrelRequest, cfg: &MongrelConfig) -> Result<MongrelPag
         ));
     }
     let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
-    let blob = read_confined_file(&req.page_path, &cfg.allowed_dirs, max_blob)?;
-    let manifest_raw = load_sidecar(
-        &req.page_path,
-        ".manifest.json",
-        &cfg.allowed_dirs,
-        MAX_MANIFEST_BYTES,
-    )?;
-    let manifest = manifest_raw.map(|b| parse_manifest_json(&b)).transpose()?;
-    let raw = load_sidecar(&req.page_path, ".raw", &cfg.allowed_dirs, max_blob)?;
+    let bundle = read_confined_page_bundle(&req.page_path, &cfg.allowed_dirs, max_blob)?;
+    let manifest = bundle
+        .manifest_json
+        .as_deref()
+        .map(parse_manifest_json)
+        .transpose()?;
     let policy = merge_policy(&cfg.policy, req)?;
-    verify_bytes(&blob, manifest, raw.as_deref(), req, cfg, &policy)
+    verify_bytes(
+        &bundle.page_bytes,
+        manifest,
+        bundle.raw_bytes.as_deref(),
+        req,
+        cfg,
+        &policy,
+    )
 }
 
 /// Verifies an in-memory MongrelKV page against `policy`.
@@ -379,6 +346,16 @@ pub fn verify_bytes(
     {
         return Err(MongrelError::Security(
             "system_prompt_sha256 pin requires manifest with system_prompt_sha256".into(),
+        ));
+    }
+    if manifest
+        .as_ref()
+        .and_then(|m| m.system_prompt_sha256.as_ref())
+        .is_some()
+        && req.system_sha256.is_none()
+    {
+        return Err(MongrelError::Security(
+            "page manifest requires system_prompt_sha256 binding".into(),
         ));
     }
     let man_origin = manifest.as_ref().and_then(|m| m.captured_token_origin);

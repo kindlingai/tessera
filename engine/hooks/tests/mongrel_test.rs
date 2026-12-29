@@ -241,6 +241,12 @@ fn security_and_conformance() {
     )
     .unwrap();
     assert!(ok.isolation_salt.starts_with("mongrelkv:"));
+    // Manifest with system_prompt_sha256 fails when request omits binding.
+    let no_sys = MongrelRequest {
+        page_path: PathBuf::from("ok.mkkv"),
+        ..MongrelRequest::default()
+    };
+    assert!(load_page(&no_sys, &cfg).is_err());
 
     if let Some(conf) = find_conformance() {
         run_conformance(&conf);
