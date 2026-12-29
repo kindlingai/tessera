@@ -54,12 +54,8 @@ fn hand_conv_prefill_load() {
     assert_ne!(stores.threads, commits.threads);
     let total = |l: &Load, f: fn(&Load) -> f64| l.threads as f64 * l.trips * f(l);
     let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} != {b}");
-    let parts: [(fn(&Load) -> f64, f64); 3] = [
-        (|l| l.trip.float, 2_097_152.0),
-        (|l| l.trip.stores, 65_824.0),
-        (|l| l.trip.loads, 327_968.0),
-    ];
-    for (f, want) in parts {
+    let parts: [fn(&Load) -> f64; 3] = [|l| l.trip.float, |l| l.trip.stores, |l| l.trip.loads];
+    for (f, want) in parts.into_iter().zip([2_097_152.0, 65_824.0, 327_968.0]) {
         close(total(&stores, f), total(&peeks, f) + total(&commits, f));
         close(total(&stores, f), want);
     }
