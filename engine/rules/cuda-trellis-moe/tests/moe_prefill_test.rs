@@ -386,7 +386,7 @@ fn pf_cuda_edges() {
     let picks_mix: Vec<u32> = (0..rows)
         .flat_map(|r| [if r % 3 == 0 { 99 } else { 0 }, 99])
         .collect();
-    let val = |i: usize| [0.25 * ((i % 5) as f32 - 2.0), -0.0][usize::from(i % 7 == 0)];
+    let val = |i: usize| [0.25 * ((i % 5) as f32 - 2.0), -0.0][usize::from(i.is_multiple_of(7))];
     let h = spec.hidden;
     let x_sz = Tensor::f32(vec![rows, h], (0..rows * h).map(val).collect());
     let w = vec![0.5f32; rows * 2];

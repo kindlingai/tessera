@@ -235,8 +235,8 @@ pub fn smem_of(plan: &Plan, want: &str) -> Option<usize> {
 
 /// Rows `x` with `k` routed `ids` and `wts` per row.
 pub fn moe_in(x: Tensor, k: usize, ids: Vec<u32>, wts: Vec<f32>) -> [Tensor; 3] {
-    let m = x.shape[0];
-    [x, Tensor::u32(vec![m, k], ids), Tensor::f32(vec![m, k], wts)]
+    let sh = vec![x.shape[0], k];
+    [x, Tensor::u32(sh.clone(), ids), Tensor::f32(sh, wts)]
 }
 
 /// Whether the text of fixed entry `want` contains `needle`.
