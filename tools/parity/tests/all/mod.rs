@@ -8,7 +8,7 @@ use tessera_engine::keys::{Keys, Offered};
 use tessera_engine::wasm::Module;
 use tessera_recipe::Recipe;
 
-/// What `read` takes from `json`, with no key in doubt.
+/// The value `read` takes from `json`. Each key must resolve.
 pub fn read_config<C>(json: &str, read: impl FnOnce(&mut Keys) -> C) -> C {
     let offers = [Offered::parse("config.json", json).unwrap()];
     let mut keys = Keys::new(&offers);
