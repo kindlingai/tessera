@@ -56,6 +56,7 @@ fn pack_flags(bits: [bool; 7]) -> u32 {
     load = eng_load,
     load_key = load_key((self.rows, self.hc, self.hidden, self.flags, self.mask_off)),
     unproven,
+    pdl,
 )]
 struct Ds41Engram {
     rows: Extent,

@@ -247,6 +247,7 @@ fn pf_emits(k: &FlashSunk, form: &dyn Stored) -> bool {
             self.0.rocm_bk_256,
         ),
     )),
+    pdl,
 )]
 struct FlashSunk(SunkSpec);
 
