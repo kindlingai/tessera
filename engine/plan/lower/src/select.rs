@@ -104,6 +104,7 @@ pub(crate) fn select_with(
         (true, false, None) => tessera_codegen::TILE_LANES,
     };
     tree.kept_rows = device.kept_rows;
+    tree.tiered_kept = device.tiered_kept;
     tree.kept_alloc_rows = device.kept_alloc_rows;
     tree.index_rows = device.index_rows;
     let labels = (device.scoped() || !g.regions.is_empty()).then(|| crate::recipe::labels(g));

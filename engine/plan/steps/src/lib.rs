@@ -23,6 +23,7 @@ pub mod phase;
 mod plan;
 #[cfg(test)]
 mod plan_test;
+pub mod remote;
 pub mod schedule;
 pub mod selected;
 pub mod strip;

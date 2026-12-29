@@ -226,6 +226,7 @@ impl<'a> Tree<'a> {
             act_dtypes: pins.act_dtypes,
             kept_forms,
             kept_rows: None,
+            tiered_kept: false,
             kept_alloc_rows: None,
             index_rows: None,
             compute: Compute::default(),

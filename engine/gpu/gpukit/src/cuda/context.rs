@@ -341,6 +341,7 @@ impl Api for Driver {
             cu_event_create,
             cu_event_record,
             cu_stream_wait_event,
+            cu_event_synchronize,
             cu_event_elapsed_time,
             cu_event_destroy
         ),

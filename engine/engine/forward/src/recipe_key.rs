@@ -20,6 +20,7 @@ pub fn recipe_words(recipe: &Recipe, graph: &Graph) -> Option<Vec<u32>> {
         launch: _,
         kept,
         kept_rows: _,
+        tiered_kept: _,
         index_rows: _,
         rules,
         config,

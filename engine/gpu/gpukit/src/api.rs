@@ -318,6 +318,9 @@ pub trait Api: Sync + Sized + 'static {
     fn sync_event(&self) -> Result<Handle, Error>;
     fn record_event(&self, event: Handle, stream: Handle) -> Result<(), Error>;
     fn wait_event(&self, stream: Handle, event: Handle) -> Result<(), Error>;
+    fn sync_event_host(&self, _event: Handle) -> Result<(), Error> {
+        Ok(())
+    }
     /// Milliseconds from `from` to `to`, once both are done.
     fn elapsed(&self, from: Handle, to: Handle) -> Result<f32, Error>;
     /// The address of `module`'s global `name`, if it has one.
@@ -488,6 +491,7 @@ impl<A: Api> Context<A> {
         pub fn active_lane(&self) -> u8 { A::active_lane().with(Cell::get) };
         pub fn record_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.record_event(e, s) }) };
         pub fn wait_lane(&self, lane: u8, slot: usize) -> Result<(), Error> { self.locked(|a| { let (s, e) = (self.stream_of(a, lane)?, self.event_of(a, slot)?); a.wait_event(s, e) }) };
+        pub fn sync_lane(&self, slot: usize) -> Result<(), Error> { let ev = self.locked(|a| self.event_of(a, slot))?; self.0.api.sync_event_host(ev) };
         pub fn queue_upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> { self.locked(|a| { a.on_write(&self.0.own, ptr, bytes.len()); a.upload_async(ptr, bytes, self.stream_of(a, self.active_lane())?) }) };
         pub fn queue_download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> { self.locked(|a| a.download_async(ptr, bytes, self.stream_of(a, self.active_lane())?)) };
         pub fn release(&self) -> () { if let Some(g) = self.0.gate.lock().unwrap_or_else(|e| e.into_inner()).as_ref() { g.open(); } };

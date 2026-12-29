@@ -263,6 +263,7 @@ impl<T: Transport> Run for Rank<T> {
     }
     fwd_run!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
     fwd_run!(mut move_kv_pages(kind: Move, pairs: &[(u32, u32)]) -> Result<bool, Error>);
+    fwd_run!(mut remote_kv(op: crate::host_layout::RemoteKvOp) -> Result<bool, Error>);
     fwd_run!(ref can_sample_rows() -> bool);
 
     fn sample_rows(

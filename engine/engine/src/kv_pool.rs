@@ -239,6 +239,110 @@ impl Engine {
         Ok(())
     }
 
+    /// Opens an active remote KV pool when `cfg` grows it.
+    pub(crate) fn open_kv_tier(
+        &mut self,
+        cfg: &tessera_kv::KvConfig,
+        page: usize,
+    ) -> Result<bool, Error> {
+        let tier_pages = if !self.stateful
+            && let Some(p) = self.pool_pages(cfg)
+            && self.open_host_pool(p, page)?
+        {
+            if self
+                .lanes
+                .as_ref()
+                .is_some_and(|l| !l.split() && !l.tiered() && l.pages() < self.max_pool_pages)
+            {
+                self.resize_kv_pool(self.max_pool_pages)?;
+            }
+            Some(p)
+        } else {
+            self.open_remote_pool(cfg, page)?
+        };
+        let Some(pages) = tier_pages else {
+            return Ok(false);
+        };
+        self.lanes
+            .as_mut()
+            .expect("lanes")
+            .enable_tier(pages, Box::new(tessera_kv::Aged::default()));
+        self.kv_store = None;
+        Ok(true)
+    }
+
+    pub(crate) fn open_remote_pool(
+        &mut self,
+        cfg: &tessera_kv::KvConfig,
+        page: usize,
+    ) -> Result<Option<usize>, Error> {
+        let Some(lanes) = self.lanes.as_ref().filter(|_| !cfg.disabled) else {
+            return Ok(None);
+        };
+        let [tier] = &cfg.tiers[..] else {
+            return Ok(None);
+        };
+        let tessera_kv::StoreKind::Remote {
+            address,
+            bytes,
+            group,
+        } = &tier.store
+        else {
+            return Ok(None);
+        };
+        let split = lanes.split();
+        let plan = self.kept_source();
+        let page_bytes: usize = plan
+            .kept
+            .iter()
+            .zip(&plan.kept_info)
+            .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
+            .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
+            .sum();
+        if page_bytes == 0 {
+            return Ok(None);
+        }
+        let max_remote = bytes.checked_div(page_bytes as u64).unwrap_or(0) as usize;
+        let remote_pages = lanes.tier_limit().min(max_remote);
+        if !(split || lanes.tier_cap(remote_pages) > lanes.kv_pages()) || remote_pages == 0 {
+            return Ok(None);
+        }
+        let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
+        let pool =
+            tessera_kv::remote::RemotePool::open(address, *bytes, group.as_ref(), r, n, page_bytes)
+                .map_err(Error::Store)?;
+        let cap_pages = (pool.capacity_bytes() / page_bytes as u64) as usize;
+        let remote_pages = remote_pages.min(cap_pages);
+        if remote_pages == 0 {
+            return Ok(None);
+        }
+        let (local_toks, total_toks) =
+            (lanes.kv_pages() * page, lanes.tier_cap(remote_pages) * page);
+        let transport = pool.transport();
+        let opened = self
+            .runner
+            .remote_kv(tessera_run::host_layout::RemoteKvOp::Open {
+                pool: std::sync::Arc::new(pool),
+                pages: remote_pages,
+                page,
+            })?;
+        let agreed = if self.control.is_some() {
+            self.all_ok(opened)?
+        } else {
+            opened
+        };
+        if !agreed {
+            return Ok(None);
+        }
+        if r == 0 {
+            eprintln!(
+                "tessera: active remote KV tier ({transport:?}): {local_toks} local + {} remote = {total_toks} tokens",
+                remote_pages * page,
+            );
+        }
+        Ok(Some(remote_pages))
+    }
+
     /// Uploads pending page table updates for `tables`.
     pub(crate) fn upload_tables(
         &mut self,
@@ -257,6 +361,71 @@ impl Engine {
                 self.runner.held_mut().upload_at(idx, offset, &bytes)?;
             }
         }
+        Ok(())
+    }
+
+    /// Compacts active remote page-table entries for mid-step remote fetch.
+    pub(crate) fn prepare_remote_tables(
+        &mut self,
+        tables: (Option<tessera_lower::Slot>, Option<tessera_lower::Slot>),
+        rows: &[Row],
+    ) -> Result<(), Error> {
+        use tessera_kv::compact_remote_table;
+        use tessera_run::host_layout::RemoteKvOp;
+        if !self.runner.remote_kv(RemoteKvOp::Active)? {
+            return Ok(());
+        }
+        let Some(table) = tables.0 else {
+            let _ = self.runner.remote_kv(RemoteKvOp::SetStep(None))?;
+            return Ok(());
+        };
+        let Some(lanes) = self.lanes.as_ref() else {
+            return Ok(());
+        };
+        let page = lanes.page.max(1);
+        for slot in std::mem::take(&mut self.compacted_slots) {
+            let entries = lanes.slot_entries(slot);
+            if !entries.is_empty() {
+                let off = slot as usize * entries.len() * 4;
+                let raw: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+                self.runner.held_mut().upload_at(table, off, &raw)?;
+            }
+        }
+        let mut active: Vec<(u32, usize)> = Vec::new();
+        for r in rows {
+            let need = (r.position as usize / page) + 1;
+            if let Some(pair) = active.iter_mut().find(|p| p.0 == r.slot) {
+                pair.1 = pair.1.max(need);
+            } else {
+                active.push((r.slot, need));
+            }
+        }
+        let slices: Vec<(u32, &[u32], usize)> = active
+            .iter()
+            .map(|&(s, need)| (s, lanes.slot_entries(s), need))
+            .collect();
+        let (ids, updates) = compact_remote_table(&slices);
+        if ids.is_empty() {
+            let _ = self.runner.remote_kv(RemoteKvOp::SetStep(None))?;
+            return Ok(());
+        }
+        let auth_pt: Vec<(u32, Vec<u32>)> = active
+            .iter()
+            .map(|&(s, need)| {
+                let e = lanes.slot_entries(s);
+                (s, e[..need.min(e.len())].to_vec())
+            })
+            .collect();
+        for (slot, entries) in updates {
+            let width = lanes.slot_entries(slot).len();
+            let off = slot as usize * width * 4;
+            let raw: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+            self.runner.held_mut().upload_at(table, off, &raw)?;
+            self.compacted_slots.push(slot);
+        }
+        let _ = self
+            .runner
+            .remote_kv(RemoteKvOp::SetStep(Some((ids, auth_pt))))?;
         Ok(())
     }
 

@@ -99,6 +99,7 @@ impl Engine {
             });
         let kept_changed = self.device.kept.name() != settled.kept.name()
             || self.device.kept_rows != settled.kept_rows
+            || self.device.tiered_kept != settled.tiered_kept
             || self.device.index_rows != settled.index_rows
             || (!settled.pins.is_native_kept()
                 && self.device.pins.kept.name() != settled.pins.kept.name());

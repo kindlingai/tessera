@@ -58,7 +58,8 @@ pub use sample::Sampling;
 pub use schedule::{Batch, Fair, Parked};
 pub use tessera_engine_forward::probe::{Launch, Probe};
 pub use tessera_engine_forward::recipe::{
-    draft_knobs, draft_recipe, graph_stateful, host_tier_split, layer_knobs, lower_recipe,
+    draft_knobs, draft_recipe, graph_stateful, host_tier_split, host_tier_split_with, layer_knobs,
+    lower_recipe,
 };
 pub use tessera_engine_forward::{
     BoundedKvConfig, BoundedKvMode, DenseScorer, Lower, Model, ModelInput, StepInput, StepRunner,
@@ -220,6 +221,7 @@ pub struct Engine {
     slot_visual: Vec<Option<VisualPrompt>>,
     controls: Vec<[u32; 2]>,
     kv_store: Option<tessera_kv::KvStore>,
+    compacted_slots: Vec<u32>,
     /// Whether slots carry state that a kept prefix cannot restore.
     stateful: bool,
     recurrent: bool,
@@ -459,6 +461,7 @@ impl Engine {
             controls: Vec::new(),
             slot_visual: vec![None; slots],
             kv_store: None,
+            compacted_slots: Vec::new(),
             pending_copies: Vec::new(),
             pending_state_ops: Some(Vec::new()),
             stateful,
@@ -905,13 +908,16 @@ impl Engine {
             self.runner.replan_shared(plan)?;
             let planned = Instant::now();
             if let Some((idx, _)) = &on_taps {
-                let slot = *outputs.get(*idx).ok_or(Error::Rows)?;
-                let w = self.taps.ok_or(Error::Taps)?;
+                let (slot, w) = (
+                    *outputs.get(*idx).ok_or(Error::Rows)?,
+                    self.taps.ok_or(Error::Taps)?,
+                );
                 if !target::tap_fits(slot, rows.len(), w)?.1 && slot.form.name() == "f32" {
                     return Err(Error::Rows);
                 }
             }
             self.upload_tables(tables)?;
+            self.prepare_remote_tables(tables, rows)?;
             self.runner.bind_all(&bound);
             let fed = self
                 .ple
@@ -920,9 +926,7 @@ impl Engine {
                 .transpose()?;
             Ok((s, filled, own, bound, (lowered, planned), outputs, fed))
         })();
-        if prep.is_err() && !replanned {
-            let _ = self.runner.abort_replan();
-        }
+        let _ = (prep.is_err() && !replanned).then(|| self.runner.abort_replan());
         let (mut s, filled, own, bound, (lowered, planned), outputs, fed) =
             self.agree_or_clear(prep)?;
         self.pending_copies.clear();
@@ -963,8 +967,9 @@ impl Engine {
     /// Checks unified host memory periodically and evicts caches across ranks.
     fn trim_pressure(&mut self) -> Result<(), Error> {
         self.pressure_steps = self.pressure_steps.wrapping_add(1);
-        let (n, steps) = (self.plans.len(), self.plans.total_steps());
-        let trim = self.runner.check_memory_pressure(n, steps)?;
+        let trim = self
+            .runner
+            .check_memory_pressure(self.plans.len(), self.plans.total_steps())?;
         self.pressure_full = matches!(trim, CacheTrim::Full) && !self.pressure_full;
         let trimmed = match trim {
             CacheTrim::None => return Ok(()),

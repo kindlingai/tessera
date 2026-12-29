@@ -93,3 +93,27 @@ fn schedule_declumps_comms() {
         [0, 1, 2, 4, 3, 5]
     );
 }
+
+#[test]
+fn rejects_layout_overflow() {
+    let info = crate::KeptInfo {
+        width: 1,
+        context: 2,
+        page_rows: 1,
+        slots: 1,
+        interleaved: false,
+        replicated: true,
+        sparse: false,
+    };
+    let mut p = crate::Plan {
+        kept: vec![(0, crate::Slot::floats(0, 1))],
+        kept_info: vec![info],
+        ..Default::default()
+    };
+    assert!(crate::remote::host_layout(&p, usize::MAX, 1).is_none());
+    assert!(crate::remote::host_layout(&p, usize::MAX / 4, 1).is_none());
+    assert!(crate::remote::host_layout(&p, 2, 1).is_some());
+    p.kept.push((1, crate::Slot::floats(1, 1)));
+    p.kept_info.push(info);
+    assert!(crate::remote::host_layout(&p, usize::MAX / 8, 1).is_none());
+}

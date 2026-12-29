@@ -71,6 +71,7 @@ pub(crate) fn bounds_on(
         return (None, 0, 0);
     }
     let max_rows = match recipe.kept_rows {
+        Some(cap) if recipe.tiered_kept => cap.max(page * 4),
         Some(cap) => cap.max(context),
         None => slots * context,
     };

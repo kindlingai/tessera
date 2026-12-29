@@ -686,7 +686,7 @@ impl Engine {
     }
 
     /// Opens the host KV pool one box's ranks share.
-    fn open_host_pool(&mut self, pages: usize, page: usize) -> Result<bool, Error> {
+    pub(crate) fn open_host_pool(&mut self, pages: usize, page: usize) -> Result<bool, Error> {
         let open = |runner: &mut Box<dyn Run>, by| match pages {
             0 => {
                 runner.stash_host_kv(None);
@@ -768,20 +768,7 @@ impl Engine {
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
-        if !self.stateful
-            && let Some(host_pages) = self.pool_pages(cfg)
-            && self.open_host_pool(host_pages, page)?
-        {
-            if self
-                .lanes
-                .as_ref()
-                .is_some_and(|l| !l.split() && !l.tiered() && l.pages() < self.max_pool_pages)
-            {
-                self.resize_kv_pool(self.max_pool_pages)?;
-            }
-            let lanes = self.lanes.as_mut().expect("lanes");
-            lanes.enable_tier(host_pages, Box::new(tessera_kv::Aged::default()));
-            self.kv_store = None;
+        if self.open_kv_tier(cfg, page)? {
             return Ok(());
         }
         self.runner.stash_host_kv(None);

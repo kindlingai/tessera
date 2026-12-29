@@ -149,6 +149,7 @@ tessera_dl::library! {
         pub hip_graph_destroy: entry::OnHandle = "hipGraphDestroy",
         pub hip_event_create: entry::Stream = "hipEventCreateWithFlags",
         pub hip_event_record: entry::Replay = "hipEventRecord",
+        pub hip_event_synchronize: entry::OnHandle = "hipEventSynchronize",
         pub hip_event_elapsed_time: entry::Elapsed = "hipEventElapsedTime",
         pub hip_event_destroy: entry::OnHandle = "hipEventDestroy",
         pub hip_module_get_global: entry::Global = "hipModuleGetGlobal",

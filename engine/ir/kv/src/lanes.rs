@@ -679,4 +679,290 @@ impl Lanes {
             .as_mut()
             .map_or_else(Vec::new, Table::take_dirty)
     }
+
+    /// Authoritative page-table slice for `slot`.
+    pub fn slot_entries(&self, slot: u32) -> &[u32] {
+        let w = self.table.width;
+        let base = slot as usize * w;
+        self.table.entries.get(base..base + w).unwrap_or(&[])
+    }
+}
+
+/// Segment-safe layer-major remote KV offset map.
+pub struct RemoteLayout {
+    layers: std::collections::HashMap<u32, (u64, usize, u64)>,
+    span: u64,
+    pages: usize,
+}
+
+impl RemoteLayout {
+    /// Builds remote byte offsets for `(index, pbytes)` layers within `cap`.
+    pub fn build(layers_in: &[(u32, usize)], pages: usize, span: u64, cap: u64) -> Option<Self> {
+        if pages == 0 || span == 0 || layers_in.is_empty() {
+            return None;
+        }
+        let mut ordered = layers_in.to_vec();
+        ordered.sort_unstable_by_key(|&(i, _)| i);
+        let mut layers = std::collections::HashMap::with_capacity(ordered.len());
+        let mut cur = 0u64;
+        for (index, pbytes) in ordered {
+            let pb = pbytes as u64;
+            if pb == 0 || pb > span {
+                return None;
+            }
+            let per_seg = span / pb;
+            let full = (pages as u64).checked_mul(pb)?;
+            let base = if full <= span {
+                if (cur % span) + full > span {
+                    cur = cur.checked_next_multiple_of(span)?;
+                }
+                let b = cur;
+                cur = cur.checked_add(full)?;
+                b
+            } else {
+                cur = cur.checked_next_multiple_of(span)?;
+                let b = cur;
+                cur = cur.checked_add((pages as u64).div_ceil(per_seg).checked_mul(span)?)?;
+                b
+            };
+            if cur > cap {
+                return None;
+            }
+            layers.insert(index, (base, pbytes, per_seg));
+        }
+        Some(Self {
+            layers,
+            span,
+            pages,
+        })
+    }
+
+    pub fn pbytes(&self, index: u32) -> Option<usize> {
+        self.layers.get(&index).map(|&(_, pb, _)| pb)
+    }
+
+    pub fn offset(&self, index: u32, page: u32) -> Option<(u64, usize)> {
+        let &(base, pbytes, per_seg) = self.layers.get(&index)?;
+        let p = page as u64;
+        if p as usize >= self.pages {
+            return None;
+        }
+        let off = if (self.pages as u64).saturating_mul(pbytes as u64) <= self.span {
+            base + p * pbytes as u64
+        } else {
+            base + (p / per_seg) * self.span + (p % per_seg) * pbytes as u64
+        };
+        Some((off, pbytes))
+    }
+
+    /// Coalesces adjacent `(local_off, remote_page)` runs within segments.
+    pub fn coalesced_ops(
+        &self,
+        index: u32,
+        pairs: &[(usize, u32)],
+    ) -> Option<Vec<(usize, u64, usize)>> {
+        let mut out: Vec<(usize, u64, usize)> = Vec::with_capacity(pairs.len());
+        for &(lo, rp) in pairs {
+            let (roff, len) = self.offset(index, rp)?;
+            if let Some(last) = out.last_mut()
+                && last.0 + last.2 == lo
+                && last.1 + last.2 as u64 == roff
+                && (last.1 / self.span) == (roff / self.span)
+            {
+                last.2 += len;
+            } else {
+                out.push((lo, roff, len));
+            }
+        }
+        Some(out)
+    }
+
+    /// Plans deduplicated sparse remote row reads and rewritten `stage_ids`.
+    pub fn plan_sparse(&self, q: &SparseQuery<'_>) -> Option<SparseRowPlan> {
+        let pbytes = self.pbytes(q.index)?;
+        if q.page_rows == 0 || !q.page_rows.is_power_of_two() || !pbytes.is_multiple_of(q.page_rows)
+        {
+            return None;
+        }
+        let row_bytes = pbytes / q.page_rows;
+        let shift = q.page_rows.trailing_zeros();
+        let row_mask = (q.page_rows as u32) - 1;
+        let total = q.rows.checked_mul(q.picks)?;
+        let mut stage_ids = vec![u32::MAX; total];
+        let mut refs: Vec<(usize, u64)> = Vec::new();
+        let mut uniq: Vec<u64> = Vec::new();
+        for r in 0..q.rows {
+            let slot = *q.slots.get(r)?;
+            let pos = *q.positions.get(r)?;
+            let pt =
+                q.pt.iter()
+                    .find(|(s, _)| *s == slot)
+                    .map_or(&[][..], |(_, e)| e.as_slice());
+            let (from, to, tree) = match q.vis {
+                SparseVis::Window {
+                    before,
+                    after,
+                    keys,
+                } => {
+                    let from = pos.saturating_sub(before);
+                    let to = if pos.saturating_add(after) < keys {
+                        pos + after + 1
+                    } else {
+                        keys
+                    };
+                    (from, to, None)
+                }
+                SparseVis::Tree {
+                    back_win,
+                    keys,
+                    meta,
+                } => {
+                    let from = if back_win < u32::MAX && pos > back_win {
+                        pos - back_win
+                    } else {
+                        0
+                    };
+                    let base = *meta.get(r * 3)?;
+                    let lo = *meta.get(r * 3 + 1)? as u64;
+                    let hi = *meta.get(r * 3 + 2)? as u64;
+                    (from, keys, Some((base, lo | (hi << 32))))
+                }
+            };
+            let row_off = r * q.picks;
+            for p in 0..q.picks {
+                let idx = row_off + p;
+                let c = *q.ids.get(idx)?;
+                if c < from || c >= to || c >= 0x8000_0000 {
+                    continue;
+                }
+                if let Some((base, anc)) = tree
+                    && c >= base
+                {
+                    let off = c - base;
+                    if off >= 64 || ((anc >> off) & 1) == 0 {
+                        continue;
+                    }
+                }
+                let e = pt.get((c >> shift) as usize).copied().unwrap_or(0);
+                if (e & TIER_HOST_BIT) == 0 {
+                    stage_ids[idx] = c;
+                } else {
+                    let key = (((e & !TIER_HOST_BIT) as u64) << shift) | ((c & row_mask) as u64);
+                    refs.push((idx, key));
+                    uniq.push(key);
+                }
+            }
+        }
+        if uniq.is_empty() {
+            return Some(SparseRowPlan {
+                stage_ids,
+                stage_rows: 0,
+                row_bytes,
+                ops: Vec::new(),
+            });
+        }
+        uniq.sort_unstable();
+        uniq.dedup();
+        let mut slot_map: Vec<u32> = Vec::with_capacity(uniq.len());
+        let mut ops: Vec<(usize, u64, usize)> = Vec::with_capacity(uniq.len());
+        let mut cur_slot = 0usize;
+        let max_gap_bytes = q.max_gap.saturating_mul(row_bytes) as u64;
+        for &key in &uniq {
+            let rp = (key >> shift) as u32;
+            let in_page = (key & row_mask as u64) as usize;
+            let (poff, _) = self.offset(q.index, rp)?;
+            let roff = poff + (in_page * row_bytes) as u64;
+            if let Some(last) = ops.last_mut()
+                && (last.1 / self.span) == (roff / self.span)
+                && roff >= last.1 + last.2 as u64
+                && roff - (last.1 + last.2 as u64) <= max_gap_bytes
+                && ((roff - (last.1 + last.2 as u64)) as usize).is_multiple_of(row_bytes)
+            {
+                let gap = (roff - (last.1 + last.2 as u64)) as usize;
+                cur_slot += gap / row_bytes;
+                last.2 += gap + row_bytes;
+            } else {
+                ops.push((q.kv_base + cur_slot * row_bytes, roff, row_bytes));
+            }
+            slot_map.push(cur_slot as u32);
+            cur_slot += 1;
+        }
+        for (idx, key) in refs {
+            let i = uniq.binary_search(&key).expect("collected");
+            stage_ids[idx] = 0x8000_0000 | slot_map[i];
+        }
+        Some(SparseRowPlan {
+            stage_ids,
+            stage_rows: cur_slot,
+            row_bytes,
+            ops,
+        })
+    }
+}
+
+/// Visibility rules for sparse remote row selection.
+pub enum SparseVis<'a> {
+    Window {
+        before: u32,
+        after: u32,
+        keys: u32,
+    },
+    Tree {
+        back_win: u32,
+        keys: u32,
+        meta: &'a [u32],
+    },
+}
+
+/// Inputs for planning one layer's sparse remote row reads.
+pub struct SparseQuery<'a> {
+    pub index: u32,
+    pub page_rows: usize,
+    pub rows: usize,
+    pub picks: usize,
+    pub ids: &'a [u32],
+    pub slots: &'a [u32],
+    pub positions: &'a [u32],
+    pub vis: SparseVis<'a>,
+    pub pt: &'a [(u32, Vec<u32>)],
+    pub kv_base: usize,
+    pub max_gap: usize,
+}
+
+/// CPU-planned sparse remote row fetch for one attention layer.
+pub struct SparseRowPlan {
+    pub stage_ids: Vec<u32>,
+    pub stage_rows: usize,
+    pub row_bytes: usize,
+    pub ops: Vec<(usize, u64, usize)>,
+}
+
+/// Compacts active remote page-table entries to dense `0..m` indices.
+pub fn compact_remote_table(slots: &[(u32, &[u32], usize)]) -> (Vec<u32>, Vec<(u32, Vec<u32>)>) {
+    let mut ids: Vec<u32> = Vec::new();
+    for &(_, entries, used) in slots {
+        for &e in entries.iter().take(used) {
+            if (e & TIER_HOST_BIT) != 0 {
+                ids.push(e & !TIER_HOST_BIT);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut updates = Vec::with_capacity(slots.len());
+    for &(slot, entries, used) in slots {
+        let mut out = entries[..used.min(entries.len())].to_vec();
+        for e in &mut out {
+            if (*e & TIER_HOST_BIT) != 0 {
+                let h = *e & !TIER_HOST_BIT;
+                let idx = ids.binary_search(&h).expect("collected above") as u32;
+                *e = TIER_HOST_BIT | idx;
+            }
+        }
+        updates.push((slot, out));
+    }
+    (ids, updates)
 }

@@ -198,3 +198,94 @@ fn dense_tier_demote() {
     let (_, mapped) = solo.pending()[0];
     assert_eq!(&mapped[..4], &[0, 1, 2, 3]);
 }
+
+#[test]
+fn sparse_row_plan() {
+    use crate::{RemoteLayout, SparseQuery, SparseVis};
+    // 4 rows/page, 16 bytes/row, 2 pages/segment.
+    let lay = RemoteLayout::build(&[(0, 64)], 4, 128, 512).unwrap();
+    // Pages: 0 -> remote 2, 1 -> VRAM 0, 2 -> remote 0.
+    let pt = vec![(0u32, vec![HOST | 2, 0, HOST])];
+    // Row 0 picks remote/VRAM, row 1 dedups and drops 15.
+    let ids = [1u32, 2, 5, 8, 2, 15, u32::MAX, 0];
+    let plan = lay
+        .plan_sparse(&SparseQuery {
+            index: 0,
+            page_rows: 4,
+            rows: 2,
+            picks: 4,
+            ids: &ids,
+            slots: &[0, 0],
+            positions: &[10, 10],
+            vis: SparseVis::Window {
+                before: 10,
+                after: 0,
+                keys: 12,
+            },
+            pt: &pt,
+            kv_base: 64,
+            max_gap: 0,
+        })
+        .unwrap();
+    // Four unique remote rows sorted by physical row.
+    assert_eq!(plan.stage_rows, 4);
+    assert_eq!(plan.row_bytes, 16);
+    assert_eq!(
+        plan.stage_ids,
+        vec![
+            0x8000_0002,
+            0x8000_0003,
+            5,
+            0x8000_0000,
+            0x8000_0003,
+            u32::MAX,
+            u32::MAX,
+            0x8000_0001
+        ]
+    );
+    // Coalesces rp2 rows 0..2 into one 48B read.
+    assert_eq!(plan.ops, vec![(64, 0, 16), (80, 128, 48)]);
+
+    // Tree visibility with gap 2 merges into one read.
+    let t_ids = [8u32, 9, 10, 5];
+    let t_plan = lay
+        .plan_sparse(&SparseQuery {
+            index: 0,
+            page_rows: 4,
+            rows: 1,
+            picks: 4,
+            ids: &t_ids,
+            slots: &[0],
+            positions: &[10],
+            vis: SparseVis::Tree {
+                back_win: u32::MAX,
+                keys: 12,
+                meta: &[8, 0b101, 0],
+            },
+            pt: &pt,
+            kv_base: 32,
+            max_gap: 2,
+        })
+        .unwrap();
+    assert_eq!(t_plan.stage_rows, 3);
+    assert_eq!(
+        t_plan.stage_ids,
+        vec![0x8000_0000, u32::MAX, 0x8000_0002, 5]
+    );
+    assert_eq!(t_plan.ops, vec![(32, 0, 48)]);
+
+    // Remote layout segment packing and table compaction.
+    let small = RemoteLayout::build(&[(0, 4)], 5, 12, 32).unwrap();
+    assert_eq!(small.offset(0, 2), Some((8, 4)));
+    assert_eq!(small.offset(0, 3), Some((12, 4)));
+    let ops = small
+        .coalesced_ops(0, &[(0, 0), (4, 1), (8, 2), (12, 3), (16, 4)])
+        .unwrap();
+    assert_eq!(ops, vec![(0, 0, 12), (12, 12, 8)]);
+    let s0 = [1u32, HOST | 7, HOST | 3, 2];
+    let s1 = [HOST | 7, 0];
+    let (c_ids, upd) = crate::compact_remote_table(&[(0, &s0, 4), (1, &s1, 2)]);
+    assert_eq!(c_ids, vec![3, 7]);
+    assert_eq!(upd[0].1, vec![1, HOST | 1, HOST, 2]);
+    assert_eq!(upd[1].1, vec![HOST | 1, 0]);
+}

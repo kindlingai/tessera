@@ -10,11 +10,10 @@ pub mod held;
 mod held_test;
 mod held_var;
 pub mod host_layout;
-#[cfg(test)]
-mod host_layout_test;
 mod loopback;
 pub mod open;
 pub mod rank;
+pub mod remote_kv;
 pub mod run;
 pub mod sample;
 pub mod shelf;

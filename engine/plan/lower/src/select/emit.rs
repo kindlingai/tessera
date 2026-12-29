@@ -308,7 +308,7 @@ impl<'a> Emit<'a> {
                     (Some((_, idx_cap)), false) => Some(idx_cap),
                     (None, _) => tree.kept_rows,
                 };
-                let min_rows = if split.is_some() && sparse {
+                let min_rows = if (split.is_some() && sparse) || tree.tiered_kept {
                     layout.page().unwrap_or(1) * 4
                 } else {
                     context

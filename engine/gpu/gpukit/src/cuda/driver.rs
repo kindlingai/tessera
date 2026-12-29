@@ -210,6 +210,7 @@ tessera_dl::library! {
         pub(crate) cu_graph_destroy: entry::OnHandle = "cuGraphDestroy",
         pub(crate) cu_event_create: entry::Stream = "cuEventCreate",
         pub(crate) cu_event_record: entry::Replay = "cuEventRecord",
+        pub(crate) cu_event_synchronize: entry::OnHandle = "cuEventSynchronize",
         pub(crate) cu_event_query: entry::OnHandle = "cuEventQuery",
         pub(crate) cu_event_elapsed_time: entry::Elapsed = "cuEventElapsedTime",
         pub(crate) cu_event_destroy: entry::OnHandle = "cuEventDestroy_v2",

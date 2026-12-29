@@ -44,6 +44,7 @@ mla_knob_table! {
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
     kv_l1 = 1, chip "sm_121";
+    host_stage_min_rows = 0, chip "sm_121";
     i4_wide_min_heads = 17, chip "sm_121";
     i4_pipe = 1, chip "sm_121";
     i4_sparse_256 = 1, chip "sm_121";
@@ -70,6 +71,7 @@ mla_knob_table! {
     split_min_keys = 128, chip "sm_121";
     reduce_threads = 128, chip "sm_121";
     reduce_min_blocks = 8, chip "sm_121";
+    host_stage_min_rows = 0, chip "sm_121";
 }
 
 tessera_lower::knob_table! {

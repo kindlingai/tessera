@@ -63,46 +63,40 @@ pub(super) fn wants_paged(o: &Options, settings: &Settings) -> bool {
 
 /// Whether sparse MLA models should enable the host tier.
 pub(super) fn wants_host_tier(o: &Options, settings: &Settings, multi_plain: bool) -> bool {
-    if multi_plain || o.kv_cache_tokens.is_none() || settings.gpu().is_none() {
-        return false;
-    }
-    if tessera_engine::sizer::platform(settings).integrated {
-        return false;
-    }
-    o.kv_stores.is_empty() || explicit_ram_bytes(o).is_some()
+    let explicit = explicit_tier_bytes(o);
+    let local_ok = !multi_plain && !tessera_engine::sizer::platform(settings).integrated;
+    o.kv_cache_tokens.is_some()
+        && settings.gpu().is_some()
+        && (explicit.is_some_and(|(_, r)| r) || local_ok)
+        && (o.kv_stores.is_empty() || explicit.is_some())
 }
 
-/// Explicit single-tier RAM capacity from `--kv-store`, if given.
-fn explicit_ram_bytes(o: &Options) -> Option<u64> {
-    if o.kv_stores.is_empty() {
-        return None;
-    }
-    let cfg = KvConfig::parse_all(&o.kv_stores, o.kv_keep).ok()?;
-    if cfg.disabled || cfg.tiers.len() != 1 {
-        return None;
-    }
-    match cfg.tiers[0].store {
-        tessera_engine::kv::StoreKind::Ram { bytes } => Some(bytes),
+/// Explicit single-tier `(bytes, is_remote)` capacity from `--kv-store`.
+fn explicit_tier_bytes(o: &Options) -> Option<(u64, bool)> {
+    use tessera_engine::kv::StoreKind;
+    let cfg =
+        (!o.kv_stores.is_empty()).then(|| KvConfig::parse_all(&o.kv_stores, o.kv_keep).ok())??;
+    match cfg.tiers.as_slice() {
+        [t] if !cfg.disabled => match t.store {
+            StoreKind::Ram { bytes } => Some((bytes, false)),
+            StoreKind::Remote { bytes, .. } => Some((bytes, true)),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 /// Splits KV and index VRAM using graph row widths.
-pub(super) fn apply_host_tier(
-    o: &Options,
-    settings: &Settings,
-    graph: &Graph,
-    recipe: &mut Recipe,
-    multi_plain: bool,
-) {
-    if !wants_host_tier(o, settings, multi_plain) {
+pub(super) fn apply_host_tier(o: &Options, s: &Settings, g: &Graph, r: &mut Recipe, multi: bool) {
+    if !wants_host_tier(o, s, multi) {
         return;
     }
     let Some(tokens) = o.kv_cache_tokens else {
         return;
     };
     let dims = (o.slots, o.max_model_len, tokens, o.max_batch_rows);
-    tessera_engine::host_tier_split(settings, graph, recipe, dims, explicit_ram_bytes(o));
+    let (bytes, remote) = explicit_tier_bytes(o).map_or((None, false), |(b, r)| (Some(b), r));
+    tessera_engine::host_tier_split_with(s, g, r, dims, bytes, remote);
 }
 
 /// Resolves explicit `--kv-store` flags or default discrete-GPU RAM tier.
@@ -149,13 +143,15 @@ fn attach(o: &Options, cfg: Option<&KvConfig>, eng: &mut Engine) -> Result<bool,
     match eng.set_kv_store(cfg) {
         Ok(()) => {
             if !o.ranks.follows() {
-                if let Some((vram, host, cap)) = eng.host_tier_info() {
-                    note!(
-                        o.progress,
-                        "kv host tier: {vram} vram + {host} pinned host ({cap} active tokens)"
-                    );
-                } else {
-                    note!(o.progress, "kv store: {}", cfg.describe());
+                match eng.host_tier_info() {
+                    Some(_) if explicit_tier_bytes(o).is_some_and(|(_, r)| r) => {}
+                    Some((v, h, c)) => {
+                        note!(
+                            o.progress,
+                            "kv host tier: {v} vram + {h} pinned host ({c} active tokens)"
+                        );
+                    }
+                    None => note!(o.progress, "kv store: {}", cfg.describe()),
                 }
             }
             Ok(true)
@@ -179,7 +175,7 @@ pub(super) fn draft_recipe(o: &Options, pins: Pins, base: Recipe) -> Recipe {
 
 /// The lowering choices, with the model's pins by default.
 pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
-    o.apply_act(tessera_engine::lower_recipe(
+    let mut r = o.apply_act(tessera_engine::lower_recipe(
         o.lower.as_ref(),
         pins,
         o.lower_kept,
@@ -188,7 +184,10 @@ pub(crate) fn lowering(o: &Options, pins: Option<Pins>) -> Recipe {
         o.require_favored,
         &o.dtypes,
         o.knobs(),
-    ))
+    ));
+    r.tiered_kept = o.kv_cache_tokens.is_some_and(|kv| kv < o.max_model_len)
+        && explicit_tier_bytes(o).is_some();
+    r
 }
 
 /// Loads optional user weight-name rules from `settings`.

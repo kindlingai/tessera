@@ -201,6 +201,7 @@ impl Api for Runtime {
             hip_event_create,
             hip_event_record,
             hip_stream_wait_event,
+            hip_event_synchronize,
             hip_event_elapsed_time,
             hip_event_destroy
         ),

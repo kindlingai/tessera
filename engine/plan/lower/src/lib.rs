@@ -435,21 +435,37 @@ mod qsa_cert {
     pub fn kept_row_widths(g: &Graph) -> (usize, usize) {
         let (sparse, rings) = kept_flags(g, crate::RING_SLACK);
         let dim_max = |e: &DimExpr| e.value(&g.dims, &|n| g.dim_max(n)).unwrap_or(0) as usize;
+        let mut paged = vec![false; g.kept.len()];
         let mut cert_bk = vec![false; g.kept.len()];
         for n in &g.nodes {
-            if let Op::Qsa(q) = &n.op
-                && let Some(bk) = q.block_cache
-                && (q.ragged, q.compress) == (true, 4)
-                && (1..=512).contains(&(q.budget / 4))
-                && fixed_dim(g, g.node(n.args[0]).ty.shape.0.get(1), 4)
-                && let Some(slot) = cert_bk.get_mut(bk as usize)
-            {
+            let k = match &n.op {
+                Op::Append(k) | Op::Compact(k) => Some(*k),
+                Op::CacheComp(c) => Some(c.kept),
+                Op::GroupIndex(gi) => gi.group_cache,
+                Op::Qsa(q) => {
+                    if let Some(bk) = q.block_cache
+                        && (q.ragged, q.compress) == (true, 4)
+                        && (1..=512).contains(&(q.budget / 4))
+                        && fixed_dim(g, g.node(n.args[0]).ty.shape.0.get(1), 4)
+                        && let Some(slot) = cert_bk.get_mut(bk as usize)
+                    {
+                        *slot = true;
+                    }
+                    q.block_cache
+                }
+                _ => None,
+            };
+            if let Some(slot) = k.and_then(|k| paged.get_mut(k as usize)) {
                 *slot = true;
             }
         }
         let (mut kv_w, mut idx_w) = (0usize, 0usize);
         for (i, ((k, is_sparse), ring)) in g.kept.iter().zip(sparse).zip(rings).enumerate() {
-            if ring.is_some() || k.shape.0.len() < 2 || !matches!(k.shape.0[1], DimExpr::Dim(_)) {
+            if !paged[i]
+                || ring.is_some()
+                || k.shape.0.len() < 2
+                || !matches!(k.shape.0[1], DimExpr::Dim(_))
+            {
                 continue;
             }
             let w: usize = k.shape.0[2..].iter().map(dim_max).product();

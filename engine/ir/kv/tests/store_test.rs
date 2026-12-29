@@ -735,3 +735,25 @@ fn verbs_gid_abi() {
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn remote_pool_io() {
+    let addr = spawn_mock(1 << 20, 1 << 20);
+    let pool = remote::RemotePool::open(&addr.to_string(), 8192, None, 0, 1, 4096).unwrap();
+    let mut tx_buf = vec![0u8; 128];
+    tx_buf[..64].fill(0x5A);
+    tx_buf[64..].fill(0xA5);
+    let mut rx_buf = vec![0u8; 128];
+    // SAFETY: Buffers outlive `tx_mr`, `rx_mr`, and `pool`.
+    let tx_mr = unsafe { pool.register(tx_buf.as_mut_ptr(), tx_buf.len()) }.unwrap();
+    let rx_mr = unsafe { pool.register(rx_buf.as_mut_ptr(), rx_buf.len()) }.unwrap();
+    pool.write_sync(&tx_mr, vec![(0, 0, 64)]).unwrap();
+    pool.write_async(&tx_mr, vec![(64, 64, 64)]);
+    pool.settle().unwrap();
+    let ticket = pool
+        .read_async(&rx_mr, vec![(0, 0, 64), (64, 64, 64)])
+        .unwrap();
+    ticket.wait().unwrap();
+    assert_eq!(rx_buf, tx_buf);
+    drop((tx_mr, rx_mr, pool));
+}

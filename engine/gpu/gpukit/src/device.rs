@@ -320,6 +320,11 @@ pub trait Device: Clone + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Blocks host until sync event `slot` completes.
+    fn sync_lane(&self, _slot: usize) -> Result<(), Error> {
+        self.finish().map(|_| ())
+    }
+
     /// Whether this device supports concurrent encoding with explicit barriers.
     fn has_barriers(&self) -> bool {
         false

@@ -417,6 +417,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             && !profile_skip
             && !metal_skip
             && !marked_skip
+            && !self.kv.remote.as_ref().is_some_and(|r| r.step_active())
             && !self.resident[steps.clone()].contains(&true)
             && self.base.plan.id != 0
     }
@@ -445,7 +446,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.base.bound.get(&DimName::Rows).copied().unwrap_or(0) as u64
             });
         let l2 = self.resolve_l2_persist(rows, &steps);
-        if cross && !profiled && self.eager(rows, &steps) {
+        let r_act = self.kv.remote.as_ref().is_some_and(|r| r.step_active());
+        if cross && !profiled && (self.eager(rows, &steps) || r_act) {
             return self.run_eager(l2, steps, timed, maintain, sums);
         }
         if !self.can_record(&steps) {
@@ -461,7 +463,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 self.maintain_pager(maintain, &steps, sums)?;
                 return Ok((None, None));
             }
-            let drain = wait || self.has_extra_lanes(&steps);
+            let drain = wait || r_act || self.has_extra_lanes(&steps);
             let plain = |r: &Self| {
                 r.ctx.with_l2_persist(l2, || {
                     r.launch_all(steps.clone(), None, false)
@@ -615,19 +617,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             let mut at = 0usize;
             while at < order.len() {
                 let (rel, i, step) = order[at];
+                if let (Some(r), Some(idx)) = (&self.kv.remote, i) {
+                    r.before_step(
+                        idx,
+                        |s| self.buffer(s).device_ptr(),
+                        |d| self.base.bound.get(&d).copied().unwrap_or(0) as usize,
+                    )
+                    .map_err(Capture::Err)?;
+                }
                 let lane = eff_lanes[at];
                 sync.before(self.ctx, at, lane)?;
-                let Some(i) = i else {
+                let advance = if let Some(i) = i {
+                    exec.run_step(at, i, sums.as_deref_mut())?
+                } else {
                     bar(exec.waves.before(&ordered, at, true))?;
                     self.stage(step, stamps.map(|st| (st, rel)))?;
                     bar(exec.waves.reset(at + 1))?;
-                    sync.after(self.ctx, at, lane)?;
-                    at += 1;
-                    continue;
+                    1
                 };
-                let advance = exec.run_step(at, i, sums.as_deref_mut())?;
                 for d in 0..advance {
                     sync.after(self.ctx, at + d, lane)?;
+                    if let (Some(r), Some(idx)) = (&self.kv.remote, order[at + d].1) {
+                        r.after_step(idx).map_err(Capture::Err)?;
+                    }
                 }
                 at += advance;
             }
@@ -637,6 +649,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             }
             Ok(())
         })();
+        if let Some(r) = &self.kv.remote {
+            r.end_step();
+        }
         let end = waves.active().then(|| {
             let b = self.ctx.barrier();
             self.ctx.set_concurrent(false);
@@ -808,6 +823,15 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let ok = self.kv.open(self.ctx, &self.base.plan, pages, page, by);
         self.clear_graphs()?;
+        Ok(ok)
+    }
+
+    fn remote_kv(&mut self, op: tessera_run::host_layout::RemoteKvOp) -> Result<bool, Error> {
+        self.check_ready()?;
+        let (ok, clear) = self.kv.remote_op(self.ctx, &self.base.plan, op)?;
+        if clear {
+            self.clear_graphs()?;
+        }
         Ok(ok)
     }
 

@@ -38,7 +38,9 @@ mod uring_pool_test;
 
 pub use evict::{Evict, Oldest};
 pub use flight::{Move, pair_runs};
-pub use lanes::{Lanes, LanesSnapshot};
+pub use lanes::{
+    Lanes, LanesSnapshot, RemoteLayout, SparseQuery, SparseRowPlan, SparseVis, compact_remote_table,
+};
 pub use pool::{Error, PageCopy, Pool, RunId, RunKey, Stats, SteerNamespace, Tag};
 pub use prefix::Prefixes;
 pub use remote::{Transport, ibv};

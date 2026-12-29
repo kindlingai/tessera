@@ -394,8 +394,10 @@ pub trait Run {
     }
     /// Stashes `pool` for reuse on the next `open_host_kv`.
     fn stash_host_kv(&mut self, _pool: Option<SavedKv>) {}
-    /// Moves `(vram_phys, host_phys)` sparse KV page pairs as `kind` says.
     fn move_kv_pages(&mut self, _kind: Move, _pairs: &[(u32, u32)]) -> Result<bool, Error> {
+        Ok(false)
+    }
+    fn remote_kv(&mut self, _op: crate::host_layout::RemoteKvOp) -> Result<bool, Error> {
         Ok(false)
     }
     /// Whether `sample_rows` can draw on the device.

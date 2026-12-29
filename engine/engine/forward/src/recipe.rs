@@ -137,11 +137,25 @@ pub fn host_tier_split(
     settings: &Settings,
     graph: &Graph,
     recipe: &mut Recipe,
-    (slots, max_model_len, tokens, max_batch_rows): (usize, usize, usize, Option<usize>),
+    dims: (usize, usize, usize, Option<usize>),
     explicit_ram: Option<u64>,
 ) {
+    host_tier_split_with(settings, graph, recipe, dims, explicit_ram, false);
+}
+
+/// Splits KV and index VRAM, optionally allowing recurrent models.
+pub fn host_tier_split_with(
+    settings: &Settings,
+    graph: &Graph,
+    recipe: &mut Recipe,
+    (slots, max_model_len, tokens, max_batch_rows): (usize, usize, usize, Option<usize>),
+    explicit_ram: Option<u64>,
+    allow_stateful: bool,
+) {
     let full = slots.saturating_mul(max_model_len);
-    if full <= tokens || graph_stateful(graph) {
+    let blocked =
+        ring_chunk(graph, &Knobs::default()) > 0 || (!allow_stateful && graph_stateful(graph));
+    if full <= tokens || blocked {
         return;
     }
     let (kv_w, idx_w) = kept_row_widths(graph);

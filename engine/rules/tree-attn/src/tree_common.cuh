@@ -134,6 +134,8 @@ TESSERA_FN void tree_meta_load(const u32* meta, u32 row, u32& base, u64& anc_mas
 }
 
 TESSERA_FN bool tree_key_visible(u32 key, u32 from, u32 keys, u32 base, u64 anc_mask) {
+    if (key == 0xFFFFFFFFu) return false;
+    if ((key & 0x80000000u) != 0u) return true;
     if (key < from || key >= keys) return false;
     if (key < base) return true;
     u32 off = key - base;
@@ -142,6 +144,10 @@ TESSERA_FN bool tree_key_visible(u32 key, u32 from, u32 keys, u32 base, u64 anc_
 
 TESSERA_FN u64 tree_kv_row_tier(
     const u32* pt, u32 slot, u32 pos, u32 ctx, u32 sh, bool& is_host) {
+    if ((pos & 0x80000000u) != 0u) {
+        is_host = true;
+        return u64(pos & 0x7FFFFFFFu);
+    }
     if (sh == 0u) {
         is_host = false;
         return u64(slot) * u64(ctx) + u64(pos);

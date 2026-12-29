@@ -149,6 +149,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sub,
             |s| self.buffer(s).device_ptr(),
             |k| self.kv.host_ptr(k),
+            |p| self.kv.arg_sub(p),
             |kind, s| self.mx4_ptr(kind, s),
         )
     }
@@ -160,10 +161,19 @@ pub(super) fn bind_args(
     subst: Option<(Slot, u64)>,
     dev_ptr: impl Fn(Slot) -> u64,
     host_ptr: impl Fn(Slot) -> u64,
+    arg_sub: impl Fn(usize) -> Option<tessera_run::host_layout::ArgSub>,
     mx4_ptr: impl Fn(tessera_steps::mx4_kn::Mx4Kind, Slot) -> u64,
 ) -> Result<KernelArgs, Error> {
+    use tessera_run::host_layout::ArgSub;
     let mut bound = KernelArgs::new();
-    for arg in args {
+    for (pos, arg) in args.iter().enumerate() {
+        if let Some(ov) = arg_sub(pos) {
+            match ov {
+                ArgSub::Ptr(p) => bound.device_ptr(p),
+                ArgSub::U32(v) => bound.bytes(&v.to_le_bytes()),
+            };
+            continue;
+        }
         match arg {
             Arg::Buffer(slot, Extent::Fixed(skip)) => {
                 let ptr = match subst {

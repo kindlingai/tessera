@@ -239,7 +239,7 @@ static __device__ __forceinline__ const u8* kv_row_ptr(
     const void* dev, const void* host, const void* stage_kv, const u32* pt, u32 slot, u32 pos,
     u32 ctx, u32 sh, u64 row_bytes, bool& is_host) {
     if (stage_kv != nullptr && (pos & 0x80000000u) != 0u) {
-        is_host = false;
+        is_host = (stage_kv == host);
         return static_cast<const u8*>(stage_kv) + u64(pos & 0x7FFFFFFFu) * row_bytes;
     }
     u64 row = kv_row_tier(pt, slot, pos, ctx, sh, is_host);
