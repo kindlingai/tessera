@@ -8,7 +8,7 @@ use tessera_lower::{Device, Limits, Plan, Platform, Settings};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{self, ConvPost};
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::{Noise, max_abs_diff, unit_keys};
 use tessera_trace::{EntryKind, Mask, Model, Port, Role};
 
 pub fn dev(be: &str, arch: &str, units: usize, bw: f64) -> Device {
@@ -113,13 +113,28 @@ pub fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     Tensor::f32(shape, data)
 }
 
+/// Unit keys, values, negative decays and rates after `lead`.
+pub fn delta_feeds(lead: &[usize], tails: [&[usize]; 4], draws: &mut Noise) -> Vec<Tensor> {
+    let shape = |tail: &[usize]| [lead, tail].concat();
+    let gate = |tail: &[usize], draws: &mut Noise, f: fn(f32) -> f32| {
+        let at = shape(tail);
+        let x = (0..at.iter().product()).map(|_| f(draws.draw())).collect();
+        Tensor::f32(at, x)
+    };
+    let [keys, values, decays, rates] = tails;
+    let dk = keys[keys.len() - 1];
+    vec![
+        unit_keys(shape(keys), dk, draws),
+        unit_keys(shape(keys), dk, draws),
+        noise(shape(values), draws),
+        gate(decays, draws, |x| -x.abs()),
+        gate(rates, draws, |x| (x + 1.0) / 2.0),
+    ]
+}
+
 /// Rows for `runs` of (slot, first position, count).
 pub fn rows(runs: &[(u32, u32, u32)]) -> (Vec<u32>, Vec<u32>) {
-    let slots = runs.iter().flat_map(|(s, _, n)| (0..*n).map(move |_| *s));
-    let positions = runs
-        .iter()
-        .flat_map(|(_, p, n)| (0..*n).map(move |i| p + i));
-    (slots.collect(), positions.collect())
+    runs.iter().flat_map(|&(s, p, n)| run_of(s, p, n)).unzip()
 }
 
 /// Noise rows of `widths`, then slots and positions, and sizes.

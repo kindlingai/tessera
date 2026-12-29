@@ -50,34 +50,19 @@ fn attend_graph(
     cfg: Qsa,
     block_cache: bool,
 ) -> Graph {
-    let Qsa {
-        compress,
-        budget,
-        mrope,
-        ..
-    } = cfg;
     graphs::qsa_attend(&graphs::QsaAttend {
         seqs,
         context,
         max_rows,
-        compress,
-        budget,
-        mrope,
+        compress: cfg.compress,
+        budget: cfg.budget,
+        mrope: cfg.mrope,
         block_cache,
     })
 }
 
 /// Picked keys alone, without a turned query.
 fn index_graph(seqs: u64, context: u64, cfg: Qsa) -> Graph {
-    let Qsa {
-        compress,
-        budget,
-        rotary,
-        theta,
-        eps,
-        mrope,
-        ..
-    } = cfg;
     graphs::qsa_index(&graphs::QsaIndex {
         seqs,
         context,
@@ -85,12 +70,12 @@ fn index_graph(seqs: u64, context: u64, cfg: Qsa) -> Graph {
         row_scale: 1,
         heads: 2,
         dim: 16,
-        compress,
-        budget,
-        rotary,
-        theta,
-        eps,
-        mrope,
+        compress: cfg.compress,
+        budget: cfg.budget,
+        rotary: cfg.rotary,
+        theta: cfg.theta,
+        eps: cfg.eps,
+        mrope: cfg.mrope,
         block_cache: false,
     })
 }
@@ -114,13 +99,14 @@ fn mrope_coords(seqs: usize, ctx: usize, diagonal: bool) -> Tensor {
     Tensor::u32(vec![seqs, ctx, 3], data)
 }
 
+fn weights(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
+    let fills = g.weights.iter().map(|w| fill(g, &w.ty, sizes, noise).unwrap());
+    fills.collect()
+}
+
 fn sample_inputs(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {
     let mut noise = Noise(seed);
-    let w = g
-        .weights
-        .iter()
-        .map(|w| fill(g, &w.ty, sizes, &mut noise).unwrap())
-        .collect();
+    let w = weights(g, sizes, &mut noise);
     let ins = g.entries[0]
         .inputs
         .iter()
@@ -156,14 +142,10 @@ fn slice_rows(t: &Tensor, ctx: usize, pairs: &[(usize, usize)]) -> Tensor {
 
 fn step_feeds(ins: &[Tensor], ctx: usize, chunk: &[(usize, usize)]) -> Vec<Tensor> {
     let mut feeds: Vec<Tensor> = ins[..5].iter().map(|t| slice_rows(t, ctx, chunk)).collect();
-    feeds.push(Tensor::u32(
-        vec![chunk.len()],
-        chunk.iter().map(|p| p.0 as u32).collect(),
-    ));
-    feeds.push(Tensor::u32(
-        vec![chunk.len()],
-        chunk.iter().map(|p| p.1 as u32).collect(),
-    ));
+    let (slots, positions): (Vec<u32>, Vec<u32>) =
+        chunk.iter().map(|&(s, p)| (s as u32, p as u32)).unzip();
+    feeds.push(Tensor::u32(vec![chunk.len()], slots));
+    feeds.push(Tensor::u32(vec![chunk.len()], positions));
     if let Some(mr) = ins.get(5) {
         feeds.push(slice_rows(mr, ctx, chunk));
     }
@@ -285,13 +267,8 @@ fn qsa_ragged_matches_whole() {
             for &layout in layouts {
                 let mut dev = Device::guess(&settings);
                 dev.kept = layout;
-                let plan = lower(
-                    &step,
-                    0,
-                    &[(Seqs, seqs as u64), (Rows, 8), (Context, 16)],
-                    &dev,
-                )
-                .unwrap();
+                let sz = [(Seqs, seqs as u64), (Rows, 8), (Context, 16)];
+                let plan = lower(&step, 0, &sz, &dev).unwrap();
                 let mut runner = open(plan, &settings).unwrap();
                 reverse_pages(runner.as_mut()).unwrap();
                 for (i, t) in w.iter().enumerate() {
@@ -315,11 +292,7 @@ fn qsa_cached_matches_interp() {
         let g = ragged_graph(2, 10, qsa_cfg(2, 4, mrope), true);
         let sizes = [(Seqs, 2), (Context, 10), (Rows, 2)];
         let mut rng = Noise(77 + u64::from(mrope.is_some()));
-        let w: Vec<Tensor> = g
-            .weights
-            .iter()
-            .map(|w| fill(&g, &w.ty, &sizes, &mut rng).unwrap())
-            .collect();
+        let w = weights(&g, &sizes, &mut rng);
         let mut store = Store::default();
         let chunks: Vec<_> = (0..5u32)
             .map(|step| {
