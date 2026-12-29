@@ -79,17 +79,17 @@ impl SavedTokens {
     }
 }
 
+struct PrefetchSpec {
+    rows: Vec<crate::Row>,
+    filled: usize,
+    own: Option<(usize, usize)>,
+    inv: Option<Vec<u32>>,
+    shard: Option<(usize, usize)>,
+    packed: bool,
+}
+
 enum BgJob {
-    Prefetch {
-        inner: Box<super::PleInner>,
-        rows: Vec<crate::Row>,
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<Vec<u32>>,
-        shard: Option<(usize, usize)>,
-        packed: bool,
-        saved: SavedTokens,
-    },
+    Prefetch(Box<super::PleInner>, PrefetchSpec, SavedTokens),
     Warm(Box<super::PleInner>),
 }
 
@@ -100,12 +100,7 @@ enum BgDone {
 
 pub(super) struct PrefetchDone {
     inner: Box<super::PleInner>,
-    rows: Vec<crate::Row>,
-    filled: usize,
-    own: Option<(usize, usize)>,
-    inv: Option<Vec<u32>>,
-    shard: Option<(usize, usize)>,
-    packed: bool,
+    spec: PrefetchSpec,
     saved: SavedTokens,
     result: io::Result<PrefetchOut>,
 }
@@ -162,33 +157,31 @@ impl Drop for BgPanicGuard<'_> {
 
 fn run_bg_job(job: BgJob) -> BgDone {
     match job {
-        BgJob::Prefetch {
-            mut inner,
-            rows,
-            filled,
-            own,
-            inv,
-            shard,
-            packed,
-            saved,
-        } => {
-            let result = if packed {
+        BgJob::Prefetch(mut inner, spec, saved) => {
+            let result = if spec.packed {
                 inner
-                    .fill_packed_vec(&rows, filled, own, inv.as_deref(), shard)
+                    .fill_packed_vec(
+                        &spec.rows,
+                        spec.filled,
+                        spec.own,
+                        spec.inv.as_deref(),
+                        spec.shard,
+                    )
                     .map(PrefetchOut::Packed)
             } else {
                 inner
-                    .fill_vec(&rows, filled, own, inv.as_deref(), shard)
+                    .fill_vec(
+                        &spec.rows,
+                        spec.filled,
+                        spec.own,
+                        spec.inv.as_deref(),
+                        spec.shard,
+                    )
                     .map(PrefetchOut::F32)
             };
             BgDone::Prefetch(Box::new(PrefetchDone {
                 inner,
-                rows,
-                filled,
-                own,
-                inv,
-                shard,
-                packed,
+                spec,
                 saved,
                 result,
             }))
@@ -430,31 +423,19 @@ impl StoreState {
                 return None;
             }
         };
-        if done.packed == packed
-            && done.filled == filled
-            && done.own == own
-            && done.inv.as_deref() == inv
-            && done.shard == shard
-            && done.rows == rows
+        let sp = &done.spec;
+        if sp.packed == packed
+            && sp.filled == filled
+            && sp.own == own
+            && sp.inv.as_deref() == inv
+            && sp.shard == shard
+            && sp.rows == rows
         {
             *self = Self::Idle(done.inner);
             return Some(done.result);
         }
         *self = Self::Idle(done.rollback());
         None
-    }
-
-    pub(super) fn take_prefetch_vec(
-        &mut self,
-        bg: Option<&BgWorker>,
-        rows: &[crate::Row],
-        filled: usize,
-        own: Option<(usize, usize)>,
-        inv: Option<&[u32]>,
-        shard: Option<(usize, usize)>,
-    ) -> Option<io::Result<Vec<f32>>> {
-        self.take_prefetch_out(bg, rows, filled, own, inv, shard, false)
-            .map(|r| r.map(PrefetchOut::into_f32))
     }
 
     pub(super) fn take_prefetch(
@@ -465,7 +446,9 @@ impl StoreState {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> Option<io::Result<tessera_interp::Tensor>> {
-        let res = self.take_prefetch_vec(bg, rows, filled, own, inv, None)?;
+        let res = self
+            .take_prefetch_out(bg, rows, filled, own, inv, None, false)?
+            .map(PrefetchOut::into_f32);
         let Self::Idle(inner) = self else {
             unreachable!();
         };
@@ -837,16 +820,15 @@ impl super::PleStore {
         };
         let inner = self.state.take_idle(self.bg.as_ref());
         let ka = self.bg.is_none().then(|| first_direct(&inner)).flatten();
-        let job = BgJob::Prefetch {
-            inner,
+        let spec = PrefetchSpec {
             rows,
             filled,
             own,
             inv,
             shard,
             packed: self.packed_prefetch,
-            saved,
         };
+        let job = BgJob::Prefetch(inner, spec, saved);
         self.state = if let Some(bg) = self.ensure_bg(ka) {
             bg.submit(job);
             StoreState::Prefetch

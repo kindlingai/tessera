@@ -15,59 +15,80 @@ pub(super) enum PrefetchOut {
 
 impl PrefetchOut {
     pub(super) fn into_f32(self) -> Vec<f32> {
-        let Self::F32(v) = self else {
-            unreachable!("expected F32 prefetch")
-        };
-        v
+        match self {
+            Self::F32(v) => v,
+            Self::Packed(_) => unreachable!("expected F32 prefetch"),
+        }
     }
-
     pub(super) fn into_packed(self) -> Vec<u8> {
-        let Self::Packed(v) = self else {
-            unreachable!("expected packed prefetch")
-        };
-        v
+        match self {
+            Self::Packed(v) => v,
+            Self::F32(_) => unreachable!("expected packed prefetch"),
+        }
     }
+}
+
+fn scatter_shards<T: Copy + Default>(
+    tables: &[(usize, usize)],
+    parts: &[Vec<u8>],
+    (used, filled): (usize, usize),
+    (row_len, elem_bytes, world): (usize, usize, usize),
+    mut copy_head: impl FnMut(&mut [T], &[u8]),
+) -> io::Result<Vec<T>> {
+    if world == 0 || !row_len.is_multiple_of(world) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid PLE shard layout",
+        ));
+    }
+    let my_len = row_len / world;
+    let expect = used * my_len * elem_bytes;
+    if used > filled || parts.len() != world || parts.iter().any(|p| p.len() != expect) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PLE head-shard exchange size mismatch",
+        ));
+    }
+    let mut out = vec![T::default(); filled * row_len];
+    for (rk, bytes) in parts.iter().enumerate() {
+        for r in 0..used {
+            let (mut src, mut col_off) = (r * my_len, 0usize);
+            for &(heads, span) in tables {
+                for h in (rk..heads).step_by(world) {
+                    let dst = &mut out[r * row_len + col_off + h * span..][..span];
+                    copy_head(dst, &bytes[src * elem_bytes..(src + span) * elem_bytes]);
+                    src += span;
+                }
+                col_off += heads * span;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Reassembles packed head-shard rows and pads tail to `filled`.
 pub fn scatter_packed_shards(
     tables: &[(usize, usize)],
     parts: &[Vec<u8>],
-    (used, filled): (usize, usize),
+    rows: (usize, usize),
     row_bytes: usize,
     world: usize,
 ) -> io::Result<Vec<u8>> {
-    if world == 0 || !row_bytes.is_multiple_of(world) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid packed PLE shard layout",
-        ));
-    }
-    let my_bytes = row_bytes / world;
-    let expect = used * my_bytes;
-    if used > filled || parts.len() != world || parts.iter().any(|p| p.len() != expect) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PLE packed head-shard exchange size mismatch",
-        ));
-    }
-    let mut out = vec![0u8; filled * row_bytes];
-    for (rk, bytes) in parts.iter().enumerate() {
-        for r in 0..used {
-            let mut src_b = r * my_bytes;
-            let mut col_off = 0usize;
-            for &(heads, cb) in tables {
-                for h in (rk..heads).step_by(world) {
-                    let dst = &mut out[r * row_bytes + col_off + h * cb..][..cb];
-                    dst.copy_from_slice(&bytes[src_b..src_b + cb]);
-                    src_b += cb;
-                }
-                col_off += heads * cb;
-            }
-        }
-    }
-    pad_tail(&mut out, used, filled, row_bytes, None);
+    let mut out = scatter_shards(tables, parts, rows, (row_bytes, 1, world), |d, s| {
+        d.copy_from_slice(s);
+    })?;
+    pad_tail(&mut out, rows.0, rows.1, row_bytes, None);
     Ok(out)
+}
+
+fn table_rows_cap(t: &super::PleTable) -> (u64, usize) {
+    let rows = t.shards.iter().map(|s| s.rows).fold(0, u64::saturating_add);
+    let cap = (rows.min(usize::MAX as u64) as usize).max(1);
+    (
+        rows,
+        cap.checked_next_power_of_two()
+            .unwrap_or(1usize << (usize::BITS - 1)),
+    )
 }
 
 impl super::PleConfig {
@@ -89,12 +110,7 @@ impl super::PleConfig {
         }
         let target = rows.next_power_of_two();
         for t in &mut self.tables {
-            let total: u64 = t.shards.iter().map(|s| s.rows).fold(0, u64::saturating_add);
-            let max_cap = (total.min(usize::MAX as u64) as usize)
-                .max(1)
-                .checked_next_power_of_two()
-                .unwrap_or(1usize << (usize::BITS - 1));
-            t.cache_rows = Some(target.min(max_cap));
+            t.cache_rows = Some(target.min(table_rows_cap(t).1));
         }
         self.cache_rows = target;
     }
@@ -110,13 +126,8 @@ impl super::PleConfig {
             .tables
             .iter()
             .map(|t| {
-                let dim = t.row_dim.unwrap_or(self.row_dim);
-                let cb = t.format.cache_bytes(dim);
-                let rows: u64 = t.shards.iter().map(|s| s.rows).fold(0, u64::saturating_add);
-                let max_cap = (rows.min(usize::MAX as u64) as usize)
-                    .max(1)
-                    .checked_next_power_of_two()
-                    .unwrap_or(1usize << (usize::BITS - 1));
+                let cb = t.format.cache_bytes(t.row_dim.unwrap_or(self.row_dim));
+                let (rows, max_cap) = table_rows_cap(t);
                 let disk = rows.max(1).saturating_mul(cb as u64);
                 total_disk = total_disk.saturating_add(disk);
                 (max_cap, cb, disk)
@@ -154,38 +165,17 @@ pub fn f32_ne_bytes(vals: &[f32]) -> &[u8] {
 pub fn scatter_head_shards(
     tables: &[(usize, usize)],
     parts: &[Vec<u8>],
-    (used, filled): (usize, usize),
+    rows: (usize, usize),
     embed_dim: usize,
     world: usize,
 ) -> io::Result<Tensor> {
-    let my_dim = embed_dim / world;
-    let expect = used * my_dim * 4;
-    if used > filled || parts.len() != world || parts.iter().any(|p| p.len() != expect) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PLE head-shard exchange size mismatch",
-        ));
-    }
-    let mut out = vec![0.0f32; filled * embed_dim];
-    for (rk, bytes) in parts.iter().enumerate() {
-        for r in 0..used {
-            let mut src_f = r * my_dim;
-            let mut col_off = 0usize;
-            for &(heads, dim) in tables {
-                for h in (rk..heads).step_by(world) {
-                    let dst = &mut out[r * embed_dim + col_off + h * dim..][..dim];
-                    let (quads, _) = bytes[src_f * 4..(src_f + dim) * 4].as_chunks::<4>();
-                    for (o, b) in dst.iter_mut().zip(quads) {
-                        *o = f32::from_ne_bytes(*b);
-                    }
-                    src_f += dim;
-                }
-                col_off += heads * dim;
-            }
+    let mut out = scatter_shards(tables, parts, rows, (embed_dim, 4, world), |d, s| {
+        for (o, b) in d.iter_mut().zip(s.as_chunks::<4>().0) {
+            *o = f32::from_ne_bytes(*b);
         }
-    }
-    tessera_kv::ple_io::pad_tail(&mut out, used, filled, embed_dim, None);
-    Ok(Tensor::f32(vec![filled, embed_dim], out))
+    })?;
+    tessera_kv::ple_io::pad_tail(&mut out, rows.0, rows.1, embed_dim, None);
+    Ok(Tensor::f32(vec![rows.1, embed_dim], out))
 }
 
 /// Whether every consumer of `entry`'s `port` slices it with `Stage::OwnRows`.
@@ -695,20 +685,20 @@ impl super::PleInner {
                 let cb = table.cache_bytes;
                 for si in 0..table.spans.len() {
                     let s = &table.spans[si];
-                    let (start, end, bo, so, disk_sc) = (
+                    let (start, end, bo, so, sc) = (
                         s.span.start,
                         s.span.end,
                         s.span.buf_off,
                         s.scale_buf_off,
                         s.scale_bytes > 0,
                     );
-                    let r0 = table.misses[start].0;
-                    let (mut prev_cached, mut prev_at) = (u64::MAX, 0usize);
+                    let (r0, mut prev_cached, mut prev_at) =
+                        (table.misses[start].0, u64::MAX, 0usize);
                     for k in start..end {
                         let (row_id, dst_off) = table.misses[k];
                         if row_id != prev_cached {
-                            let at = table.cache_miss(row_id, r0, (bo, so, disk_sc, false));
-                            (prev_cached, prev_at) = (row_id, at);
+                            (prev_cached, prev_at) =
+                                (row_id, table.cache_miss(row_id, r0, (bo, so, sc, false)));
                         }
                         out[dst_off..dst_off + cb]
                             .copy_from_slice(&table.data[prev_at..prev_at + cb]);
