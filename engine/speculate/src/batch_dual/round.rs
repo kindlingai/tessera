@@ -310,6 +310,9 @@ impl<'a, D: SlotDraft<'a>> Round<'a, D> {
     }
 
     pub(crate) fn exec_round(&mut self, admitted: Vec<Admitted>, follower: bool) -> Res<()> {
+        for a in &admitted {
+            self.core.target.set_steering(a.slot, a.request.steering);
+        }
         D::admit(self, admitted, follower)?;
         D::interleave(self)?;
         self.active.sort_by_key(|s| s.seq.slot);

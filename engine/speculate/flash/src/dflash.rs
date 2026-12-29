@@ -828,7 +828,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         let adopt = replay_admit_any(
             r.core.kept.as_mut(),
             &mut *r.core.target,
-            (slot, &request.tokens, limit, told),
+            (slot, &request, limit, told),
             (follower, exact),
         )?;
         let tokens = &request.tokens;
@@ -957,7 +957,6 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             taps,
             host,
             finished,
-            ..
         } = end;
         let (s_count, max_block) = (r.active.len(), r.draft.drafter.max_block());
         let (adaptive, any_fin) = (r.cfg.spec_len.is_adaptive(), finished.iter().any(|&f| f));
