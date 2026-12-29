@@ -175,6 +175,11 @@ impl Engine {
             .collect()
     }
 
+    /// Reclaims oversized scratch buffers on unified memory after warming.
+    pub fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.runner.trim_scratch().map_err(Error::from)
+    }
+
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };

@@ -85,7 +85,7 @@ fn sizer_load_run_peaks() {
     let s = g.sized();
     assert_eq!(s.need(true), (w + warm_s + ple) as u64);
     assert_eq!(s.need(false), (w + warm_s) as u64);
-    assert_eq!(s.largest, w as u64);
+    assert_eq!((s.largest, s.max_buffer), (w as u64, warm_s as u64));
     drop((_ple, r, g));
 
     // Load-dominated: largest weight copy exceeds warm scratch growth.

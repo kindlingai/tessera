@@ -263,3 +263,101 @@ fn key_share_align() {
     assert_ne!(one, with_align(&[("w", [16, 64])]));
     assert_ne!(one, with_align(&[("x", [16, 128])]));
 }
+#[test]
+fn solo_pool_grow() {
+    use crate::testing::row;
+    use tessera_lower::kept as layout;
+
+    let mk = |flags: &[&str]| {
+        let mut shape = Knobs::default();
+        flags.iter().for_each(|f| shape.parse(f).unwrap());
+        Recipe {
+            kept: &layout::PAGED16,
+            kept_rows: Some(256),
+            shape,
+            ..Recipe::default()
+        }
+    };
+    let g = stepper::<Norm, Swiglu>(&Config::toy(1, 256));
+    let mut e = Engine::open(
+        g.clone(),
+        256,
+        &mk(&["kv:grow_percent=150"]),
+        &host_settings(),
+    )
+    .unwrap();
+    let page = e.lanes.as_ref().unwrap().page;
+    (e.min_pool_pages, e.max_pool_pages) = (4, 16);
+    assert_eq!(e.sync_kv_pool(4).unwrap(), 4);
+    let rows = [row(0, 1, (4 * page) as u32)];
+    e.grow_solo_pool(&rows).unwrap();
+    assert_eq!(e.lanes.as_ref().unwrap().pages(), 6);
+
+    let mut d = Engine::open(g, 256, &mk(&[]), &host_settings()).unwrap();
+    (d.min_pool_pages, d.max_pool_pages) = (4, 16);
+    assert_eq!(d.sync_kv_pool(4).unwrap(), 4);
+    d.grow_solo_pool(&rows).unwrap();
+    assert_eq!(d.lanes.as_ref().unwrap().pages(), 8);
+}
+
+#[test]
+fn kv_bounds_align() {
+    use tessera_engine_hooks::lanes::{INITIAL_DYNAMIC_KV_ROWS, dynamic_kv_bounds};
+    use tessera_lower::Device;
+    use tessera_lower::kept::{self as layout, Layout};
+
+    let mk = |rows: usize, flags: &[&str]| {
+        let mut shape = Knobs::default();
+        flags.iter().for_each(|f| shape.parse(f).unwrap());
+        Recipe {
+            kept: &layout::PAGED16,
+            kept_rows: Some(rows),
+            shape,
+            ..Recipe::default()
+        }
+    };
+    let page = layout::PAGED16.page().unwrap();
+    let init_pages = INITIAL_DYNAMIC_KV_ROWS / page;
+    let s = Settings::default();
+    let mut device = Device::default();
+    device.platform.backend = "metal".into();
+
+    assert_eq!(
+        dynamic_kv_bounds(&mk(INITIAL_DYNAMIC_KV_ROWS, &[]), 2, page, &device, &s),
+        (None, init_pages, init_pages)
+    );
+    assert_eq!(
+        dynamic_kv_bounds(&mk(INITIAL_DYNAMIC_KV_ROWS * 2, &[]), 4, page, &device, &s),
+        (Some(INITIAL_DYNAMIC_KV_ROWS), init_pages, init_pages * 2)
+    );
+    assert_eq!(
+        dynamic_kv_bounds(
+            &mk(65 * page, &["kv:initial_rows=1025"]),
+            2,
+            page,
+            &device,
+            &s
+        ),
+        (None, 65, 65)
+    );
+    assert_eq!(
+        dynamic_kv_bounds(
+            &mk(128 * page, &["kv:initial_rows=1025"]),
+            4,
+            page,
+            &device,
+            &s
+        ),
+        (Some(65 * page), 65, 128)
+    );
+    device.platform.backend = "cuda".into();
+    assert_eq!(
+        dynamic_kv_bounds(&mk(INITIAL_DYNAMIC_KV_ROWS * 2, &[]), 4, page, &device, &s),
+        (Some(INITIAL_DYNAMIC_KV_ROWS), init_pages, init_pages * 2)
+    );
+    device.kept_alloc_rows = Some(page + 1);
+    assert_eq!(
+        dynamic_kv_bounds(&mk(page * 2, &[]), 2, page, &device, &s),
+        (Some(page * 2), 2, 2)
+    );
+}

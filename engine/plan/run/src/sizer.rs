@@ -23,6 +23,8 @@ pub struct Sizes {
     pub scratch: u64,
     /// The largest weight, which a load may copy.
     pub largest: u64,
+    /// Largest single buffer allocation across weights, kept, and scratch.
+    pub max_buffer: u64,
     /// Host PLE cache and resident scale tables.
     pub ple: u64,
     /// Peak unified-memory footprint while weights are loading.
@@ -38,6 +40,7 @@ impl Add for Sizes {
             kept: self.kept + o.kept,
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
+            max_buffer: self.max_buffer.max(o.max_buffer),
             ple: self.ple + o.ple,
             load_peak: 0,
         }
@@ -93,10 +96,12 @@ impl Tracked {
         let run_now = now.run_total();
         self.peak_load = self.peak_load.max(run_now.saturating_add(active_copy));
         let largest = self.peak.largest.max(now.largest);
+        let max_buffer = self.peak.max_buffer.max(now.max_buffer);
         if run_now >= self.peak.run_total() {
             self.peak = now;
         }
         self.peak.largest = largest;
+        self.peak.max_buffer = max_buffer;
     }
 
     fn record(&mut self, at: usize, sizes: Sizes, load_copy: u64, extra_copy: u64) {
@@ -107,6 +112,7 @@ impl Tracked {
                     kept: sizes.kept.max(prev.sizes.kept),
                     scratch: sizes.scratch,
                     largest: sizes.largest.max(prev.sizes.largest),
+                    max_buffer: sizes.max_buffer.max(prev.sizes.max_buffer),
                     ple: prev.sizes.ple.max(sizes.ple),
                     load_peak: 0,
                 },
@@ -658,6 +664,7 @@ struct Counter {
     held_weights: u64,
     /// Largest single weight slot across base and staged plans.
     held_largest: u64,
+    held_max_buffer: u64,
     /// Whether this runner has not yet finished loading its weights.
     loading: bool,
     /// GPU runners hold a state stage.
@@ -678,6 +685,8 @@ impl Counter {
             .max()
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
+        let max_buf = plan.buffers.iter().map(|&b| b as u64).max().unwrap_or(0);
+        self.held_max_buffer = self.held_max_buffer.max(max_buf);
         let delta = stage_plan_delta(base, plan);
         if delta > 0 {
             self.held_weights = self.held_weights.saturating_add(delta);
@@ -727,9 +736,12 @@ impl Counter {
         self.held_weights = self.held_weights.max(sizes.weights);
         sizes.weights = self.held_weights;
         sizes.scratch = self.scratch.values().flatten().sum();
-        if self.staged {
-            sizes.kept += crate::run::stage_bytes(plan) as u64;
-        }
+        let stage = if self.staged {
+            crate::run::stage_bytes(plan) as u64
+        } else {
+            0
+        };
+        sizes.kept += stage;
         let largest = plan
             .weights
             .iter()
@@ -744,6 +756,16 @@ impl Counter {
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
         sizes.largest = self.held_largest;
+        let max_buf = plan
+            .buffers
+            .iter()
+            .map(|&b| b as u64)
+            .chain(self.scratch.values().flatten().copied())
+            .chain([stage, sizes.largest])
+            .max()
+            .unwrap_or(0);
+        self.held_max_buffer = self.held_max_buffer.max(max_buf);
+        sizes.max_buffer = self.held_max_buffer;
         let load_copy = if self.loading { sizes.largest } else { 0 };
         self.tracked
             .lock()
@@ -826,6 +848,7 @@ impl Sizer {
             scratch: HashMap::new(),
             held_weights: 0,
             held_largest: 0,
+            held_max_buffer: 0,
             loading: true,
             staged: settings.gpu().is_some(),
         }));
