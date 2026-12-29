@@ -181,48 +181,38 @@ impl Context {
     }
 
     /// Allocate cacheable CMM memory for fast CPU reads.
-    fn alloc_with(
-        &self,
-        size: usize,
-        alloc_fn: runtime::MemAllocFn,
-        op: &str,
-    ) -> Result<u64, Error> {
-        let alloc_size = size.max(64);
-        let mut phy: u64 = 0;
-        let mut vir: *mut c_void = null_mut();
+    fn alloc_with(&self, size: usize, f: runtime::MemAllocFn, op: &str) -> Result<u64, Error> {
+        let sz = size.max(64);
+        let (mut phy, mut vir) = (0u64, null_mut());
+        let tag = CMM_TAG.as_ptr() as *const c_char;
         check(
-            unsafe {
-                alloc_fn(
-                    &mut phy,
-                    &mut vir,
-                    alloc_size as u64,
-                    CMM_ALIGN,
-                    CMM_TAG.as_ptr() as *const c_char,
-                )
-            },
+            unsafe { f(&mut phy, &mut vir, sz as u64, CMM_ALIGN, tag) },
             op,
         )?;
         if vir.is_null() {
             return Err(Error::Ax8860(format!("{op} returned null virtual address")));
         }
         let addr = vir as u64;
-        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs.insert(
-            addr,
-            CmmBlock {
-                phy_addr: phy,
-                size: alloc_size,
-            },
-        );
+        self.0
+            .allocs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                addr,
+                CmmBlock {
+                    phy_addr: phy,
+                    size: sz,
+                },
+            );
         Ok(addr)
     }
 
     pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
-        let alloc_fn =
+        let f =
             self.0.api.mem_alloc_cached.ok_or_else(|| {
                 Error::Ax8860("AX_SYS_MemAllocCached symbol unavailable".to_string())
             })?;
-        self.alloc_with(size, alloc_fn, "AX_SYS_MemAllocCached")
+        self.alloc_with(size, f, "AX_SYS_MemAllocCached")
     }
 
     fn cache_op(
@@ -330,20 +320,13 @@ impl Context {
     /// Execute a loaded `.axmodel` synchronously using CMM buffer virtual addresses.
     pub fn run_sync(&self, kernel: &Kernel, inputs: &[u64], outputs: &[u64]) -> Result<(), Error> {
         let model = &kernel.0;
-        if inputs.len() != model.inputs.len() {
-            return Err(Error::Ax8860(format!(
-                "input count mismatch: got {}, expected {}",
-                inputs.len(),
-                model.inputs.len()
-            )));
-        }
-        if outputs.len() != model.outputs.len() {
-            return Err(Error::Ax8860(format!(
-                "output count mismatch: got {}, expected {}",
-                outputs.len(),
-                model.outputs.len()
-            )));
-        }
+        let check_len = |kind: &str, got: usize, want: usize| -> Result<(), Error> {
+            (got == want).then_some(()).ok_or_else(|| {
+                Error::Ax8860(format!("{kind} count mismatch: got {got}, expected {want}"))
+            })
+        };
+        check_len("input", inputs.len(), model.inputs.len())?;
+        check_len("output", outputs.len(), model.outputs.len())?;
         let make_bufs = |ptrs: &[u64], specs: &[IoSpec]| -> Result<Vec<AxEngineIoBuffer>, Error> {
             let mut bufs = Vec::with_capacity(ptrs.len());
             for (&vir, spec) in ptrs.iter().zip(specs) {
@@ -406,46 +389,43 @@ impl Device for Context {
     }
 
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        if bytes.is_empty() {
-            return Ok(());
+        if !bytes.is_empty() {
+            self.resolve_span(ptr, bytes.len())?;
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
         }
-        self.resolve_span(ptr, bytes.len())?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
         Ok(())
     }
 
     fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        if bytes.is_empty() {
-            return Ok(());
+        if !bytes.is_empty() {
+            self.resolve_span(ptr, bytes.len())?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len())
+            };
         }
-        self.resolve_span(ptr, bytes.len())?;
-        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
         Ok(())
     }
 
     fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
-        if size == 0 {
-            return Ok(());
+        if size > 0 {
+            self.resolve_span(ptr, size)?;
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
         }
-        self.resolve_span(ptr, size)?;
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
         Ok(())
     }
 
     fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
-        if size == 0 || dst == src {
-            return Ok(());
+        if size > 0 && dst != src {
+            self.resolve_span(dst, size)?;
+            self.resolve_span(src, size)?;
+            unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size) };
         }
-        self.resolve_span(dst, size)?;
-        self.resolve_span(src, size)?;
-        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size) };
         Ok(())
     }
 
     fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
         let module = ax_tinyc::asm::parse(source).map_err(Error::Ax8860)?;
-        let bytes = ax_tinyc::asm::write_axmodel(&module).map_err(Error::Ax8860)?;
-        self.load_axmodel(&bytes)
+        self.load_axmodel(&ax_tinyc::asm::write_axmodel(&module).map_err(Error::Ax8860)?)
     }
 
     fn finish(&self) -> Result<Option<f64>, Error> {
@@ -459,18 +439,17 @@ pub(crate) fn split_launch_ptrs(
     n_in: usize,
     n_out: usize,
 ) -> Result<(Vec<u64>, Vec<u64>), Error> {
-    let mut ptrs: Vec<u64> = args
-        .bound()
-        .filter_map(|a| match a {
-            Bound::Pointer(p) => Some(p),
-            _ => None,
-        })
-        .collect();
+    let mut ptrs = Vec::new();
+    for a in args.bound() {
+        if let Bound::Pointer(p) = a {
+            ptrs.push(p);
+        }
+    }
     if ptrs.len() != n_in + n_out {
+        let want = n_in + n_out;
         return Err(Error::Ax8860(format!(
-            "launch pointer count mismatch: got {}, expected {}",
-            ptrs.len(),
-            n_in + n_out
+            "launch pointer count mismatch: got {}, expected {want}",
+            ptrs.len()
         )));
     }
     let outputs = ptrs.split_off(n_in);
