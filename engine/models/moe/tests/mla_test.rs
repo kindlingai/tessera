@@ -350,28 +350,10 @@ fn glm53_tp3_ragged() {
     use tessera_graph::{Parts, PathSeg, Placement, verify};
     use tessera_graph_passes::{MoeShard, shard_mode};
     use tessera_models_moe::mla::RotatedMoe;
-    let cfg = Config {
-        stack: Stack::sized([154_880, 6_144, 2, 64, 256, 2_048], 1, 64),
-        dense_layers: 1,
-        nope: 192,
-        rope: 64,
-        rope_theta: 1_000_000.0,
-        rope_scale: None,
-        q_latent: 2_048,
-        latent: 512,
-        dense_ffn: 12_288,
-        experts: 256,
-        top_k: 8,
-        groups: 1,
-        keep_groups: 1,
-        route_scale: 2.5,
-        index: None,
-        eps: 1e-5,
-        multimodal: false,
-        mrope: None,
-        tree_verify: false,
-        looped: None,
-    };
+    let mut cfg = Config::glm53(1, 64);
+    cfg.stack.layers = 2;
+    cfg.dense_layers = 1;
+    cfg.index = None;
     let g = stepper::<RotatedMoe>(&cfg);
     let parts = Parts::even(3);
     let trellis = |_: u32, shape: &[usize], axis: usize, count: usize| {
