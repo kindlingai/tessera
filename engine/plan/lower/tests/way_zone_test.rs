@@ -1,19 +1,18 @@
 //! Per-way zone fitness checks for mixed CPU/GPU rules.
 
-use common::{MockOp, f32t, made as mk_rule, mock, push_entry};
+use common::{MockOp, add_w, f32t, made as mk_rule, mock, push_entry};
 use tessera_graph::DimName::{Rows, Seqs};
 use tessera_graph::{
-    DType, Dim, Entry, EntryKind, Graph, Node, NodeId, Op, Output, Port, Role, Row, Stage,
-    TensorType, Weight,
+    DType, Dim, EntryKind, Graph, NodeId, Op, Output, Port, Role, Row, Stage, TensorType,
 };
 use tessera_lower::form::named;
 use tessera_lower::kernels::{Map, MapStage};
 use tessera_lower::{
-    ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Link, Load, Needs, Pins, Platform,
-    Source, T, Term, Tree, Uncovered, Unsupported, Wants, Zone, ZoneKind, lower,
+    ByBackend, Cluster, Device, Draft, Error, Kernel, Limits, Load, Needs, Pins, Platform, Source,
+    T, Term, Tree, Uncovered, Unsupported, Wants, ZoneKind, lower,
 };
 use tessera_sim::Tag;
-use tessera_testkit::graphs::push_node;
+use tessera_testkit::graphs::{push_input, push_node};
 
 mod common;
 
@@ -118,21 +117,9 @@ fn ranked_plans_one_zone() {
     check_zone0(&g, &plain);
     check_zone0(&g, &plain.ranked(vec![0, 1]));
     // Zero-latency host links still stay on zone 0.
-    let mut mixed = Cluster::one("gpu");
-    let host = mixed.add(Zone {
-        name: "host".into(),
-        kind: ZoneKind::Cpu,
-        parent: None,
-    });
-    for (from, to) in [(0, host), (host, 0)] {
-        mixed.links.push(Link {
-            from,
-            to,
-            latency: 0.0,
-            rate: 1e12,
-            tag: Tag::Assumed,
-        });
-    }
+    let mut mixed = Cluster::two("gpu", "host");
+    mixed.zones[1].kind = ZoneKind::Cpu;
+    mixed.relink(0.0, 1e12, Tag::Assumed);
     let mixed = dev_on(mixed, mk_rule("mixed_ways", propose_mixed));
     check_zone0(&g, &mixed.ranked(vec![0, 1]));
 }
@@ -152,8 +139,11 @@ fn deep_chain_stack() {
 }
 
 fn uncovered(stages: &[Stage], device: &Device) -> Box<Uncovered> {
-    let g = stage_chain(vec![Dim::bounded(Rows, 8)], stages);
-    match lower(&g, 0, &[(Rows, 4)], device) {
+    uncovered_in(&stage_chain(vec![Dim::bounded(Rows, 8)], stages), device)
+}
+
+fn uncovered_in(g: &Graph, device: &Device) -> Box<Uncovered> {
+    match lower(g, 0, &[(Rows, 4)], device) {
         Err(Error::Unsupported(Unsupported::Uncovered(u))) => u,
         other => panic!("expected Uncovered, got {other:?}"),
     }
@@ -189,15 +179,9 @@ fn uncovered_names_refusal() {
 
 #[test]
 fn uncovered_past_all_reduce() {
-    let mut g = stage_chain(
-        vec![Dim::bounded(Rows, 8)],
-        &[
-            Stage::Softmax,
-            Stage::AllReduce,
-            Stage::Center,
-            Stage::UnitSum,
-        ],
-    );
+    use Stage::{AllReduce, Center, Softmax, UnitSum};
+    let stages = [Softmax, AllReduce, Center, UnitSum];
+    let mut g = stage_chain(vec![Dim::bounded(Rows, 8)], &stages);
     g.nodes[2].numerics = Some(tessera_graph::Numerics::default());
     g = g.wired(DType::F32);
     let dev = Device::default()
@@ -205,12 +189,12 @@ fn uncovered_past_all_reduce() {
         .zoned(Cluster::mesh(2, ZoneKind::Gpu))
         .ranked(vec![0, 1])
         .adding(mk_rule("fused_center", propose_fused));
-    let u = match lower(&g, 0, &[(Rows, 4)], &dev) {
-        Err(Error::Unsupported(Unsupported::Uncovered(u))) => u,
-        other => panic!("expected Uncovered, got {other:?}"),
-    };
-    assert_eq!(u.term, Term::Stage(Stage::Softmax));
-    assert_eq!(u.under, Some(Term::Stage(Stage::UnitSum)));
+    let (u, soft, unit) = (
+        uncovered_in(&g, &dev),
+        Term::Stage(Softmax),
+        Term::Stage(UnitSum),
+    );
+    assert_eq!((u.term, u.under), (soft, Some(unit)));
 }
 
 #[test]
@@ -219,7 +203,7 @@ fn turned_weight_rank() {
     let dev = Device::default().pinned(Pins::all(rot));
     let parts = dev.division();
     for dims in [&[][..], &[128][..], &[2, 128, 128][..]] {
-        let g = weight_only(dims, Vec::new());
+        let g = weight_only(dims, "w");
         let err = Tree::upto(&g, 0, Wants::ALL, &[], &[], &dev.pins, dev.kept, &parts, 0)
             .err()
             .expect("non-2D rotated weight should fail");
@@ -327,40 +311,27 @@ fn masked_topk_f32() {
     };
     let push = |g: &mut Graph, op: Op, args, ty| {
         let numerics = op.reduces().then(Numerics::default);
-        g.nodes.push(Node {
-            op,
-            args,
-            ty,
-            numerics,
-        });
-        NodeId(g.nodes.len() as u32 - 1)
+        let id = push_node(g, op, args, ty);
+        g.nodes[id.0 as usize].numerics = numerics;
+        id
     };
     let row = |s: &[Stage]| Op::Row(Row(s.to_vec()));
     let tk = || Op::Select(Select::TopK { k: 4u64.into() });
     let add_in = |g: &mut Graph, role, ty: TensorType| {
-        let port = g.entries[0].inputs.len() as u32;
-        g.entries[0].inputs.push(Port {
-            role,
-            ty: ty.clone(),
-        });
-        push(g, Op::Input { entry: 0, port }, vec![], ty)
+        let mut ins = std::mem::take(&mut g.entries[0].inputs);
+        let id = push_input(g, &mut ins, ty, role);
+        g.entries[0].inputs = ins;
+        id
     };
     let add_out = |g: &mut Graph, role, node| g.entries[0].outputs.push(Output { role, node });
     let set_tk = |g: &mut Graph, x, ty| g.entries[0].outputs[0].node = push(g, tk(), vec![x], ty);
     let build = |c: bool, r: bool, t: bool, cols: u64| {
         let (mut g, ft) = (Graph::new(vec![Dim::bounded(Rows, 8)]), f2(cols));
-        g.entries.push(Entry {
-            kind: EntryKind::Step,
-            inputs: vec![],
-            outputs: vec![],
-        });
+        push_entry(&mut g, EntryKind::Step, &[], &[]);
         let mut a = vec![add_in(&mut g, Role::Tokens, ft.clone())];
         if c {
-            a.push(add_in(
-                &mut g,
-                Role::Positions,
-                TensorType::new([Rows], DType::U32),
-            ));
+            let pos = TensorType::new([Rows], DType::U32);
+            a.push(add_in(&mut g, Role::Positions, pos));
         }
         let mop = if c {
             row(&[Causal])
@@ -369,12 +340,8 @@ fn masked_topk_f32() {
         };
         let mut cur = push(&mut g, mop, a, ft.clone());
         if r {
-            cur = push(
-                &mut g,
-                Op::View(View::Reshape(ft.shape.clone())),
-                vec![cur],
-                ft.clone(),
-            );
+            let view = Op::View(View::Reshape(ft.shape.clone()));
+            cur = push(&mut g, view, vec![cur], ft.clone());
         }
         let (op, ot, role) = if t {
             (tk(), u2(4), Role::Keys)
@@ -491,23 +458,16 @@ fn masked_topk_f32() {
     bad.nodes[2].op = row(&[Softmax, Causal]);
     bad.nodes[2].numerics = Some(Numerics::default());
     let pm = Pins::default().activations(named("mxfp8").unwrap());
-    let err = upto(&bad, all, &pm, &one);
-    assert!(matches!(
-        err,
-        Err(Error::Unsupported(Align { form: "mxfp8", .. }))
-    ));
+    let err = upto(&bad, all, &pm, &one).err();
+    let ok = matches!(err, Some(Error::Unsupported(Align { form: "mxfp8", .. })));
+    assert!(ok, "{err:?}");
 }
 
 /// A graph whose step returns one weight of shape `dims`.
-fn weight_only(dims: &[u64], path: Vec<tessera_graph::PathSeg>) -> Graph {
+fn weight_only(dims: &[u64], name: &str) -> Graph {
     let s: Vec<_> = dims.iter().copied().map(Into::into).collect();
-    let ty = TensorType::new(s, DType::F32);
     let mut g = Graph::new(Vec::new());
-    g.weights.push(Weight {
-        path,
-        ty: ty.clone(),
-    });
-    let node = push_node(&mut g, Op::Weight(0), Vec::new(), ty);
+    let node = add_w(&mut g, name, TensorType::new(s, DType::F32));
     push_entry(&mut g, EntryKind::Step, &[], &[node]);
     g
 }
@@ -577,10 +537,7 @@ fn copy_cast_and_mxfp8() {
 /// Streaming follows a mixed weight's exact span, not its bound.
 #[test]
 fn mixed_span_streams() {
-    let g = weight_only(
-        &[32, 1024, 2048],
-        vec![tessera_graph::PathSeg::Field("w".into())],
-    );
+    let g = weight_only(&[32, 1024, 2048], "w");
     let mut pins = Pins::default().pin("w", named("trellis_mix_pmcgx").expect("mixed form"));
     std::sync::Arc::make_mut(&mut pins.mixed).insert("w".into(), vec![2; 32]);
     let dev = Device::guess(&tessera_lower::Settings::default())
@@ -595,11 +552,11 @@ fn mixed_span_streams() {
 /// TopK-only 1D bias add stays f32 under bf16.
 #[test]
 fn biased_topk_f32() {
-    use tessera_graph::{Act, Parts, PathSeg, Select, verify};
+    use tessera_graph::{Act, Parts, Select, verify};
     use tessera_lower::form::{BF16_FORM as BF, F32_FORM as F3};
     let f2 = |c: u64| f32t(vec![Rows.into(), c.into()]);
     let u2 = TensorType::new(vec![Rows.into(), 8u64.into()], DType::U32);
-    let mut g = weight_only(&[288], vec![PathSeg::Field("b".into())]);
+    let mut g = weight_only(&[288], "b");
     g.dims.push(Dim::bounded(Rows, 16));
     let (ty, role) = (f2(288), Role::Tokens);
     g.entries[0].inputs = vec![Port { role, ty }];
@@ -655,12 +612,7 @@ fn swa_ring_reuse() {
     ]);
     let qt = f32t(vec![Rows.into(), Heads.into(), HeadDim.into()]);
     let kvt = f32t(vec![Rows.into(), KvHeads.into(), HeadDim.into()]);
-    let kept = f32t(vec![
-        Seqs.into(),
-        Context.into(),
-        KvHeads.into(),
-        HeadDim.into(),
-    ]);
+    let kept = TensorType::new([Seqs, Context, KvHeads, HeadDim], DType::F32);
     let u = TensorType::new(vec![Rows.into()], DType::U32);
     let q = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], qt.clone());
     let kv = push_node(&mut g, Op::Input { entry: 0, port: 1 }, vec![], kvt.clone());
@@ -680,27 +632,16 @@ fn swa_ring_reuse() {
     for i in 0..40u32 {
         g.kept.push(kept.clone());
         let app = push_node(&mut g, Op::Append(i), vec![kv, sl, po], kept.clone());
-        cur = push_node(
-            &mut g,
-            Op::Attend(att.clone()),
-            vec![cur, app, app, sl, po],
-            qt.clone(),
-        );
+        let args = vec![cur, app, app, sl, po];
+        cur = push_node(&mut g, Op::Attend(att.clone()), args, qt.clone());
         g.nodes[cur.0 as usize].numerics = Some(tessera_graph::Numerics::default());
     }
-    push_entry(
-        &mut g,
-        EntryKind::Step,
-        &[
-            (Role::Tokens, &qt),
-            (Role::Tokens, &kvt),
-            (Role::Slots, &u),
-            (Role::Positions, &u),
-        ],
-        &[cur],
-    );
+    let mut ins = vec![(Role::Tokens, &qt), (Role::Tokens, &kvt)];
+    ins.extend([(Role::Slots, &u), (Role::Positions, &u)]);
+    push_entry(&mut g, EntryKind::Step, &ins, &[cur]);
     verify(&g).unwrap();
-    for gpu in [false, true] {
+    let gpu = Device::guess(&tessera_lower::Settings::default()).on(gb10_platform());
+    for base in [Device::default(), gpu] {
         for (slack, rows, rc, want) in [
             (None, 128u64, 24_576u64, (0usize, 0usize, 0usize)),
             (None, 2048, 2048, (0, 0, 0)),
@@ -708,12 +649,7 @@ fn swa_ring_reuse() {
             (Some(64u64), 2048, 2048, (40, 0, 1)),
             (Some(64), 24_576, 24_576, (40, 0, 1)),
         ] {
-            let mut dev = if gpu {
-                Device::guess(&tessera_lower::Settings::default()).on(gb10_platform())
-            } else {
-                Device::default()
-            }
-            .adding(mk_rule("mock_swa_attn", propose_swa));
+            let mut dev = base.clone().adding(mk_rule("mock_swa_attn", propose_swa));
             let mut k = Knobs::default();
             k.set("kv:ring_chunk", rc).unwrap();
             if let Some(s) = slack {

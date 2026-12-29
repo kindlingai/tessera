@@ -77,19 +77,7 @@ fn same_source(k: &Same) -> Source {
 }
 
 fn step_of<K: Kernel + 'static>(k: K, len: usize) -> Step {
-    Step {
-        kernel: KernelRef::new(k),
-        rule: "r",
-        site: None,
-        reads: Vec::new(),
-        write: Slot::floats(0, len),
-        also: Vec::new(),
-        covers: Vec::new(),
-        zone: 0,
-        lane: 0,
-        table: None,
-        index_table: None,
-    }
+    Step::new(KernelRef::new(k), "r", Vec::new(), Slot::floats(0, len))
 }
 
 #[test]
@@ -129,31 +117,18 @@ fn timings_prefer_source() {
     assert!((dev.seconds_in(0, &b, 16, true) - 40e-3).abs() < 1e-9);
 }
 
-struct CountingMade {
-    calls: Arc<AtomicUsize>,
-    loads: Option<Arc<AtomicUsize>>,
-    key: Option<u64>,
-    scale: bool,
-}
+type Count = Arc<AtomicUsize>;
 
-fn counting(
-    calls: &Arc<AtomicUsize>,
-    loads: Option<&Arc<AtomicUsize>>,
-    key: Option<u64>,
-    scale: bool,
-) -> CountingMade {
-    let (calls, loads) = (Arc::clone(calls), loads.map(Arc::clone));
-    CountingMade {
-        calls,
-        loads,
-        key,
-        scale,
-    }
+/// Source calls, load calls, load key and scale.
+struct CountingMade(Count, Option<Count>, Option<u64>, bool);
+
+fn counting(calls: &Count, loads: Option<&Count>, key: Option<u64>, scale: bool) -> CountingMade {
+    CountingMade(Arc::clone(calls), loads.map(Arc::clone), key, scale)
 }
 
 impl std::fmt::Debug for CountingMade {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "counting_made {} {}", self.scale, self.loads.is_some())
+        write!(f, "counting_made {} {}", self.3, self.1.is_some())
     }
 }
 
@@ -162,16 +137,15 @@ impl Kernel for CountingMade {
         "counting_made"
     }
     fn source(&self) -> Source {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        scaled_map(self.scale).source()
+        self.0.fetch_add(1, Ordering::Relaxed);
+        scaled_map(self.3).source()
     }
     fn load(&self, len: usize) -> Option<tessera_lower::Load> {
-        let loads = self.loads.as_ref()?;
-        loads.fetch_add(1, Ordering::Relaxed);
-        scaled_map(self.scale).load(len)
+        self.1.as_ref()?.fetch_add(1, Ordering::Relaxed);
+        scaled_map(self.3).load(len)
     }
     fn load_key(&self) -> Option<u64> {
-        self.key
+        self.2
     }
     fn launches(&self, _: &Step) -> Vec<Launch> {
         Vec::new()
@@ -194,10 +168,8 @@ fn unmeasured_skips_source() {
     let id = step.kernel.identity();
     let seen = calls.load(Ordering::Relaxed);
     for _ in 0..100 {
-        assert_eq!(
-            (step.kernel.identity(), step.kernel.entry()),
-            (id.clone(), id.0.clone())
-        );
+        let ids = (step.kernel.identity(), step.kernel.entry());
+        assert_eq!(ids, (id.clone(), id.0.clone()));
         assert!(dev.step_seconds(&plan, &step).unwrap().0 > 0.0);
     }
     assert_eq!(calls.load(Ordering::Relaxed), seen);
@@ -217,25 +189,20 @@ fn gb10_device() -> Device {
 #[test]
 fn unmeasured_caches_chip_model() {
     let dev = gb10_device();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let loads = Arc::new(AtomicUsize::new(0));
+    let (calls, loads) = (Arc::default(), Arc::default());
     let k = counting(&calls, Some(&loads), Some(1), false);
     let first = dev.seconds(&k, 256);
     assert!(first > 0.0);
     for _ in 0..100 {
         assert_eq!(dev.seconds(&k, 256), first);
     }
-    assert_eq!(
-        (calls.load(Ordering::Relaxed), loads.load(Ordering::Relaxed)),
-        (0, 1)
-    );
+    let got = [&calls, &loads].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(got, [0, 1]);
     // Distinct load keys never alias on the same device.
-    let other_loads = Arc::new(AtomicUsize::new(0));
+    let other_loads = Arc::default();
     let other = counting(&calls, Some(&other_loads), Some(2), true);
-    assert_eq!(
-        dev.seconds(&other, 16_777_216),
-        gb10_device().seconds(&other, 16_777_216)
-    );
+    let fresh = gb10_device().seconds(&other, 16_777_216);
+    assert_eq!(dev.seconds(&other, 16_777_216), fresh);
     assert_eq!(other_loads.load(Ordering::Relaxed), 2);
 }
 
@@ -465,10 +432,7 @@ fn timed_fast_skips_sizes() {
     )]
     struct CntSz(Arc<AtomicUsize>);
     let (calls, mut dev) = (Arc::new(AtomicUsize::new(0)), Device::default());
-    let (k, st) = (
-        CntSz(Arc::clone(&calls)),
-        step_of(CntSz(Arc::clone(&calls)), 16),
-    );
+    let (k, st) = (CntSz(Arc::clone(&calls)), step_of(CntSz(calls.clone()), 16));
     dev.fit([(&st, 1e-3)]);
     calls.store(0, Ordering::Relaxed);
     (0..8).for_each(|_| assert!((dev.seconds(&k, 16) - 1e-3).abs() < 1e-9));

@@ -2,7 +2,8 @@
 #![allow(dead_code)]
 
 use tessera_graph::{
-    DType, DimExpr, Entry, EntryKind, Graph, NodeId, Output, Port, Role, TensorType,
+    DType, DimExpr, Entry, EntryKind, Graph, NodeId, Op, Output, PathSeg, Port, Role, TensorType,
+    Weight,
 };
 use tessera_lower::rule::ProposeFn;
 use tessera_lower::{ByBackend, Draft, Kernel, Needs, Rule, Source, T, Tree};
@@ -29,6 +30,16 @@ pub fn push_entry(g: &mut Graph, kind: EntryKind, ins: &[(Role, &TensorType)], o
         inputs,
         outputs,
     });
+}
+
+/// Pushes weight `name` of type `ty` and its node.
+pub fn add_w(g: &mut Graph, name: &str, ty: TensorType) -> NodeId {
+    let idx = g.weights.len() as u32;
+    g.weights.push(Weight {
+        path: vec![PathSeg::Field(name.into())],
+        ty: ty.clone(),
+    });
+    tessera_testkit::graphs::push_node(g, Op::Weight(idx), vec![], ty)
 }
 
 /// A rule made at run time by a test.
