@@ -14,7 +14,8 @@ use tessera_engine::progress::{Event, Open, Progress, State};
 use tessera_engine::testing::{float_weights, host_settings, set_budget};
 use tessera_engine::{Backend, Compute, DType, Dtype, Engine, Pick as DevicePick, Pins, Recipe};
 use tessera_engine::{Error, Memory, Norm, Settings, Site, mla};
-use tessera_models::{decoder::{Config, stepper}, shared::Swiglu};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
 /// A recipe with `pins`.
 fn pinned(pins: Pins) -> Recipe {
     Recipe {

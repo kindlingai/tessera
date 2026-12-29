@@ -1,10 +1,10 @@
 use crate::ranks::{Links, Ranks};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
-use tessera_engine::{decoder::stepper, form::BF16_FORM, shared::Swiglu};
 use tessera_engine::progress::{Event, Progress, Report, State};
 use tessera_engine::testing::{float_weights, host_settings, row};
 use tessera_engine::{Asks, DType, Engine, Graph, Norm, Pins, Place, Recipe, Settings, Tag};
+use tessera_engine::{decoder::stepper, form::BF16_FORM, shared::Swiglu};
 use tessera_models::decoder;
 use tessera_testkit::{tcp_bind, tcp_pair};
 /// A faux-weight engine as one of `ranks`.
@@ -246,12 +246,12 @@ fn mentat_flags() {
 #[test]
 fn control_kept_with_arx() {
     use crate::ranks::{ControlMode, SharedControl, control_mode};
+    use ControlMode::{ControlFabric, FullFabric, HostOnly};
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use tessera_engine::comm::{
         Blocking, CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Memory, Transport,
         exchange_regions,
     };
-    use ControlMode::{ControlFabric, FullFabric, HostOnly};
     assert!(control_mode(false, false) == HostOnly && control_mode(true, false) == HostOnly);
     assert!(control_mode(false, true) == FullFabric && control_mode(true, true) == ControlFabric);
     let w = Duration::from_secs(10);
@@ -305,21 +305,14 @@ fn syncs_memory_checks_config() {
     assert_eq!(unbound[0].fabric_kind(), None);
     run_sync(unbound);
     // Any manual flag mismatch fails fast, naming the differing field.
-    let run_pair = |o0: Options, o1: Options| {
-        let own = [o0, o1];
-        let [e0, e1] = both(pair(), |i, r| check_config(&mut joined(&r, &s), &own[i]));
-        (e0, e1)
-    };
-    assert!(matches!(run_pair(base(), base()), (Ok(()), Ok(()))));
+    let run_pair = |o: [Options; 2]| both(pair(), |i, r| check_config(&mut joined(&r, &s), &o[i]));
+    assert!(matches!(run_pair([base(), base()]), [Ok(()), Ok(())]));
     // PeerLink keeps default KV and folds opt-in clamps.
     let cfg = RankConfig::from_options(&base());
-    let opt = RankConfig {
-        clamp_kv: true,
-        ..cfg.clone()
-    };
-    let meet = |p: &mut Ranks, m: Option<(&RankConfig, Option<usize>)>| {
-        p.meet_peers(&Default::default()).unwrap().unwrap().exchange_kv(m)
-    };
+    let (mut opt, knobs) = (cfg.clone(), Default::default());
+    opt.clamp_kv = true;
+    type Mine<'a> = Option<(&'a RankConfig, Option<usize>)>;
+    let meet = |p: &mut Ranks, m: Mine| p.meet_peers(&knobs).unwrap().unwrap().exchange_kv(m);
     let ex = |m0, m1| {
         let [mut p0, mut p1] = pair();
         std::thread::scope(|sc| {
@@ -334,10 +327,8 @@ fn syncs_memory_checks_config() {
     ] {
         assert_eq!(ex(Some((c, None)), Some((c, theirs))), (Ok(want), Ok(want)));
     }
-    let big = RankConfig {
-        kv_cache_tokens: Some(4_046_848),
-        ..cfg.clone()
-    };
+    let mut big = cfg.clone();
+    big.kv_cache_tokens = Some(4_046_848);
     for (mine, theirs, want) in [
         (&cfg, None, "rank 1"),
         (&cfg, Some((&big, None)), "kv_cache_tokens"),
@@ -362,8 +353,7 @@ fn syncs_memory_checks_config() {
     ] {
         let mut o1 = base();
         mutate(&mut o1);
-        let (e0, e1) = run_pair(base(), o1);
-        for err in [e0, e1] {
+        for err in run_pair([base(), o1]) {
             assert!(err.unwrap_err().contains(field), "{field}");
         }
     }

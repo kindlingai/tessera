@@ -2,11 +2,15 @@ use super::draft::drive_tuned;
 use super::generate::step_serve;
 use super::intake::{Arrival, Feed};
 use super::priority::{Gates, Prioritized, Priority};
-use std::{sync::{Arc, atomic::Ordering::Acquire, mpsc}, thread, time::Duration};
+use std::sync::{Arc, atomic::Ordering::Acquire, mpsc};
+use std::thread;
+use std::time::Duration;
 use tessera_engine::testing::{float_weights, host_settings, open_engine, open_target};
 use tessera_engine::{Batch, BatchMtp, Fair, LiveBatch, MtpDrafter, Norm, Recipe, qwen35 as q};
-use tessera_models::{decoder::{Config, stepper}, shared::Swiglu};
-use tessera_tasks::{Error, Job, api::{AsrStream, StreamAsr, StreamAsrConfig, StreamAsrInfo}};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
+use tessera_tasks::api::{AsrStream, StreamAsr, StreamAsrConfig, StreamAsrInfo};
+use tessera_tasks::{Error, Job};
 use tessera_testkit::{Noise, weights};
 fn send_cmd(
     tx: &mpsc::Sender<Job>,

@@ -1,3 +1,4 @@
+use crate::loading_test::INFO;
 use crate::ranks::Ranks;
 use crate::start::{Options, panic_message, spawn_worker, worker_name};
 use crate::task::{Load, SamplingSource, ready_line};
@@ -5,8 +6,8 @@ use serde_json::json;
 use std::sync::{Arc, OnceLock, mpsc};
 use tessera_bundle::Overrides;
 use tessera_engine::progress::{Open, Progress, Unit};
-use tessera_routes::{Fault, mocks::{MockTokens, models_call, served}};
-use crate::loading_test::INFO;
+use tessera_routes::Fault;
+use tessera_routes::mocks::{MockTokens, models_call, served};
 use tessera_tasks::api::SamplingDefaults;
 #[test]
 fn health_boot_phases() {
@@ -25,10 +26,7 @@ fn health_boot_phases() {
     assert_eq!(counts, [&json!(1), &json!(2)]);
     bucket.finish();
     warm.finish();
-    let options = Options {
-        name: Some("m".into()),
-        ..Options::default()
-    };
+    let options = Options::default();
     let mut load = Load::new(&options, INFO, &slot, outer, None, &models.turns);
     load.sampling.temperature = Some(0.5);
     load.fill(Arc::new(MockTokens), |_| {});
@@ -104,7 +102,8 @@ fn loading_flags() {
     for (raw, want) in [("256M", 256 << 20), ("1G", 1 << 30), ("1024", 1024)] {
         assert!(o.flag("--max-body", raw.into()).is_some() && o.max_body == Some(want));
     }
-    assert!(["0", "bogus"].iter().all(|v| o.flag("--max-body", v.to_string()).is_none()));
+    assert!(o.flag("--max-body", "0".into()).is_none());
+    assert!(o.flag("--max-body", "bogus".into()).is_none());
     let custom = crate::start::http_limits(&o);
     let custom = ["/v1/chat/completions", "/v1/diarize"].map(|p| custom.body_limit(p));
     assert_eq!(custom, [1024, 1024]);
@@ -154,7 +153,8 @@ fn health_progress_during_prepare() {
     conn.read_to_string(&mut raw).unwrap();
     release.send(()).unwrap();
     let stopped = handle.join().unwrap().unwrap_err();
-    assert!(stopped == "stop after prepare test" && raw.starts_with("HTTP/1.1 503"), "{raw}");
+    assert_eq!(stopped, "stop after prepare test");
+    assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
     let body: serde_json::Value =
         serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).expect("valid json");
     let steps = body["progress"].as_array().unwrap();

@@ -1,12 +1,14 @@
 use super::*;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
-use tessera_engine::{decoder::{Config, stepper}, testing as te};
 use tessera_engine::{Engine, KnobEntry, KnobTable, Knobs, Norm, Recipe, Target};
+use tessera_engine::decoder::{Config, stepper};
+use tessera_engine::testing as te;
 /// The entry of `kernel` called `name` in `all`.
 fn entry<'a>(all: &'a Value, kernel: &str, name: &str) -> &'a Value {
     let mut all = all.as_array().unwrap().iter();
-    all.find(|v| v["kernel"] == kernel && v["name"] == name).unwrap()
+    let found = all.find(|v| v["kernel"] == kernel && v["name"] == name);
+    found.unwrap()
 }
 #[test]
 fn tune_helpers() {

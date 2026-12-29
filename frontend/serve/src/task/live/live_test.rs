@@ -19,7 +19,8 @@ fn live_flags() {
     let asr = |s: &str| live(&format!("--asr a {s}"));
     let mut o = asr("--tts t --tts-slots 2");
     assert!(o.live() && refuse(&o).is_ok() && pick(&o).unwrap().task == "live");
-    assert!(["--tts-slots", "--asr-batch"].iter().all(|f| o.flag(f, "0".into()).is_none()));
+    assert!(o.flag("--tts-slots", "0".into()).is_none());
+    assert!(o.flag("--asr-batch", "0".into()).is_none());
     assert!(refuse(&live("")).unwrap_err().contains("--asr"));
     for (args, want) in [
         ("--tune", "--tune"),

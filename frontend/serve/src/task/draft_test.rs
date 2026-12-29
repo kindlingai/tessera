@@ -1,13 +1,13 @@
 use super::draft::{SpecRun, retune_step, serve_tuned, settle};
 use super::intake::{Arrival, Feed, Waker};
 use super::tune::{Asked, ReloadMode, Tuner};
+use crate::{ranks::Ranks, start::Options};
 use std::sync::{Arc, mpsc, mpsc::Sender};
 use tessera_engine::{Engine, Error, Event, Norm, Recipe, Request, Settings, Sink, SpecStats};
 use tessera_engine::{PathSeg, Pins, form, testing::host_settings, turns::Turns};
 use tessera_engine::{metrics::WAITING, progress::Progress, progress::Unit};
 use tessera_models::{decoder::Config, decoder::stepper, shared::Swiglu};
 use tessera_tasks::{Job, api::Tune};
-use crate::{ranks::Ranks, start::Options};
 #[test]
 fn draft_waiting_metrics() {
     struct Spy(Vec<u64>, Option<mpsc::Sender<Job>>, usize, Option<Error>);

@@ -4,15 +4,19 @@ use crate::task::draft::{SpecBatch, drive_batch, drive_tuned};
 use crate::task::intake::{Arrival, Feed};
 use crate::task::tune::{ReloadMode, Served, Tuner};
 use serde_json::{Value, json};
-use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use tessera_engine::progress::{Open, Progress, Unit};
 use tessera_engine::settings::FAST_MAX_ROWS;
 use tessera_engine::testing::{host_settings, open_engine};
 use tessera_engine::turns::Turns;
 use tessera_engine::{Batch, Engine, Error, Fair, Graph, Norm, Recipe, Request, Sink};
-use tessera_models::{decoder::{Config, stepper}, shared::Swiglu};
-use tessera_routes::{Slot, mocks::{MockGenerator, RULES, json, loaded}};
-use tessera_tasks::{Generate, Job, Steer, api::{Info, Params}};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::shared::Swiglu;
+use tessera_routes::Slot;
+use tessera_routes::mocks::{MockGenerator, RULES, json, loaded};
+use tessera_tasks::api::{Info, Params};
+use tessera_tasks::{Generate, Job, Steer};
 use tessera_testkit::{Noise, weights};
 use tessera_tokenize::hf::Hf;
 fn auth_status(method: &str, path: &str, hdr: Option<(&str, &str)>) -> Option<u16> {
@@ -123,9 +127,10 @@ impl SpecBatch for Plain<'_> {
 }
 /// A generator over 32 one-word tokens.
 fn words() -> Generate {
-    let vocab = (0..32).map(|i| format!("\"w{i}\": {i}")).collect::<Vec<_>>().join(", ");
+    let vocab: Vec<String> = (0..32).map(|i| format!("\"w{i}\": {i}")).collect();
     let file = format!(
-        r#"{{"model": {{"type": "WordLevel", "vocab": {{{vocab}}}, "unk_token": "w0"}}}}"#
+        r#"{{"model": {{"type": "WordLevel", "vocab": {{{}}}, "unk_token": "w0"}}}}"#,
+        vocab.join(", ")
     );
     Generate {
         tokenizer: Hf::from_json(file.as_bytes()).unwrap(),

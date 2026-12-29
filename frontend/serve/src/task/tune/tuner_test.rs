@@ -4,10 +4,13 @@ use crate::lower::{Lowers, Phase, Rows, merge_recipe};
 use crate::task::intake::Waker;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use tessera_engine::{testing::host_settings, turns::Turns};
 use tessera_engine::{Drafter, Engine, Graph, Norm, Probe, Recipe};
-use tessera_models::{decoder::{Config, stepper}, dflash, shared::Swiglu};
-use tessera_routes::{Slot, mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token}};
+use tessera_engine::{testing::host_settings, turns::Turns};
+use tessera_models::decoder::{Config, stepper};
+use tessera_models::dflash;
+use tessera_models::shared::Swiglu;
+use tessera_routes::Slot;
+use tessera_routes::mocks::{MockGenerator, MockTokens, RULES, done, json, loaded_as, token};
 use tessera_tasks::api::{Generator, Params, Sink, Tune};
 /// Host toy engine, graph, and a recipe barring `k`.
 fn toy() -> (Engine, Graph, Recipe) {
