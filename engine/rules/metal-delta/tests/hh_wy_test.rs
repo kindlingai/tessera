@@ -36,14 +36,14 @@ fn err_metrics(got: &[f32], want: &[f32]) -> (f32, f32, f32) {
     (max_abs, rel_l2, cos)
 }
 
-/// An M5 with 80 units, with Metal 4 tensor ops when `tx`.
+/// An 80-unit M5. `tx` enables Metal 4 tensor ops.
 fn m5(tx: bool) -> Platform {
     let mut p = apple("applegpu_g17d", "M5", 80, 1228e9);
     (p.limits.msl_bfloat, p.limits.tensor_ops) = (true, tx);
     p
 }
 
-/// Identity queries on two slots. Each other float input is zero.
+/// Identity queries on two slots. Other floats are zero.
 fn probe_io(kh: usize, dk: usize, zeros: [Vec<usize>; 4], bf: bool) -> ([Tensor; 7], [Tensor; 7]) {
     let n = 2 * dk;
     let mut qv = vec![0.0f32; n * kh * dk];
@@ -305,7 +305,7 @@ fn kda_inputs(
 
 type PlanCase<'a> = (&'a Graph, u64, bool, u64, &'a str, &'a str, &'a str);
 
-/// Checks the kernel and the last step's entry of each case on `dev`.
+/// Checks the kernel and last entry of each case.
 fn check_plan_cases(dev: &Device, cases: &[PlanCase<'_>]) {
     for &(gr, sq, bf, r, k, wn, we) in cases {
         let p = lower(gr, 0, &[(Seqs, sq), (Rows, r)], &dev_with(dev, bf, k)).unwrap();

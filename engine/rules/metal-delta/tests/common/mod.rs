@@ -32,7 +32,7 @@ fn id_port(role: Role) -> Port {
     }
 }
 
-/// `dev` with BF16 pins when `bf`, and with `knob` when it is not empty.
+/// `dev` with BF16 pins if `bf`, and `knob` if set.
 pub fn dev_with(dev: &Device, bf: bool, knob: &str) -> Device {
     let mut d = dev.clone();
     if bf {
@@ -51,7 +51,7 @@ pub fn bf_graph(g: &Graph, bf: bool) -> Graph {
     if bf { retyped(g, DType::Bf16, DType::Bf16) } else { g }
 }
 
-/// The device tensor of `xs` and its f32 round trip. BF16 when `bf`.
+/// The device tensor and its f32 round trip.
 pub fn pack_pair(sh: Vec<usize>, xs: Vec<f32>, bf: bool) -> (Tensor, Tensor) {
     let pk = bf.then(|| BF16_FORM.pack(&xs));
     let rt = Tensor::f32(
