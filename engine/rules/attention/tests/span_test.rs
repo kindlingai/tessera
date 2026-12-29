@@ -99,14 +99,8 @@ fn fused_sconv_matches() {
     let mut draws = Noise(41);
     let settings = host();
     let rocm_dev = dev("rocm", "gfx1151", 0, 0.0);
-    for (dynamic, post, rule) in [
-        (false, 1, "conv"),
-        (true, 1, "conv"),
-        (false, 2, "conv"),
-        (false, 1, RULE),
-        (true, 1, RULE),
-        (false, 2, RULE),
-    ] {
+    let posts = [(false, 1), (true, 1), (false, 2)];
+    for (rule, (dynamic, post)) in ["conv", RULE].into_iter().flat_map(|r| posts.map(|p| (r, p))) {
         let g = graph(4, 1, dynamic, post);
         let rows = if rule == RULE { 64 } else { 8 };
         let rocm_plan = lower(&g, 0, &sizes(rows), &rocm_dev).unwrap();
@@ -302,10 +296,7 @@ fn cuda_conv_parity() {
 fn cuda_conv_commit_sentinel() {
     let dev = cuda_dev("sm_120");
     let g = conv_graph(64, 512, 4, 1, false, 0, false);
-    for (rows, want_name, peek_launches) in [
-        (32u64, "conv_rows_cuda", 1usize),
-        (128, "conv_span_cuda", 1),
-    ] {
+    for (rows, want_name) in [(32u64, "conv_rows_cuda"), (128, "conv_span_cuda")] {
         let peek_sizes = [(Seqs, 4), (Rows, rows), (PEEK, 1)];
         let plan = lower(&g, 0, &peek_sizes, &dev).unwrap();
         assert_eq!(plan.promotes, 0);
@@ -315,7 +306,7 @@ fn cuda_conv_commit_sentinel() {
             .find(|s| s.kernel.name() == want_name)
             .expect("peek cuda conv");
         assert!(peek_step.kernel.no_spare());
-        assert_eq!(peek_step.kernel.launches(peek_step).len(), peek_launches);
+        assert_eq!(peek_step.kernel.launches(peek_step).len(), 1);
         let cmt_steps = &plan.steps[plan.commit()];
         let cmt_step = cmt_steps
             .iter()
@@ -583,14 +574,10 @@ fn cuda_conv_legacy_override() {
     for kind in ["span", "rows"] {
         for form in ["f32", "bf16"] {
             for dyn_s in ["s", "d"] {
-                let legacy = format!("cuda_conv_{kind}_{form}_{dyn_s}");
-                std::fs::write(dir.join(format!("{legacy}.cu")), "INVALID LEGACY OVERRIDE;")
-                    .unwrap();
-                std::fs::write(
-                    dir.join(format!("{legacy}.launch.toml")),
-                    "block = [128, 1, 1]\n",
-                )
-                .unwrap();
+                let legacy = dir.join(format!("cuda_conv_{kind}_{form}_{dyn_s}"));
+                let launch = "block = [128, 1, 1]\n";
+                std::fs::write(legacy.with_extension("cu"), "INVALID LEGACY OVERRIDE;").unwrap();
+                std::fs::write(legacy.with_extension("launch.toml"), launch).unwrap();
             }
         }
     }

@@ -95,17 +95,6 @@ fn ragged(mask: Mask, heads: u64, kv_heads: u64, width: u64) -> Graph {
     ragged_kept([4, 128, 256], mask, [heads, kv_heads, width], false)
 }
 
-/// Largest gap between the interpreter and rule `name`.
-fn gap(g: &Graph, inputs: &[Tensor], name: &str, settings: &Settings) -> f32 {
-    let sizes = [(Seqs, 2), (Rows, 3), (Context, 5)];
-    let want = run(g, &[], 0, inputs).unwrap();
-    let device = Device::guess(settings).favoring(name);
-    let mut runner = open(lower(g, 0, &sizes, &device).unwrap(), settings).unwrap();
-    let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
-    let got = runner.run(&feeds).unwrap().remove(0);
-    max_abs_diff(got.floats().unwrap(), want[0].floats().unwrap())
-}
-
 #[test]
 fn gpu_rules_match() {
     let dims = [
@@ -124,13 +113,17 @@ fn gpu_rules_match() {
         .iter()
         .map(|p| fill(&g, &p.ty, &sizes, &mut noise).unwrap())
         .collect();
+    let want = run(&g, &[], 0, &inputs).unwrap();
+    let feeds: Vec<View> = inputs.iter().map(Tensor::view).collect();
     // The CPU rules need a CPU zone.
     let gpu =
         |m: &str| m.starts_with("tessera_attention::") && !m.starts_with("tessera_attention::cpu");
     for rule in rules().into_iter().filter(|r| gpu(r.module)) {
         for settings in runs() {
-            let off = gap(&g, &inputs, rule.name, &settings);
-            assert!(off < 1e-4, "{} is off by {off:e}", rule.name);
+            let device = Device::guess(&settings).favoring(rule.name);
+            let mut runner = open(lower(&g, 0, &sizes, &device).unwrap(), &settings).unwrap();
+            let got = runner.run(&feeds).unwrap().remove(0);
+            close(&got, &want[0], 1e-4, rule.name);
         }
     }
 }
@@ -157,7 +150,7 @@ fn delta_matches_interp() {
     };
     for settings in runs().into_iter().chain([native]) {
         let device = Device::guess(&settings);
-        let inputs = delta_inputs(50, &mut draws);
+        let inputs = delta_feeds(&[2, 50], DELTA, &mut draws);
         let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 2), (Context, 50)], &device).unwrap();
         let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
@@ -171,7 +164,7 @@ fn delta_matches_interp() {
         // One 64-row plan. A cache launch binds the bucket.
         let mut plans = Cache::default();
         for len in [50, 33] {
-            let inputs = delta_inputs(len, &mut draws);
+            let inputs = delta_feeds(&[2, len], DELTA, &mut draws);
             let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
             let sizes = [(Seqs, 2), (Context, len as u64)];
             let (plan, bound) = plans.upto(&g, 0, &sizes, &[Context], &device).unwrap();
@@ -198,10 +191,8 @@ fn delta_matches_interp() {
     }
 }
 
-/// Two sequences of `len` rows over six value heads.
-fn delta_inputs(len: usize, draws: &mut Noise) -> Vec<Tensor> {
-    delta_feeds(&[2, len], [&[2, 16], &[48], &[6], &[6]], draws)
-}
+/// Delta feed shapes: two key heads and six value heads.
+const DELTA: [&[usize]; 4] = [&[2, 16], &[48], &[6], &[6]];
 
 /// `t`, `[seqs, len, ..]`, cut or zero filled to `rows`.
 fn padded(t: &Tensor, rows: usize) -> Tensor {

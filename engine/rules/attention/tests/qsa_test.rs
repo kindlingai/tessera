@@ -100,11 +100,10 @@ fn mrope_coords(seqs: usize, ctx: usize, diagonal: bool) -> Tensor {
 }
 
 fn weights(g: &Graph, sizes: &[(DimName, u64)], noise: &mut Noise) -> Vec<Tensor> {
-    let fills = g
-        .weights
+    g.weights
         .iter()
-        .map(|w| fill(g, &w.ty, sizes, noise).unwrap());
-    fills.collect()
+        .map(|w| fill(g, &w.ty, sizes, noise).unwrap())
+        .collect()
 }
 
 fn sample_inputs(g: &Graph, sizes: &[(DimName, u64)], seed: u64) -> (Vec<Tensor>, Vec<Tensor>) {
@@ -125,22 +124,13 @@ fn slice_rows(t: &Tensor, ctx: usize, pairs: &[(usize, usize)]) -> Tensor {
     let width: usize = t.shape[2..].iter().product();
     let mut shape = vec![pairs.len()];
     shape.extend_from_slice(&t.shape[2..]);
+    let at = pairs.iter().flat_map(|&(s, p)| (s * ctx + p) * width..(s * ctx + p + 1) * width);
     if t.dtype() == DType::U32 {
         let src = t.indices().unwrap();
-        let mut data = Vec::with_capacity(pairs.len() * width);
-        for &(s, p) in pairs {
-            for c in 0..width {
-                data.push(src[(s * ctx + p) * width + c] as u32);
-            }
-        }
-        return Tensor::u32(shape, data);
+        return Tensor::u32(shape, at.map(|i| src[i] as u32).collect());
     }
     let src = t.floats().unwrap();
-    let mut data = Vec::with_capacity(pairs.len() * width);
-    for &(s, p) in pairs {
-        data.extend_from_slice(&src[(s * ctx + p) * width..][..width]);
-    }
-    Tensor::f32(shape, data)
+    Tensor::f32(shape, at.map(|i| src[i]).collect())
 }
 
 fn step_feeds(ins: &[Tensor], ctx: usize, chunk: &[(usize, usize)]) -> Vec<Tensor> {
