@@ -124,7 +124,9 @@ fn slice_rows(t: &Tensor, ctx: usize, pairs: &[(usize, usize)]) -> Tensor {
     let width: usize = t.shape[2..].iter().product();
     let mut shape = vec![pairs.len()];
     shape.extend_from_slice(&t.shape[2..]);
-    let at = pairs.iter().flat_map(|&(s, p)| (s * ctx + p) * width..(s * ctx + p + 1) * width);
+    let at = pairs
+        .iter()
+        .flat_map(|&(s, p)| (s * ctx + p) * width..(s * ctx + p + 1) * width);
     if t.dtype() == DType::U32 {
         let src = t.indices().unwrap();
         return Tensor::u32(shape, at.map(|i| src[i] as u32).collect());

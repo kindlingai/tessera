@@ -100,7 +100,8 @@ fn fused_sconv_matches() {
     let settings = host();
     let rocm_dev = dev("rocm", "gfx1151", 0, 0.0);
     let posts = [(false, 1), (true, 1), (false, 2)];
-    for (rule, (dynamic, post)) in ["conv", RULE].into_iter().flat_map(|r| posts.map(|p| (r, p))) {
+    let cases = ["conv", RULE].map(|r| posts.map(|p| (r, p))).concat();
+    for (rule, (dynamic, post)) in cases {
         let g = graph(4, 1, dynamic, post);
         let rows = if rule == RULE { 64 } else { 8 };
         let rocm_plan = lower(&g, 0, &sizes(rows), &rocm_dev).unwrap();
