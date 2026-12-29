@@ -792,7 +792,8 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
             pending.push(node.args[0]);
             let mut arg_at = 1usize;
             for s in &r.0 {
-                if s.operands() == 1
+                let n_ops = s.operands();
+                if n_ops == 1
                     && s.facts().operand != tessera_graph::Takes::RowWeight
                     && let Some(&arg) = node.args.get(arg_at)
                 {
@@ -802,7 +803,7 @@ fn collect_split(g: &Graph, id: NodeId, has_overlay: bool) -> Option<(Vec<usize>
                         head_scales.push(weight_idx(arg));
                     }
                 }
-                arg_at += s.operands();
+                arg_at += n_ops;
             }
             continue;
         }

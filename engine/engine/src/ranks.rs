@@ -959,26 +959,6 @@ impl Engine {
             },
         }
     }
-
-    /// Loads `count` KV pages past `vram` into `pages`.
-    pub(crate) fn load_kv_pages(
-        &mut self,
-        pages: &[u32],
-        tokens: &[u32],
-        vram: usize,
-        count: usize,
-    ) -> Result<usize, Error> {
-        if self.kv_store.is_none() {
-            return Ok(0);
-        }
-        self.ensure_kept_plan()?;
-        let (store, run) = (self.kv_store.as_mut().expect("kv_store"), &mut self.runner);
-        store.load_pages_for(pages, tokens, vram, count, Error::Store, |p, g, b| {
-            run.upload_kept_pages(p, g, b)?
-                .then_some(())
-                .ok_or(Error::RowPlace)
-        })
-    }
 }
 
 /// Tags on rank 0's control messages.
