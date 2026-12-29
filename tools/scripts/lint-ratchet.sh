@@ -30,14 +30,12 @@ function nope(why) {
     exit 1
 }
 function rem() { r[f, ++nr[f]] = $0 }
-function field(re, len,    s) {
-    if (!match($0, re)) fail("no field " re)
-    return substr($0, RSTART + len, RLENGTH - len - 1)
-}
-function cap_row(    p) {
-    p = field("path = \"[^\"\\\\]*\"", 8)
+function cap_row(    rest, p) {
+    rest = substr($0, length("    { path = \"") + 1)
+    p = substr(rest, 1, index(rest, "\"") - 1)
+    rest = substr(rest, length(p "\", max = ") + 1)
     if ((f, arr, p) in cap) fail("repeated path " p)
-    cap[f, arr, p] = field("max = [0-9]+,", 6) + 0
+    cap[f, arr, p] = substr(rest, 1, index(rest, ",") - 1) + 0
     cp[f, arr, ++nc[f, arr]] = p
 }
 function allow_row(text) {
