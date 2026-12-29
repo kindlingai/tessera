@@ -92,23 +92,12 @@ fn pf_s8_tok_select() {
     let g = moe_graph(spec_dims(16, 4, 512, 512, 512), None);
     let plats = [gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9)];
     for plat in &plats {
-        for (fname, fc1t, fc1) in [
-            (
-                "trellis_k6_mul1_f16",
-                "pf_fc1t_k6_mul1f_s8",
-                "pf_fc1_k6_mul1f_s8",
-            ),
-            (
-                "trellis_k4_pmul1x_f16",
-                "pf_fc1t_k4_pmul1xf_s8",
-                "pf_fc1_k4_pmul1xf_s8",
-            ),
-            (
-                "trellis_k1p5_pmul1x_f16",
-                "pf_fc1t_k1p5_pmul1xf_s8",
-                "pf_fc1_k1p5_pmul1xf_s8",
-            ),
+        for (fname, tag) in [
+            ("trellis_k6_mul1_f16", "k6_mul1f"),
+            ("trellis_k4_pmul1x_f16", "k4_pmul1xf"),
+            ("trellis_k1p5_pmul1x_f16", "k1p5_pmul1xf"),
         ] {
+            let (fc1t, fc1) = (&*format!("pf_fc1t_{tag}_s8"), &*format!("pf_fc1_{tag}_s8"));
             // Compact b128_f16 su scales pick token-level prep for bm=16/32/64/128.
             for (bm, rows) in [
                 ("bm=16", 256),
@@ -142,69 +131,20 @@ fn pf_s8_tok_select() {
     }
     // sm_120 selects bm=128 at rpe>=64, sm_121 at rpe>=32.
     let p120 = &plats[1];
-    let g_lo = low(
-        &g,
-        128,
-        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
-    );
-    let g_hi = low(
-        &g,
-        256,
-        &compact_dev(p120, "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
-    );
-    let g_off = low(
-        &g,
-        256,
-        &compact_dev(
-            p120,
-            "trellis_k6_mul1_f16",
-            true,
-            &["int8_f16=1", "bm128_min_rpe=0"],
-        ),
-    );
-    let g_sp_lo = low(
-        &g,
-        64,
-        &compact_dev(&plats[0], "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
-    );
-    let g_sp_hi = low(
-        &g,
-        128,
-        &compact_dev(&plats[0], "trellis_k6_mul1_f16", true, &["int8_f16=1"]),
-    );
-    let g_sp_off = low(
-        &g,
-        128,
-        &compact_dev(
-            &plats[0],
-            "trellis_k6_mul1_f16",
-            true,
-            &["int8_f16=1", "bm128_min_rpe=0"],
-        ),
-    );
-    assert!(!has_def(&g_lo, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
-    assert!(has_def(&g_hi, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
-    assert!(has_def(
-        &g_hi,
-        "pf_fc1t_k6_mul1f_s8",
-        "#define PF_THREADS 512"
-    ));
-    assert!(!has_def(&g_off, "pf_fc1t_k6_mul1f_s8", "#define PF_BM 128"));
-    assert!(!has_def(
-        &g_sp_lo,
-        "pf_fc1t_k6_mul1f_s8",
-        "#define PF_BM 128"
-    ));
-    assert!(has_def(
-        &g_sp_hi,
-        "pf_fc1t_k6_mul1f_s8",
-        "#define PF_BM 128"
-    ));
-    assert!(!has_def(
-        &g_sp_off,
-        "pf_fc1t_k6_mul1f_s8",
-        "#define PF_BM 128"
-    ));
+    let (on, off) = (&["int8_f16=1"][..], &["int8_f16=1", "bm128_min_rpe=0"][..]);
+    for (plat, rows, ks, bm128, thr512) in [
+        (p120, 128, on, false, false),
+        (p120, 256, on, true, true),
+        (p120, 256, off, false, false),
+        (&plats[0], 64, on, false, false),
+        (&plats[0], 128, on, true, false),
+        (&plats[0], 128, off, false, false),
+    ] {
+        let p = low(&g, rows, &compact_dev(plat, "trellis_k6_mul1_f16", true, ks));
+        let def = |d| has_def(&p, "pf_fc1t_k6_mul1f_s8", d);
+        assert_eq!(def("#define PF_BM 128"), bm128, "rows={rows} ks={ks:?}");
+        assert!(!thr512 || def("#define PF_THREADS 512"));
+    }
     // Monotonic single-OB swizzle when down_pre exceeds 2/3 of L2.
     {
         let g384 = moe_graph(spec_dims(384, 6, 5120, 1152, 5120), None);
