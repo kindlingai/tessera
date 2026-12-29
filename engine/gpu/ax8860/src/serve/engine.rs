@@ -1,116 +1,175 @@
 //! AX8860P decode, verify8, and DFlash execution engine.
 
+#[cfg(target_arch = "aarch64")]
+use super::dc_cache_range;
 use super::gguf::*;
+use super::{BufSlot, ExecBackend, StepSlots};
 use crate::runner::CmmPool;
-use crate::stage::{
-    HeadOutput, PLE_BF16_BYTES, PLE_ROW_BYTES, PleCache, decode_head, head_read_bytes,
-};
+use crate::stage::{HeadOutput, PLE_BF16_BYTES, PleCache, decode_head, head_read_bytes};
 
-pub(super) struct StepSlots {
-    pub(super) res_in: Option<(u64, usize)>,
-    pub(super) ple_embd: Option<(u64, usize)>,
-    pub(super) state_active: Option<(u64, usize)>,
-    pub(super) positions: Option<(u64, usize)>,
-    pub(super) prefix: Option<(u64, usize)>,
-    pub(super) kv_length: Option<(u64, usize)>,
-    pub(super) query_count: Option<(u64, usize)>,
-    pub(super) valid_tokens: Option<(u64, usize)>,
-    pub(super) q_cos: Option<(u64, usize)>,
-    pub(super) q_sin: Option<(u64, usize)>,
-    pub(super) gdn_state: Option<(u64, usize)>,
-    pub(super) gdn_state_fold: Option<(u64, usize)>,
-    pub(super) gdn_state_idx: Option<usize>,
-    pub(super) gdn_state_fold_idx: Option<usize>,
-    pub(super) gdn_accept: Option<(u64, usize)>,
-    pub(super) gdn_conv: Option<(u64, usize)>,
-    pub(super) ple_state: Option<(u64, usize)>,
-    pub(super) gdn_state_sel: Option<(u64, usize)>,
-    pub(super) gdn_conv_sel: Option<(u64, usize)>,
-    pub(super) qsa_raw_tail: Option<(u64, usize)>,
-    pub(super) qsa_tail_rows_out: Option<(u64, usize)>,
-    pub(super) cos_block_base: Option<(u64, usize)>,
-    pub(super) index_cos: Option<(u64, usize)>,
-    pub(super) index_sin: Option<(u64, usize)>,
-    pub(super) ple_tmp: Option<(u64, usize)>,
-    pub(super) feat_out: Option<(u64, usize)>,
-    pub(super) feat_rows_out: Option<(u64, usize)>,
-    pub(super) ple_state_rows_out: Option<(u64, usize)>,
-    pub(super) gdn_conv_rows: [Option<(u64, usize)>; 8],
-    pub(super) gdn_rec_in: Option<(u64, usize)>,
-    pub(super) gdn_rec_out: Option<(u64, usize)>,
-    pub(super) gdn_rec_in_idx: Option<usize>,
-    pub(super) gdn_rec_out_idx: Option<usize>,
-    pub(super) cache_location: Option<(u64, usize)>,
-}
+pub(super) const MASK_TOKEN_ID: u32 = 248_077;
+const DFL_TASK_TIMEOUT_MS: u64 = 30_000;
 
 pub(super) struct Engine {
     pub(super) ctx: tessera_gpukit::ax8860::Context,
+    pub(super) backend: ExecBackend,
     pub(super) dflash: bool,
     pub(super) state_active_zero: bool,
-    pub(super) diag: bool,
     pub(super) dflash_trace: bool,
     pub(super) swap_gdn_rec: bool,
+    pub(super) gdn_accept_onehot: bool,
+    pub(super) qsa_tail_layer_major: bool,
+    pub(super) feat_overlap: bool,
+    pub(super) userspace_cache_ops: bool,
+    pub(super) max_pos_dirty: i32,
     pub(super) rope: Vec<u8>,
+    pub(super) dfl_rope: DflRopeTable,
     pub(super) ple: Option<PleConfig>,
     pub(super) ple_cache: PleCache,
+    pub(super) ple_pool: PleWorkerPool,
+    pub(super) ple_cmm: Option<PleCmmBuffer>,
     pub(super) ple_row_ids: Vec<u64>,
-    pub(super) gguf_file: Option<std::fs::File>,
+    pub(super) ple_misses: Vec<PleMiss>,
+    pub(super) ple_decoded: Vec<[u8; PLE_BF16_BYTES]>,
+    pub(super) gguf_mmap: Option<MmapFile>,
     pub(super) slots: StepSlots,
-    pub(super) loop_model: tessera_gpukit::ax8860::Kernel,
     pub(super) loop_in: Vec<u64>,
-    pub(super) loop_out: Vec<u64>,
-    pub(super) head_model: tessera_gpukit::ax8860::Kernel,
+    pub(super) loop_out: Vec<BufSlot>,
     pub(super) head_in: Vec<u64>,
-    pub(super) head_out: Vec<u64>,
+    pub(super) head_out: Vec<BufSlot>,
     pub(super) head_out_kind: HeadOutput,
-    pub(super) dfl_model: Option<tessera_gpukit::ax8860::Kernel>,
-    pub(super) dfl_in: Vec<u64>,
-    pub(super) dfl_out: Vec<u64>,
+    pub(super) dfl_in: Vec<BufSlot>,
+    pub(super) dfl_out: Vec<BufSlot>,
+    pub(super) dfl_out_specs: Vec<tessera_gpukit::ax8860::IoSpec>,
     pub(super) dfl_selector: Option<crate::selector::Selector>,
-    pub(super) dfl_cands_buf: Vec<i32>,
-    pub(super) dfl_scores_buf: Vec<f32>,
-    pub(super) dfl_proj_buf: Vec<f32>,
-    pub(super) ver_probe: Vec<(String, u64, usize)>,
     pub(super) _pool: CmmPool<'static>,
 }
 
 impl Engine {
-    pub(super) fn reset_state(&self) -> Result<(), Box<dyn std::error::Error>> {
-        use tessera_gpukit::device::Device;
-        for (ptr, sz) in [
+    #[inline]
+    pub(super) fn is_async(&self) -> bool {
+        matches!(self.backend, ExecBackend::AsyncInterp { .. })
+    }
+
+    #[inline]
+    fn cache_slot<const INVALIDATE: bool>(
+        &self,
+        slot: BufSlot,
+        off: usize,
+        len: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if len == 0 {
+            return Ok(());
+        }
+        let clamped = len.min(slot.size.saturating_sub(off));
+        if clamped == 0 {
+            return Ok(());
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.userspace_cache_ops {
+            unsafe { dc_cache_range::<INVALIDATE>((slot.vir as usize) + off, clamped) };
+            return Ok(());
+        }
+        let phy = slot.phy + off as u64;
+        let vir = slot.vir + off as u64;
+        match &self.backend {
+            ExecBackend::AsyncInterp { rt, .. } => {
+                if INVALIDATE {
+                    rt.invalidate_cache_phy(phy, vir, clamped)?;
+                } else {
+                    rt.flush_cache_phy(phy, vir, clamped)?;
+                }
+                Ok(())
+            }
+            ExecBackend::SyncEngine { .. } => {
+                if INVALIDATE {
+                    self.ctx.invalidate_cache(vir, clamped)?;
+                } else {
+                    self.ctx.flush_cache(vir, clamped)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn flush_slot(
+        &self,
+        slot: BufSlot,
+        off: usize,
+        len: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.cache_slot::<false>(slot, off, len)
+    }
+
+    #[inline]
+    pub(super) fn invalidate_slot(
+        &self,
+        slot: BufSlot,
+        off: usize,
+        len: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.cache_slot::<true>(slot, off, len)
+    }
+
+    /// Initializes static MASK embeddings in `dfl_in[1]` rows `1..8` once.
+    pub(super) fn init_dfl_mask_rows(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(mmap), Some(&emb_slot)) = (&self.gguf_mmap, self.dfl_in.get(1)) else {
+            return Ok(());
+        };
+        let row_bytes = TOKEN_EMBD_ROW_BYTES as usize;
+        let Some(mask_row) = mmap.slice(
+            TOKEN_EMBD_OFFSET + u64::from(MASK_TOKEN_ID) * TOKEN_EMBD_ROW_BYTES,
+            row_bytes,
+        ) else {
+            return Ok(());
+        };
+        let dst = unsafe { emb_slot.as_mut_slice(8 * row_bytes) };
+        for r in 1..8usize {
+            let off = r * row_bytes;
+            if off + row_bytes <= dst.len() {
+                dst[off..off + row_bytes].copy_from_slice(mask_row);
+            }
+        }
+        self.flush_slot(emb_slot, row_bytes, 7 * row_bytes)?;
+        Ok(())
+    }
+
+    pub(super) fn reset_state(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        // Zero active recurrent inputs.
+        for slot in [
             self.slots.gdn_state,
             self.slots.gdn_state_fold,
             self.slots.gdn_accept,
             self.slots.gdn_conv,
             self.slots.ple_state,
-            self.slots.gdn_state_sel,
-            self.slots.gdn_conv_sel,
-            self.slots.qsa_raw_tail,
-            self.slots.qsa_tail_rows_out,
-            self.slots.ple_tmp,
-            self.slots.feat_out,
-            self.slots.feat_rows_out,
-            self.slots.ple_state_rows_out,
             self.slots.gdn_rec_in,
-            self.slots.gdn_rec_out,
         ]
         .into_iter()
         .flatten()
         {
-            self.ctx.zero(ptr, sz)?;
-            self.ctx.flush_cache(ptr, sz)?;
+            unsafe { std::ptr::write_bytes(slot.vir as *mut u8, 0, slot.size) };
+            self.flush_slot(slot, 0, slot.size)?;
         }
-        for slot in self.slots.gdn_conv_rows.into_iter().flatten() {
-            self.ctx.zero(slot.0, slot.1)?;
-            self.ctx.flush_cache(slot.0, slot.1)?;
-        }
-        if self.dfl_in.len() >= 9 {
-            for &idx in &[7usize, 8usize] {
-                let sz = 5 * 2 * 2048 * 128 * 2;
-                let _ = self.ctx.zero(self.dfl_in[idx], sz);
-                self.ctx.flush_cache(self.dfl_in[idx], sz)?;
+        if let Some(slot) = self.slots.qsa_raw_tail {
+            let pages_dirty = ((self.max_pos_dirty.max(0) / 256) as usize + 1).min(4096);
+            let layer_bytes = 4 * 128 * 2;
+            if self.qsa_tail_layer_major {
+                for l in 0..10usize {
+                    let off = (l * 4096) * layer_bytes;
+                    let len = pages_dirty * layer_bytes;
+                    if off + len <= slot.size {
+                        unsafe { std::ptr::write_bytes((slot.vir as *mut u8).add(off), 0, len) };
+                        self.flush_slot(slot, off, len)?;
+                    }
+                }
+            } else {
+                let len = (pages_dirty * 10 * layer_bytes).min(slot.size);
+                unsafe { std::ptr::write_bytes(slot.vir as *mut u8, 0, len) };
+                self.flush_slot(slot, 0, len)?;
             }
         }
+        self.max_pos_dirty = 0;
         Ok(())
     }
 
@@ -119,54 +178,60 @@ impl Engine {
         base_pos: i32,
         accepted: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use tessera_gpukit::device::Device;
         let n_acc = accepted.clamp(1, 8);
         let k = n_acc - 1;
-        if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.gdn_conv_rows[k], self.slots.gdn_conv)
-        {
-            let len = ssz.min(dsz);
-            self.ctx.invalidate_cache(src, len)?;
-            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
-                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                self.ctx.flush_cache(dst, len)?;
-            }
+        if let (Some(src), Some(dst)) = (self.slots.gdn_conv_rows[k], self.slots.gdn_conv) {
+            let len = src.size.min(dst.size);
+            self.invalidate_slot(src, 0, len)?;
+            unsafe { std::ptr::copy_nonoverlapping(src.vir as *const u8, dst.vir as *mut u8, len) };
+            self.flush_slot(dst, 0, len)?;
         }
-        if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.ple_state_rows_out, self.slots.ple_state)
-        {
-            let stride = dsz;
+        if let (Some(src), Some(dst)) = (self.slots.ple_state_rows_out, self.slots.ple_state) {
+            let stride = dst.size;
             let off = k * stride;
-            if off + stride <= ssz {
-                self.ctx.invalidate_cache(src + off as u64, stride)?;
-                if let (Some(sm), Some(dm)) =
-                    (self.ctx.mapped(src, ssz), self.ctx.mapped(dst, stride))
-                {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(sm.as_ptr().add(off), dm.as_ptr(), stride)
-                    };
-                    self.ctx.flush_cache(dst, stride)?;
+            if off + stride <= src.size {
+                self.invalidate_slot(src, off, stride)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (src.vir as *const u8).add(off),
+                        dst.vir as *mut u8,
+                        stride,
+                    );
                 }
+                self.flush_slot(dst, 0, stride)?;
             }
         }
-        if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.qsa_tail_rows_out, self.slots.qsa_raw_tail)
-        {
-            let row_bytes = 10 * 4 * 128 * 2;
-            if ssz >= 8 * row_bytes && dsz >= 4096 * row_bytes {
-                self.ctx.invalidate_cache(src, 8 * row_bytes)?;
-                if let (Some(sm), Some(dm)) = (
-                    self.ctx.mapped(src, 8 * row_bytes),
-                    self.ctx.mapped(dst, dsz),
-                ) {
-                    let s = unsafe { std::slice::from_raw_parts(sm.as_ptr(), 8 * row_bytes) };
-                    let d = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dsz) };
-                    for r in 0..n_acc {
-                        let page = ((base_pos + r as i32).max(0) / 256) as usize % 4096;
-                        let s_off = r * row_bytes;
+        if let (Some(src), Some(dst)) = (self.slots.qsa_tail_rows_out, self.slots.qsa_raw_tail) {
+            let layer_bytes = 4 * 128 * 2;
+            let row_bytes = 10 * layer_bytes;
+            if src.size >= 8 * row_bytes && dst.size >= 4096 * row_bytes {
+                let inv_len = n_acc * row_bytes;
+                self.invalidate_slot(src, 0, inv_len)?;
+                let s = unsafe { src.as_slice(inv_len) };
+                let d = unsafe { dst.as_mut_slice(dst.size) };
+                for r in 0..n_acc {
+                    let cur_pos = (base_pos + r as i32).max(0);
+                    if cur_pos > self.max_pos_dirty {
+                        self.max_pos_dirty = cur_pos;
+                    }
+                    let page = (cur_pos / 256) as usize % 4096;
+                    let next_same_page = (r + 1 < n_acc)
+                        && ((((base_pos + (r + 1) as i32).max(0) / 256) as usize % 4096) == page);
+                    if next_same_page {
+                        continue;
+                    }
+                    let s_off = r * row_bytes;
+                    if self.qsa_tail_layer_major {
+                        for l in 0..10usize {
+                            let sl = s_off + l * layer_bytes;
+                            let dl = (l * 4096 + page) * layer_bytes;
+                            d[dl..dl + layer_bytes].copy_from_slice(&s[sl..sl + layer_bytes]);
+                            self.flush_slot(dst, dl, layer_bytes)?;
+                        }
+                    } else {
                         let d_off = page * row_bytes;
                         d[d_off..d_off + row_bytes].copy_from_slice(&s[s_off..s_off + row_bytes]);
-                        self.ctx.flush_cache(dst + d_off as u64, row_bytes)?;
+                        self.flush_slot(dst, d_off, row_bytes)?;
                     }
                 }
             }
@@ -174,187 +239,215 @@ impl Engine {
         // Swap gdn_state and gdn_state_fold pointers in O(1).
         if let (Some(si), Some(fi)) = (self.slots.gdn_state_idx, self.slots.gdn_state_fold_idx) {
             self.loop_in.swap(si, fi);
+            if let ExecBackend::AsyncInterp { loop_task, .. } = &mut self.backend {
+                loop_task.swap_inputs(si, fi);
+            }
             std::mem::swap(&mut self.slots.gdn_state, &mut self.slots.gdn_state_fold);
         }
         if self.swap_gdn_rec
             && let (Some(ri), Some(ro)) = (self.slots.gdn_rec_in_idx, self.slots.gdn_rec_out_idx)
         {
             self.loop_in.swap(ri, ro);
-            std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
-        } else if let (Some((src, ssz)), Some((dst, dsz))) =
-            (self.slots.gdn_rec_out, self.slots.gdn_rec_in)
-        {
-            let len = ssz.min(dsz);
-            self.ctx.invalidate_cache(src, len)?;
-            if let (Some(sm), Some(dm)) = (self.ctx.mapped(src, len), self.ctx.mapped(dst, len)) {
-                unsafe { std::ptr::copy_nonoverlapping(sm.as_ptr(), dm.as_ptr(), len) };
-                self.ctx.flush_cache(dst, len)?;
+            if let ExecBackend::AsyncInterp { loop_task, .. } = &mut self.backend {
+                loop_task.swap_inputs(ri, ro);
             }
+            std::mem::swap(&mut self.slots.gdn_rec_in, &mut self.slots.gdn_rec_out);
+        } else if let (Some(src), Some(dst)) = (self.slots.gdn_rec_out, self.slots.gdn_rec_in) {
+            let len = src.size.min(dst.size);
+            self.invalidate_slot(src, 0, len)?;
+            unsafe { std::ptr::copy_nonoverlapping(src.vir as *const u8, dst.vir as *mut u8, len) };
+            self.flush_slot(dst, 0, len)?;
         }
         Ok(())
     }
 
-    pub(super) fn write_token_embds(&self, toks: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::FileExt;
-        use tessera_gpukit::device::Device;
-
-        let Some(ref file) = self.gguf_file else {
-            return Ok(());
-        };
-        let Some((ptr, sz)) = self.slots.res_in else {
+    pub(super) fn write_token_embds_range(
+        &self,
+        start_row: usize,
+        toks: &[u32],
+        zero_to_row: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (Some(mmap), Some(slot)) = (&self.gguf_mmap, self.slots.res_in) else {
             return Ok(());
         };
         let row_bytes = 4 * 2048 * 4;
-        let max_rows = (sz / row_bytes).max(1);
-        let n_rows = toks.len().min(max_rows);
-        let write_len = (n_rows * row_bytes).min(sz);
-        let mapped = self.ctx.mapped(ptr, write_len).ok_or("res_in unmapped")?;
-        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr(), write_len) };
-        let mut bf16_row = [0u8; TOKEN_EMBD_ROW_BYTES as usize];
-        for (r, &tok_id) in toks.iter().take(n_rows).enumerate() {
+        let max_rows = (slot.size / row_bytes).max(1);
+        let end_row = (start_row + toks.len()).min(max_rows);
+        let zero_end = zero_to_row.min(max_rows).max(end_row);
+        if start_row >= zero_end {
+            return Ok(());
+        }
+        let flush_off = start_row * row_bytes;
+        let flush_len = (zero_end - start_row) * row_bytes;
+        let dst = unsafe { slot.as_mut_slice(slot.size) };
+        let bf16_row_bytes = TOKEN_EMBD_ROW_BYTES as usize;
+
+        for (idx, &tok_id) in toks.iter().take(end_row - start_row).enumerate() {
+            let r = start_row + idx;
             let clamped = u64::from(tok_id).min(TOKEN_EMBD_VOCAB - 1);
-            file.read_exact_at(
-                &mut bf16_row,
+            let Some(bf16_row) = mmap.slice(
                 TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
-            )?;
+                bf16_row_bytes,
+            ) else {
+                return Err("token_embd slice out of range".into());
+            };
             let row_base = r * row_bytes;
+            let row_f32 = unsafe {
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr().add(row_base) as *mut u32, 4 * 2048)
+            };
             for (i, pair) in bf16_row.as_chunks::<2>().0.iter().enumerate() {
-                let f_bits = (u16::from_le_bytes(*pair) as u32) << 16;
-                let fb = f_bits.to_le_bytes();
-                for branch in 0..4usize {
-                    let off = row_base + (branch * 2048 + i) * 4;
-                    if off + 4 <= write_len {
-                        dst[off..off + 4].copy_from_slice(&fb);
-                    }
-                }
+                let bits = (u16::from_le_bytes(*pair) as u32) << 16;
+                row_f32[i] = bits;
+                row_f32[2048 + i] = bits;
+                row_f32[4096 + i] = bits;
+                row_f32[6144 + i] = bits;
             }
         }
-        self.ctx.flush_cache(ptr, write_len)?;
+        if zero_end > end_row {
+            let z_off = end_row * row_bytes;
+            let z_len = (zero_end - end_row) * row_bytes;
+            dst[z_off..z_off + z_len].fill(0);
+        }
+        self.flush_slot(slot, flush_off, flush_len)?;
         Ok(())
     }
 
-    pub(super) fn write_ple_embds(
+    pub(super) fn write_ple_embds_range(
         &mut self,
         history: &[u32],
-        q: usize,
+        q_total: usize,
+        start_slot: usize,
+        end_slot: usize,
+        zero_to_slot: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::FileExt;
-        use tessera_gpukit::device::Device;
-
-        let (Some(ple), Some(file), Some((ptr, sz))) =
-            (&self.ple, &self.gguf_file, self.slots.ple_embd)
+        let (Some(ple), Some(mmap), Some(slot)) = (&self.ple, &self.gguf_mmap, self.slots.ple_embd)
         else {
             return Ok(());
         };
         let row_out_bytes = ple.offsets.len() * ple.row_elems * 2;
-        let write_len = (q * row_out_bytes).min(sz);
-        let mapped = self.ctx.mapped(ptr, write_len).ok_or("ple_embd unmapped")?;
-        let dst = unsafe { std::slice::from_raw_parts_mut(mapped.as_ptr(), write_len) };
+        let max_slots = (slot.size / row_out_bytes.max(1)).max(1);
+        let eff_end = end_slot.min(q_total).min(max_slots);
+        let zero_end = zero_to_slot.min(max_slots).max(eff_end);
+        if start_slot >= zero_end {
+            return Ok(());
+        }
+        let flush_off = start_slot * row_out_bytes;
+        let flush_len = ((zero_end - start_slot) * row_out_bytes).min(slot.size - flush_off);
+        let dst = unsafe { slot.as_mut_slice(slot.size) };
         let row_copy = (ple.row_elems * 2).min(PLE_BF16_BYTES);
-        let mut cursor = 0usize;
-        let base_len = history.len().saturating_sub(q);
-        for slot in 0..q {
-            let end = (base_len + slot + 1).min(history.len());
+        let base_len = history.len().saturating_sub(q_total);
+        self.ple_misses.clear();
+        for s_idx in start_slot..eff_end {
+            let end = (base_len + s_idx + 1).min(history.len());
             ple.fill_row_ids(&history[..end], &mut self.ple_row_ids);
+            let mut cursor = s_idx * row_out_bytes;
             for &rid in &self.ple_row_ids {
-                let bf16 = self.ple_cache.get_or_load(rid, |id, raw| {
-                    file.read_exact_at(raw, PLE_OFFSET + id * (PLE_ROW_BYTES as u64))
-                })?;
-                let take = row_copy.min(write_len.saturating_sub(cursor));
-                if take > 0 {
-                    dst[cursor..cursor + take].copy_from_slice(&bf16[..take]);
-                    cursor += take;
+                if let Some(bf16) = self.ple_cache.get_cached(rid) {
+                    let take = row_copy.min(slot.size.saturating_sub(cursor));
+                    if take > 0 {
+                        dst[cursor..cursor + take].copy_from_slice(&bf16[..take]);
+                    }
+                } else {
+                    self.ple_misses.push(PleMiss {
+                        row_id: rid,
+                        dst_off: cursor,
+                        row_copy,
+                    });
                 }
+                cursor += row_copy;
             }
         }
-        self.ctx.flush_cache(ptr, write_len)?;
+        if !self.ple_misses.is_empty() {
+            let n_miss = self.ple_misses.len();
+            if self.ple_decoded.len() < n_miss {
+                self.ple_decoded.resize(n_miss, [0u8; PLE_BF16_BYTES]);
+            }
+            self.ple_pool.decode_batch(
+                &self.ple_misses,
+                &mut self.ple_decoded[..n_miss],
+                dst,
+                mmap,
+                self.ple_cmm.as_ref(),
+            );
+            for (i, miss) in self.ple_misses.iter().enumerate() {
+                self.ple_cache
+                    .insert_decoded(miss.row_id, self.ple_decoded[i]);
+            }
+        }
+        if zero_end > eff_end {
+            let z_off = eff_end * row_out_bytes;
+            let z_len = ((zero_end - eff_end) * row_out_bytes).min(slot.size.saturating_sub(z_off));
+            dst[z_off..z_off + z_len].fill(0);
+        }
+        self.flush_slot(slot, flush_off, flush_len)?;
         Ok(())
     }
 
-    pub(super) fn write_step_state(
-        &mut self,
+    fn write_bytes_slot(
+        &self,
+        slot: Option<BufSlot>,
+        bytes: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        let take = bytes.len().min(slot.size);
+        let dst = unsafe { slot.as_mut_slice(take) };
+        dst.copy_from_slice(&bytes[..take]);
+        self.flush_slot(slot, 0, slot.size.min(64.max(take)))
+    }
+
+    pub(super) fn write_step_scalars(
+        &self,
         pos: i32,
         kv_len: i32,
-        toks: &[u32],
-        history: &[u32],
+        q: i32,
         prev_accepted: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use tessera_gpukit::device::Device;
-        self.write_token_embds(toks)?;
-        let q: i32 = if self.dflash {
-            toks.len().clamp(1, 8) as i32
-        } else {
-            1
-        };
-        self.write_ple_embds(history, q as usize)?;
         if pos < 0 || kv_len < 1 {
             return Err(format!("invalid state: pos={pos} kv_len={kv_len} q={q}").into());
         }
-        if let Some((ptr, sz)) = self.slots.state_active {
-            let active = if pos > 0 && !self.state_active_zero {
-                1.0f32
-            } else {
-                0.0f32
-            };
-            let bytes = active.to_le_bytes();
-            let take = bytes.len().min(sz);
-            self.ctx.upload(ptr, &bytes[..take])?;
-            self.ctx.flush_cache(ptr, sz)?;
-        }
-        if let Some((ptr, sz)) = self.slots.prefix {
-            self.ctx.upload(ptr, &pos.to_le_bytes())?;
-            self.ctx.flush_cache(ptr, sz)?;
-        }
-        if let Some((ptr, sz)) = self.slots.kv_length {
-            let eff_kv = (pos + q).max(kv_len);
-            self.ctx.upload(ptr, &eff_kv.to_le_bytes())?;
-            self.ctx.flush_cache(ptr, sz)?;
-        }
-        if let Some((ptr, sz)) = self.slots.query_count {
-            self.ctx.upload(ptr, &q.to_le_bytes())?;
-            self.ctx.flush_cache(ptr, sz)?;
-        }
-        if let Some((ptr, sz)) = self.slots.valid_tokens {
-            self.ctx.upload(ptr, &q.to_le_bytes())?;
-            self.ctx.flush_cache(ptr, sz)?;
-        }
-        if let Some((ptr, sz)) = self.slots.gdn_accept {
+        let active = if pos > 0 && !self.state_active_zero {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        let eff_kv = (pos + q).max(kv_len);
+        self.write_bytes_slot(self.slots.state_active, &active.to_le_bytes())?;
+        self.write_bytes_slot(self.slots.prefix, &pos.to_le_bytes())?;
+        self.write_bytes_slot(self.slots.kv_length, &eff_kv.to_le_bytes())?;
+        self.write_bytes_slot(self.slots.query_count, &q.to_le_bytes())?;
+        self.write_bytes_slot(self.slots.valid_tokens, &q.to_le_bytes())?;
+        if self.slots.gdn_accept.is_some() {
             let mut bytes = [0u8; 32];
             if prev_accepted > 0 {
-                let k = (prev_accepted - 1).min(7);
-                bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                if self.gdn_accept_onehot {
+                    let k = (prev_accepted - 1).min(7);
+                    bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                } else {
+                    for k in 0..prev_accepted.min(8) {
+                        bytes[k * 4..k * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                    }
+                }
             }
-            let take = bytes.len().min(sz);
-            self.ctx.upload(ptr, &bytes[..take])?;
-            self.ctx.flush_cache(ptr, sz)?;
+            self.write_bytes_slot(self.slots.gdn_accept, &bytes)?;
         }
-        if let Some((ptr, sz)) = self.slots.positions {
+        if self.slots.positions.is_some() {
             let n_pos = if self.dflash { 8i32 } else { 1i32 };
             let mut bytes = [0u8; 32];
             for off in 0..n_pos {
                 let base = (off as usize) * 4;
                 bytes[base..base + 4].copy_from_slice(&(pos + off.min(q - 1)).to_le_bytes());
             }
-            let take = ((n_pos as usize) * 4).min(sz);
-            self.ctx.upload(ptr, &bytes[..take])?;
-            self.ctx.flush_cache(ptr, sz)?;
+            self.write_bytes_slot(self.slots.positions, &bytes[..(n_pos as usize) * 4])?;
         }
-        if let Some((ptr, sz)) = self.slots.cache_location {
-            let page = pos.max(0) / 256;
-            let page_off = pos.max(0) % 256;
+        if self.slots.cache_location.is_some() {
             let mut bytes = [0u8; 8];
-            bytes[0..4].copy_from_slice(&page.to_le_bytes());
-            bytes[4..8].copy_from_slice(&page_off.to_le_bytes());
-            let take = bytes.len().min(sz);
-            self.ctx.upload(ptr, &bytes[..take])?;
-            self.ctx.flush_cache(ptr, sz)?;
+            bytes[0..4].copy_from_slice(&(pos.max(0) / 256).to_le_bytes());
+            bytes[4..8].copy_from_slice(&(pos.max(0) % 256).to_le_bytes());
+            self.write_bytes_slot(self.slots.cache_location, &bytes)?;
         }
-        if let Some((ptr, sz)) = self.slots.cos_block_base {
-            let blk = pos.max(0) / 4;
-            let bytes = blk.to_le_bytes();
-            self.ctx.upload(ptr, &bytes)?;
-            self.ctx.flush_cache(ptr, sz.min(64))?;
-        }
+        self.write_bytes_slot(self.slots.cos_block_base, &(pos.max(0) / 4).to_le_bytes())?;
         if self.rope.len() >= 2 * ROPE_HALF_BYTES {
             let blk = (pos.max(0) / 4) as usize;
             for (slot, is_sin) in [(self.slots.index_cos, false), (self.slots.index_sin, true)] {
@@ -370,55 +463,66 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn write_step_state(
+        &mut self,
+        pos: i32,
+        kv_len: i32,
+        toks: &[u32],
+        history: &[u32],
+        prev_accepted: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let q: i32 = if self.dflash {
+            toks.len().clamp(1, 8) as i32
+        } else {
+            1
+        };
+        let zero_to = if self.dflash && (q as usize) < 8 {
+            8
+        } else {
+            0
+        };
+        self.write_token_embds_range(0, toks, zero_to)?;
+        self.write_ple_embds_range(history, q as usize, 0, q as usize, zero_to)?;
+        self.write_step_scalars(pos, kv_len, q, prev_accepted)
+    }
+
     fn write_rope_rows(
         &self,
-        slot: Option<(u64, usize)>,
+        slot: Option<BufSlot>,
         count: usize,
         is_sin: bool,
         row_at: impl Fn(usize) -> usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use tessera_gpukit::device::Device;
-        let Some((ptr, sz)) = slot else {
+        let Some(slot) = slot else {
             return Ok(());
         };
-        let take = (count * 64).min(sz);
-        if let Some(m) = self.ctx.mapped(ptr, take) {
-            let dst = unsafe { std::slice::from_raw_parts_mut(m.as_ptr(), take) };
-            let half = if is_sin { ROPE_HALF_BYTES } else { 0 };
-            for off in 0..count {
-                let base = off * 64;
-                if base + 64 <= take {
-                    let r_off = half + row_at(off) * ROPE_ROW_F32_BYTES;
-                    dst[base..base + 64].copy_from_slice(&f32_row_bf16(
-                        &self.rope[r_off..r_off + ROPE_ROW_F32_BYTES],
-                    ));
-                }
+        let take = (count * 64).min(slot.size);
+        let dst = unsafe { slot.as_mut_slice(take) };
+        let half = if is_sin { ROPE_HALF_BYTES } else { 0 };
+        for off in 0..count {
+            let base = off * 64;
+            if base + 64 <= take {
+                let r_off = half + row_at(off) * ROPE_ROW_F32_BYTES;
+                dst[base..base + 64]
+                    .copy_from_slice(&f32_row_bf16(&self.rope[r_off..r_off + ROPE_ROW_F32_BYTES]));
             }
-            self.ctx.flush_cache(ptr, take)?;
         }
+        self.flush_slot(slot, 0, take)?;
         Ok(())
     }
 
     pub(super) fn read_draft_score0(&self) -> f32 {
-        use tessera_gpukit::device::Device;
-        let Some(&ptr) = self.dfl_out.get(5) else {
+        let Some(&slot) = self.dfl_out.get(5) else {
             return 0.0;
         };
-        let _ = self.ctx.invalidate_cache(ptr, 4);
-        if let Some(m) = self.ctx.mapped(ptr, 4) {
-            let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), 4) };
-            return f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-        }
-        0.0
+        let _ = self.invalidate_slot(slot, 0, 4);
+        let s = unsafe { slot.as_slice(4) };
+        f32::from_le_bytes([s[0], s[1], s[2], s[3]])
     }
 
     pub(super) fn read_draft_tokens(&mut self, anchor_tok: u32, mask_id: u32) -> [u32; 7] {
-        use tessera_gpukit::device::Device;
         let mut out = [mask_id; 7];
-        let (Some(dfl), Some(&id_ptr)) = (self.dfl_model.as_ref(), self.dfl_out.get(4)) else {
-            return out;
-        };
-        let Some(id_sp) = dfl.outputs().get(4) else {
+        let (Some(&id_slot), Some(id_sp)) = (self.dfl_out.get(4), self.dfl_out_specs.get(4)) else {
             return out;
         };
         let n_slots = 7usize;
@@ -434,68 +538,47 @@ impl Engine {
         if (id_sp.bytes as usize) < sz {
             return out;
         }
-        let _ = self.ctx.invalidate_cache(id_ptr, sz);
-        let Some(id_m) = self.ctx.mapped(id_ptr, sz) else {
-            return out;
-        };
-        let ids_raw = unsafe { std::slice::from_raw_parts(id_m.as_ptr(), sz) };
-        self.dfl_cands_buf.clear();
-        for c in ids_raw.as_chunks::<4>().0 {
-            self.dfl_cands_buf.push(i32::from_le_bytes(*c));
-        }
-        let has_scores = if let Some(&sp) = self.dfl_out.get(5) {
-            let _ = self.ctx.invalidate_cache(sp, sz);
-            if let Some(m) = self.ctx.mapped(sp, sz) {
-                let raw = unsafe { std::slice::from_raw_parts(m.as_ptr(), sz) };
-                self.dfl_scores_buf.clear();
-                for c in raw.as_chunks::<4>().0 {
-                    self.dfl_scores_buf.push(f32::from_le_bytes(*c));
-                }
-                true
-            } else {
-                false
-            }
+        let _ = self.invalidate_slot(id_slot, 0, sz);
+        let cands: &[i32] = unsafe { std::slice::from_raw_parts(id_slot.vir as *const i32, count) };
+        let scores: Option<&[f32]> = if let Some(&sp) = self.dfl_out.get(5) {
+            let _ = self.invalidate_slot(sp, 0, sz);
+            Some(unsafe { std::slice::from_raw_parts(sp.vir as *const f32, count) })
         } else {
-            false
+            None
         };
-        if let (Some(sel), true, Some(&proj_ptr), Some(proj_sp)) = (
+        if let (Some(sel), Some(scores_slice), Some(&proj_slot), Some(proj_sp)) = (
             self.dfl_selector.as_ref(),
-            has_scores,
+            scores,
             self.dfl_out.get(3),
-            dfl.outputs().get(3),
+            self.dfl_out_specs.get(3),
         ) {
             let proj_bytes = proj_sp.bytes as usize;
             if proj_bytes >= n_slots * sel.rank() * 4 && proj_bytes.is_multiple_of(4) {
-                let _ = self.ctx.invalidate_cache(proj_ptr, proj_bytes);
-                if let Some(pm) = self.ctx.mapped(proj_ptr, proj_bytes) {
-                    let raw = unsafe { std::slice::from_raw_parts(pm.as_ptr(), proj_bytes) };
-                    self.dfl_proj_buf.clear();
-                    for c in raw.as_chunks::<4>().0 {
-                        self.dfl_proj_buf.push(f32::from_le_bytes(*c));
+                let _ = self.invalidate_slot(proj_slot, 0, proj_bytes);
+                let proj: &[f32] = unsafe {
+                    std::slice::from_raw_parts(proj_slot.vir as *const f32, proj_bytes / 4)
+                };
+                match sel.select_chain(
+                    anchor_tok,
+                    proj,
+                    cands,
+                    scores_slice,
+                    (n_slots, top_k),
+                    mask_id,
+                ) {
+                    Ok(chosen) => {
+                        out.copy_from_slice(&chosen[..n_slots]);
+                        return out;
                     }
-                    match sel.select_chain(
-                        anchor_tok,
-                        &self.dfl_proj_buf,
-                        &self.dfl_cands_buf,
-                        &self.dfl_scores_buf,
-                        (n_slots, top_k),
-                        mask_id,
-                    ) {
-                        Ok(chosen) => {
-                            out.copy_from_slice(&chosen[..n_slots]);
-                            return out;
-                        }
-                        Err(err) => {
-                            eprintln!("  [warn] dflash selector error: {err}; falling back");
-                        }
+                    Err(err) => {
+                        eprintln!("  [warn] dflash selector error: {err}; falling back");
                     }
                 }
             }
         }
-        let scores_slice = has_scores.then_some(self.dfl_scores_buf.as_slice());
         if let Ok(chosen) = crate::selector::select_argmax(
-            &self.dfl_cands_buf,
-            scores_slice,
+            cands,
+            scores,
             n_slots,
             top_k,
             TOKEN_EMBD_VOCAB as usize,
@@ -506,6 +589,370 @@ impl Engine {
         out
     }
 
+    /// Pre-transposes all 8 rows of `feat_rows_out` -> `dfl_in[0]` while `ver_head_2stage` runs.
+    pub(super) fn pretranspose_feat_all8(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.dfl_in.is_empty() {
+            return Ok(());
+        }
+        let Some(fp) = self.slots.feat_rows_out else {
+            return Ok(());
+        };
+        let dst_slot = self.dfl_in[0];
+        let dst_sz = 8 * 10240 * 2;
+        if fp.size < dst_sz || dst_slot.size < dst_sz {
+            return Ok(());
+        }
+        self.invalidate_slot(fp, 0, dst_sz)?;
+        let src = unsafe { fp.as_slice(dst_sz) };
+        let dst = unsafe { dst_slot.as_mut_slice(dst_sz) };
+        let row_bytes = 2048 * 2;
+        for r in 0..8usize {
+            for l in 0..5usize {
+                let s_off = (l * 8 + r) * row_bytes;
+                let d_off = (r * 5 + l) * row_bytes;
+                dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepares `dfl_in[0..7]` for drafter execution.
+    pub(super) fn prepare_dfl_inputs(
+        &mut self,
+        inj_pos: i32,
+        inj_len: usize,
+        anchor_tok: u32,
+        feats_pretransposed: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.dfl_in.len() < 9 {
+            return Ok(());
+        }
+        let valid_r = inj_len.clamp(1, 8);
+        // [00] feats: transpose [5, 8, 2048] -> [8, 10240] bf16
+        if let Some(fp) = self.slots.feat_rows_out {
+            let dst_slot = self.dfl_in[0];
+            let dst_sz = 8 * 10240 * 2;
+            if fp.size >= dst_sz && dst_slot.size >= dst_sz {
+                let row_bytes = 2048 * 2;
+                let dst = unsafe { dst_slot.as_mut_slice(dst_sz) };
+                if !feats_pretransposed {
+                    let layer_stride = 8 * row_bytes;
+                    if valid_r >= 5 {
+                        self.invalidate_slot(fp, 0, dst_sz)?;
+                    } else {
+                        for l in 0..5usize {
+                            self.invalidate_slot(fp, l * layer_stride, valid_r * row_bytes)?;
+                        }
+                    }
+                    let src = unsafe { fp.as_slice(dst_sz) };
+                    for r in 0..valid_r {
+                        for l in 0..5usize {
+                            let s_off = (l * 8 + r) * row_bytes;
+                            let d_off = (r * 5 + l) * row_bytes;
+                            dst[d_off..d_off + row_bytes]
+                                .copy_from_slice(&src[s_off..s_off + row_bytes]);
+                        }
+                    }
+                }
+                if valid_r < 8 {
+                    let z_off = valid_r * 5 * row_bytes;
+                    dst[z_off..dst_sz].fill(0);
+                }
+                self.flush_slot(dst_slot, 0, dst_sz)?;
+            }
+        }
+        // [01] emb: row 0 is anchor token.
+        if let Some(ref mmap) = self.gguf_mmap {
+            let dst_slot = self.dfl_in[1];
+            let row_bytes = TOKEN_EMBD_ROW_BYTES as usize;
+            let clamped = u64::from(anchor_tok).min(TOKEN_EMBD_VOCAB - 1);
+            if let Some(src_row) = mmap.slice(
+                TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
+                row_bytes,
+            ) {
+                let dst = unsafe { dst_slot.as_mut_slice(row_bytes) };
+                dst.copy_from_slice(src_row);
+                self.flush_slot(dst_slot, 0, row_bytes)?;
+            }
+        }
+        // [02] bias: [8, 2064] f32 with Mask::Back(2047) sliding-window eviction
+        {
+            let dst_slot = self.dfl_in[2];
+            let dst_sz = 8 * 2064 * 4;
+            let dst_f32 =
+                unsafe { std::slice::from_raw_parts_mut(dst_slot.vir as *mut f32, 8 * 2064) };
+            let inj_u = inj_pos.max(0) as usize;
+            let ring_full = inj_u >= 2048;
+            let ring_head = inj_u % 2048;
+            for r in 0..8usize {
+                let row = &mut dst_f32[r * 2064..(r + 1) * 2064];
+                let mask_oldest = valid_r + r + 1;
+                if !ring_full {
+                    let q_pos = inj_u + valid_r + r;
+                    let valid_start = (q_pos + 1).saturating_sub(2048).min(inj_u);
+                    if valid_start > 0 {
+                        row[..valid_start].fill(-1.0e4);
+                    }
+                    if inj_u > valid_start {
+                        row[valid_start..inj_u].fill(0.0);
+                    }
+                    if inj_u < 2048 {
+                        row[inj_u..2048].fill(-1.0e4);
+                    }
+                } else {
+                    row[..2048].fill(0.0);
+                    // Evict mask_oldest entries starting at ring_head (wrapping mod 2048).
+                    let end = ring_head + mask_oldest;
+                    if end <= 2048 {
+                        row[ring_head..end].fill(-1.0e4);
+                    } else {
+                        row[ring_head..2048].fill(-1.0e4);
+                        row[..(end - 2048)].fill(-1.0e4);
+                    }
+                }
+                row[2048..2048 + valid_r].fill(0.0);
+                if valid_r < 8 {
+                    row[2048 + valid_r..2056].fill(-1.0e4);
+                }
+                row[2056..2056 + r + 1].fill(0.0);
+                if r + 1 < 8 {
+                    row[2056 + r + 1..2064].fill(-1.0e4);
+                }
+            }
+            self.flush_slot(dst_slot, 0, dst_sz)?;
+        }
+        // [03..06] DFlash2 head_dim=128 RoPE via precomputed growable table
+        let pos_after = inj_pos + valid_r as i32;
+        let max_p = (pos_after.max(0) as usize) + 8;
+        self.dfl_rope.ensure(max_p);
+        for (slot_idx, (base_pos, is_sin)) in [
+            (3usize, (inj_pos, false)),
+            (4usize, (inj_pos, true)),
+            (5usize, (pos_after, false)),
+            (6usize, (pos_after, true)),
+        ] {
+            let dst_slot = self.dfl_in[slot_idx];
+            let dst_f32 =
+                unsafe { std::slice::from_raw_parts_mut(dst_slot.vir as *mut f32, 8 * 64) };
+            for r in 0..8usize {
+                let p = (base_pos + r as i32).max(0) as usize;
+                let src = if is_sin {
+                    self.dfl_rope.sin_row(p)
+                } else {
+                    self.dfl_rope.cos_row(p)
+                };
+                dst_f32[r * 64..(r + 1) * 64].copy_from_slice(src);
+            }
+            self.flush_slot(dst_slot, 0, 8 * 64 * 4)?;
+        }
+        Ok(())
+    }
+
+    /// Copies accepted DFlash KV rows with coalesced flushes.
+    pub(super) fn copy_dfl_kv(
+        &self,
+        inj_pos: i32,
+        inj_len: usize,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if self.dfl_in.len() < 9 || self.dfl_out.len() < 2 {
+            return Ok(());
+        }
+        let n_rows = inj_len.clamp(1, 8);
+        let row_bytes = 128 * 2;
+        let start_win = (inj_pos.max(0) as usize) % 2048;
+        let contiguous = start_win + n_rows <= 2048;
+        for (out_i, in_i) in [(0usize, 7usize), (1usize, 8usize)] {
+            let s_slot = self.dfl_out[out_i];
+            let d_slot = self.dfl_in[in_i];
+            let s_sz = 5 * 2 * 8 * row_bytes;
+            let d_sz = 5 * 2 * 2048 * row_bytes;
+            self.invalidate_slot(s_slot, 0, s_sz)?;
+            let src = unsafe { s_slot.as_slice(s_sz) };
+            let dst = unsafe { d_slot.as_mut_slice(d_sz) };
+            if contiguous {
+                let span = n_rows * row_bytes;
+                for h in 0..10usize {
+                    let s_off = (h * 8) * row_bytes;
+                    let d_off = (h * 2048 + start_win) * row_bytes;
+                    dst[d_off..d_off + span].copy_from_slice(&src[s_off..s_off + span]);
+                    self.flush_slot(d_slot, d_off, span)?;
+                }
+            } else {
+                let first_n = 2048 - start_win;
+                let second_n = n_rows - first_n;
+                let first_span = first_n * row_bytes;
+                let second_span = second_n * row_bytes;
+                for h in 0..10usize {
+                    let s_off0 = (h * 8) * row_bytes;
+                    let d_off0 = (h * 2048 + start_win) * row_bytes;
+                    dst[d_off0..d_off0 + first_span]
+                        .copy_from_slice(&src[s_off0..s_off0 + first_span]);
+                    self.flush_slot(d_slot, d_off0, first_span)?;
+
+                    let s_off1 = (h * 8 + first_n) * row_bytes;
+                    let d_off1 = (h * 2048) * row_bytes;
+                    dst[d_off1..d_off1 + second_span]
+                        .copy_from_slice(&src[s_off1..s_off1 + second_span]);
+                    self.flush_slot(d_slot, d_off1, second_span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Launches `loop_model` (only, no head) asynchronously on the NPU stream.
+    pub(super) fn launch_loop_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match &mut self.backend {
+            ExecBackend::AsyncInterp {
+                stream,
+                loop_task,
+                ver_done,
+                ver_inflight_tid,
+                ..
+            } => {
+                let tid = stream.enqueue_tracked(loop_task, ver_done)?;
+                *ver_inflight_tid = Some(tid);
+                Ok(())
+            }
+            ExecBackend::SyncEngine { loop_model, .. } => {
+                let out_virs: Vec<u64> = self.loop_out.iter().map(|s| s.vir).collect();
+                self.ctx.run_sync(loop_model, &self.loop_in, &out_virs)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Launches verify8 and head chained on NpuStream.
+    pub(super) fn launch_verify_chain_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let feat_ovl = self.feat_overlap && self.dflash;
+        match &mut self.backend {
+            ExecBackend::AsyncInterp {
+                stream,
+                loop_task,
+                head_task,
+                loop_done,
+                ver_done,
+                loop_inflight_tid,
+                ver_inflight_tid,
+                ..
+            } => {
+                if feat_ovl {
+                    let ltid = stream.enqueue_tracked(loop_task, loop_done)?;
+                    let htid = stream.enqueue_tracked(head_task, ver_done)?;
+                    *loop_inflight_tid = Some(ltid);
+                    *ver_inflight_tid = Some(htid);
+                } else {
+                    let tid = stream.submit_chain(&[loop_task, head_task], ver_done)?;
+                    *loop_inflight_tid = None;
+                    *ver_inflight_tid = Some(tid);
+                }
+                Ok(())
+            }
+            ExecBackend::SyncEngine {
+                loop_model,
+                head_model,
+                ..
+            } => {
+                let loop_outs: Vec<u64> = self.loop_out.iter().map(|s| s.vir).collect();
+                let head_outs: Vec<u64> = self.head_out.iter().map(|s| s.vir).collect();
+                self.ctx.run_sync(loop_model, &self.loop_in, &loop_outs)?;
+                self.ctx.run_sync(head_model, &self.head_in, &head_outs)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn wait_slot(&mut self, which: u8) -> Result<bool, Box<dyn std::error::Error>> {
+        if let ExecBackend::AsyncInterp {
+            stream,
+            wait_mode,
+            loop_done,
+            ver_done,
+            dfl_done,
+            loop_inflight_tid,
+            ver_inflight_tid,
+            dfl_inflight_tid,
+            ..
+        } = &mut self.backend
+        {
+            let (tok, tid_slot) = match which {
+                0 => (loop_done, loop_inflight_tid),
+                1 => (ver_done, ver_inflight_tid),
+                _ => (dfl_done, dfl_inflight_tid),
+            };
+            if let Some(tid) = tid_slot.take() {
+                if let Err(err) = tok.wait(*wait_mode, DFL_TASK_TIMEOUT_MS) {
+                    let _ = stream.cancel_task(tid);
+                    return Err(err.into());
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Waits for `loop_model` before `head_model` finishes.
+    pub(super) fn wait_loop_async(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+        self.wait_slot(0)
+    }
+
+    /// Waits for the in-flight loop or verify+head chain to finish.
+    pub(super) fn wait_verify_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = self.wait_slot(1)?;
+        Ok(())
+    }
+
+    /// Launches `dfl_model` asynchronously on the NPU stream.
+    pub(super) fn launch_dfl_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match &mut self.backend {
+            ExecBackend::AsyncInterp {
+                stream,
+                dfl_task: Some(task),
+                dfl_done,
+                dfl_inflight_tid,
+                ..
+            } => {
+                let tid = stream.enqueue_tracked(task, dfl_done)?;
+                *dfl_inflight_tid = Some(tid);
+                Ok(())
+            }
+            ExecBackend::AsyncInterp { dfl_task: None, .. } => Ok(()),
+            ExecBackend::SyncEngine {
+                dfl_model: Some(dfl),
+                ..
+            } => {
+                let in_virs: Vec<u64> = self.dfl_in.iter().map(|s| s.vir).collect();
+                let out_virs: Vec<u64> = self.dfl_out.iter().map(|s| s.vir).collect();
+                self.ctx.run_sync(dfl, &in_virs, &out_virs)?;
+                Ok(())
+            }
+            ExecBackend::SyncEngine {
+                dfl_model: None, ..
+            } => Ok(()),
+        }
+    }
+
+    /// Waits for the in-flight `dfl_model` task to finish.
+    pub(super) fn wait_dfl_async(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = self.wait_slot(2)?;
+        Ok(())
+    }
+
+    /// Decodes `head_out[0]` after `wait_verify_async`.
+    pub(super) fn decode_head_output(&self) -> Result<Vec<i32>, Box<dyn std::error::Error>> {
+        let mut argmaxes = Vec::new();
+        if let Some(&out0) = self.head_out.first() {
+            let inv_sz = head_read_bytes(self.head_out_kind).max(64);
+            self.invalidate_slot(out0, 0, inv_sz)?;
+            let raw = unsafe { out0.as_slice(inv_sz) };
+            argmaxes = decode_head(self.head_out_kind, raw)?;
+        }
+        if argmaxes.is_empty() {
+            argmaxes.push(0);
+        }
+        Ok(argmaxes)
+    }
+
     pub(super) fn run_dflash_draft(
         &mut self,
         inj_pos: i32,
@@ -513,169 +960,10 @@ impl Engine {
         anchor_tok: u32,
         mask_id: u32,
     ) -> Result<[u32; 7], Box<dyn std::error::Error>> {
-        use tessera_gpukit::device::Device;
-        let Some(ref dfl) = self.dfl_model else {
-            return Ok([mask_id; 7]);
-        };
-        if self.dfl_in.len() >= 9 {
-            // [00] feats: transpose [5, 8, 2048] -> [8, 10240] bf16
-            if let Some((fp, fsz)) = self.slots.feat_rows_out {
-                let _ = self.ctx.invalidate_cache(fp, fsz);
-                let dst_ptr = self.dfl_in[0];
-                let dst_sz = 8 * 10240 * 2;
-                if fsz >= dst_sz
-                    && let (Some(sm), Some(dm)) = (
-                        self.ctx.mapped(fp, dst_sz),
-                        self.ctx.mapped(dst_ptr, dst_sz),
-                    )
-                {
-                    let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), dst_sz) };
-                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
-                    let row_bytes = 2048 * 2;
-                    let valid_r = inj_len.clamp(1, 8);
-                    for l in 0..5usize {
-                        for r in 0..8usize {
-                            let d_off = (r * 5 + l) * row_bytes;
-                            if r < valid_r {
-                                let s_off = (l * 8 + r) * row_bytes;
-                                dst[d_off..d_off + row_bytes]
-                                    .copy_from_slice(&src[s_off..s_off + row_bytes]);
-                            } else {
-                                dst[d_off..d_off + row_bytes].fill(0);
-                            }
-                        }
-                    }
-                    let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
-                }
-            }
-            // [01] emb: BF16 embeddings for [newly_accepted_anchor, MASK x 7]
-            if let Some(ref file) = self.gguf_file {
-                use std::os::unix::fs::FileExt;
-                let dst_ptr = self.dfl_in[1];
-                let dst_sz = 8 * 2048 * 2;
-                if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
-                    let mut draft_emb = [mask_id; 8];
-                    draft_emb[0] = anchor_tok;
-                    for (r, &tid) in draft_emb.iter().enumerate() {
-                        let clamped = u64::from(tid).min(TOKEN_EMBD_VOCAB - 1);
-                        let off = r * (TOKEN_EMBD_ROW_BYTES as usize);
-                        let _ = file.read_exact_at(
-                            &mut dst[off..off + TOKEN_EMBD_ROW_BYTES as usize],
-                            TOKEN_EMBD_OFFSET + clamped * TOKEN_EMBD_ROW_BYTES,
-                        );
-                    }
-                    let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
-                }
-            }
-            // [02] bias: [8, 2064] f32 with Mask::Back(2047) sliding-window eviction
-            {
-                let dst_ptr = self.dfl_in[2];
-                let dst_sz = 8 * 2064 * 4;
-                if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
-                    let neg = (-1.0e4f32).to_le_bytes();
-                    let zero = 0.0f32.to_le_bytes();
-                    let inj_u = inj_pos.max(0) as usize;
-                    let inj_valid = inj_len.clamp(1, 8);
-                    let ring_full = inj_u >= 2048;
-                    let ring_head = inj_u % 2048;
-                    for r in 0..8usize {
-                        let mask_oldest = inj_valid + r + 1;
-                        let q_pos = inj_u + inj_valid + r;
-                        for c in 0..2064usize {
-                            let valid = if c < 2048 {
-                                if ring_full {
-                                    let age = (c + 2048 - ring_head) % 2048;
-                                    age >= mask_oldest
-                                } else {
-                                    c < inj_u && q_pos - c < 2048
-                                }
-                            } else if c < 2056 {
-                                c < 2048 + inj_valid
-                            } else {
-                                (c - 2056) <= r
-                            };
-                            let off = (r * 2064 + c) * 4;
-                            dst[off..off + 4].copy_from_slice(if valid { &zero } else { &neg });
-                        }
-                    }
-                    let _ = self.ctx.flush_cache(dst_ptr, dst_sz);
-                }
-            }
-            // [03..06] DFlash2 head_dim=128 RoPE (64 distinct freqs, theta=1e7)
-            let pos_after = inj_pos + inj_len.clamp(1, 8) as i32;
-            for (slot, (base_pos, is_sin)) in [
-                (3usize, (inj_pos, false)),
-                (4usize, (inj_pos, true)),
-                (5usize, (pos_after, false)),
-                (6usize, (pos_after, true)),
-            ] {
-                let dst_ptr = self.dfl_in[slot];
-                let dst_sz = 8 * 64 * 4;
-                if let Some(dm) = self.ctx.mapped(dst_ptr, dst_sz) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), dst_sz) };
-                    for r in 0..8usize {
-                        let p = (base_pos + r as i32).max(0) as f64;
-                        let d_off = r * 64 * 4;
-                        for i in 0..64usize {
-                            let inv = 10_000_000.0f64.powf(-((2 * i) as f64) / 128.0);
-                            let angle = p * inv;
-                            let val = (if is_sin { angle.sin() } else { angle.cos() }) as f32;
-                            dst[d_off + i * 4..d_off + i * 4 + 4]
-                                .copy_from_slice(&val.to_le_bytes());
-                        }
-                    }
-                    self.ctx.flush_cache(dst_ptr, dst_sz)?;
-                }
-            }
-        }
-        self.ctx.run_sync(dfl, &self.dfl_in, &self.dfl_out)?;
-        // Copy accepted rows 0..inj_len with % 2048 ring wrap.
-        if self.dfl_in.len() >= 9 && self.dfl_out.len() >= 2 {
-            let n_rows = inj_len.clamp(1, 8);
-            let row_bytes = 128 * 2;
-            for (out_i, in_i) in [(0usize, 7usize), (1usize, 8usize)] {
-                let s_ptr = self.dfl_out[out_i];
-                let d_ptr = self.dfl_in[in_i];
-                let s_sz = 5 * 2 * 8 * row_bytes;
-                let d_sz = 5 * 2 * 2048 * row_bytes;
-                self.ctx.invalidate_cache(s_ptr, s_sz)?;
-                if let (Some(sm), Some(dm)) =
-                    (self.ctx.mapped(s_ptr, s_sz), self.ctx.mapped(d_ptr, d_sz))
-                {
-                    let src = unsafe { std::slice::from_raw_parts(sm.as_ptr(), s_sz) };
-                    let dst = unsafe { std::slice::from_raw_parts_mut(dm.as_ptr(), d_sz) };
-                    for r in 0..n_rows {
-                        let win_pos = ((inj_pos + r as i32).max(0) as usize) % 2048;
-                        for h in 0..10usize {
-                            let s_off = (h * 8 + r) * row_bytes;
-                            let d_off = (h * 2048 + win_pos) * row_bytes;
-                            dst[d_off..d_off + row_bytes]
-                                .copy_from_slice(&src[s_off..s_off + row_bytes]);
-                            self.ctx.flush_cache(d_ptr + d_off as u64, row_bytes)?;
-                        }
-                    }
-                }
-            }
-        }
-        if self.diag && inj_pos <= 6 {
-            for (i, (&ptr, sp)) in self.dfl_out.iter().zip(dfl.outputs()).enumerate() {
-                let take = (sp.bytes as usize).clamp(4, 64);
-                let _ = self.ctx.invalidate_cache(ptr, take);
-                if let Some(m) = self.ctx.mapped(ptr, take) {
-                    let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), take) };
-                    let vals: Vec<i32> = s
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .take(8)
-                        .map(|c| i32::from_le_bytes(*c))
-                        .collect();
-                    eprintln!("  [dfl_out {i:02}] i32={vals:?}");
-                }
-            }
-        }
+        self.prepare_dfl_inputs(inj_pos, inj_len, anchor_tok, false)?;
+        self.launch_dfl_async()?;
+        self.wait_dfl_async()?;
+        self.copy_dfl_kv(inj_pos, inj_len)?;
         Ok(self.read_draft_tokens(anchor_tok, mask_id))
     }
 
@@ -688,143 +976,8 @@ impl Engine {
         prev_accepted: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.write_step_state(pos, kv_len, toks, history, prev_accepted)?;
-        self.ctx
-            .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
-        Ok(())
-    }
-
-    pub(super) fn step_batch(
-        &mut self,
-        pos: i32,
-        kv_len: i32,
-        toks: &[u32],
-        history: &[u32],
-        prev_accepted: usize,
-    ) -> Result<(f64, Vec<i32>), Box<dyn std::error::Error>> {
-        use std::time::Instant;
-        use tessera_gpukit::device::Device;
-
-        let tok_id = *toks.first().unwrap_or(&0);
-        self.write_step_state(pos, kv_len, toks, history, prev_accepted)?;
-        let t0 = Instant::now();
-        self.ctx
-            .run_sync(&self.loop_model, &self.loop_in, &self.loop_out)?;
-        self.ctx
-            .run_sync(&self.head_model, &self.head_in, &self.head_out)?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        if self.diag && pos == 0 && self.dflash {
-            for (name, ptr, sz) in &self.ver_probe {
-                let _ = self.ctx.invalidate_cache(*ptr, *sz);
-                if let Some(m) = self.ctx.mapped(*ptr, *sz) {
-                    let s = unsafe { std::slice::from_raw_parts(m.as_ptr(), *sz) };
-                    let nz_bytes = s.iter().filter(|&&b| b != 0).count();
-                    if nz_bytes > 0 {
-                        eprintln!("  [probe pos=0] {name} bytes={sz} nz_bytes={nz_bytes}");
-                    }
-                }
-            }
-        }
-        if self.diag && pos <= 6 {
-            let mut in_stat = (0.0f32, 0.0f32, 0usize, 0usize);
-            if let Some((in0, sz)) = self.slots.res_in {
-                let mut raw = vec![0u8; sz];
-                self.ctx.download(in0, &mut raw)?;
-                in_stat = f32_stats(&raw);
-            }
-            let mut res_stat = (0.0f32, 0.0f32, 0usize, 0usize);
-            if let Some(&loop_out0) = self.loop_out.first() {
-                let sz = self.loop_model.outputs()[0].bytes.max(64) as usize;
-                self.ctx.invalidate_cache(loop_out0, sz)?;
-                let mut raw = vec![0u8; sz];
-                self.ctx.download(loop_out0, &mut raw)?;
-                res_stat = f32_stats(&raw);
-            }
-            let mut gdn_stat = (0.0f32, 0.0f32, 0usize, 0usize);
-            if let Some((gp, gsz)) = self.slots.gdn_state {
-                let take = gsz.min(1024 * 1024);
-                let _ = self.ctx.invalidate_cache(gp, take);
-                let mut raw = vec![0u8; take];
-                if self.ctx.download(gp, &mut raw).is_ok() {
-                    gdn_stat = f32_stats(&raw);
-                }
-            }
-            let mut fold_nz = 0usize;
-            if let Some((fp, fsz)) = self.slots.gdn_state_fold {
-                let take = fsz.min(1024 * 1024);
-                let _ = self.ctx.invalidate_cache(fp, take);
-                let mut raw = vec![0u8; take];
-                if self.ctx.download(fp, &mut raw).is_ok() {
-                    fold_nz = f32_stats(&raw).3;
-                }
-            }
-            let mut conv_nz = 0usize;
-            if let Some((cp, csz)) = self.slots.gdn_conv {
-                let take = csz.min(256 * 1024);
-                let _ = self.ctx.invalidate_cache(cp, take);
-                let mut raw = vec![0u8; take];
-                if self.ctx.download(cp, &mut raw).is_ok() {
-                    conv_nz = f32_stats(&raw).3;
-                }
-            }
-            let active = if pos > 0 && !self.state_active_zero {
-                1.0f32
-            } else {
-                0.0f32
-            };
-            eprintln!(
-                "  [diag] pos={pos} kv_len={kv_len} tok={tok_id} active={active} res_in=({:.3},{:.3},nan={},nz={}) res_out=({:.3},{:.3},nan={},nz={}) gdn=({:.3},{:.3},nan={},nz={}) fold_nz={fold_nz} conv_nz={conv_nz}",
-                in_stat.0,
-                in_stat.1,
-                in_stat.2,
-                in_stat.3,
-                res_stat.0,
-                res_stat.1,
-                res_stat.2,
-                res_stat.3,
-                gdn_stat.0,
-                gdn_stat.1,
-                gdn_stat.2,
-                gdn_stat.3
-            );
-        }
-
-        let mut argmaxes = Vec::new();
-        if let Some(&out0) = self.head_out.first() {
-            let inv_sz = head_read_bytes(self.head_out_kind).max(64);
-            self.ctx.invalidate_cache(out0, inv_sz)?;
-            let mapped = self.ctx.mapped(out0, inv_sz).ok_or("head_out unmapped")?;
-            let raw = unsafe { std::slice::from_raw_parts(mapped.as_ptr(), inv_sz) };
-            argmaxes = decode_head(self.head_out_kind, raw)?;
-            if self.diag && pos <= 6 {
-                match self.head_out_kind {
-                    HeadOutput::LogitsF32 { vocab, .. } => {
-                        let st = f32_stats(&raw[..vocab * 4]);
-                        eprintln!(
-                            "  [diag] pos={pos} q={} logits=(min={:.4},max={:.4},nan={},nz={}) argmax={}",
-                            toks.len(),
-                            st.0,
-                            st.1,
-                            st.2,
-                            st.3,
-                            argmaxes.first().copied().unwrap_or(0)
-                        );
-                    }
-                    HeadOutput::TokenIds { .. } | HeadOutput::LogitsBf16 { .. } => {
-                        eprintln!(
-                            "  [diag] pos={pos} q={} head_out={:?} ids={:?}",
-                            toks.len(),
-                            self.head_out_kind,
-                            argmaxes
-                        );
-                    }
-                }
-            }
-        }
-        if argmaxes.is_empty() {
-            argmaxes.push(0);
-        }
-        Ok((elapsed_ms, argmaxes))
+        self.launch_loop_async()?;
+        self.wait_verify_async()
     }
 
     pub(super) fn step(
@@ -834,43 +987,14 @@ impl Engine {
         tok_id: u32,
         history: &[u32],
     ) -> Result<(f64, i32), Box<dyn std::error::Error>> {
+        use std::time::Instant;
         let prev = if pos > 0 { 1 } else { 0 };
-        let (ms, v) = self.step_batch(pos, kv_len, &[tok_id], history, prev)?;
-        Ok((ms, v[0]))
+        self.write_step_state(pos, kv_len, &[tok_id], history, prev)?;
+        let t0 = Instant::now();
+        self.launch_verify_chain_async()?;
+        self.wait_verify_async()?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let argmaxes = self.decode_head_output()?;
+        Ok((elapsed_ms, argmaxes[0]))
     }
-}
-
-pub(super) fn f32_stats(raw: &[u8]) -> (f32, f32, usize, usize) {
-    let mut mn = f32::INFINITY;
-    let mut mx = f32::NEG_INFINITY;
-    let mut nan = 0usize;
-    let mut nz = 0usize;
-    for c in raw.as_chunks::<4>().0 {
-        let v = f32::from_le_bytes(*c);
-        if v.is_nan() {
-            nan += 1;
-        } else {
-            if v < mn {
-                mn = v;
-            }
-            if v > mx {
-                mx = v;
-            }
-            if v != 0.0 {
-                nz += 1;
-            }
-        }
-    }
-    (mn, mx, nan, nz)
-}
-
-pub(super) fn manifest_names(manifest: &serde_json::Value, key: &str) -> Vec<String> {
-    manifest["kernels"][key]["in"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v["name"].as_str().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
 }
