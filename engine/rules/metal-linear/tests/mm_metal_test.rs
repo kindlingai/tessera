@@ -512,8 +512,8 @@ fn tx_g17d_split_schedule() {
     let ls = |plat: &Platform, m: u64, n: u64, k: u64, specs: &[&str]| {
         let p = lower_v(&tuned(&on_metal(plat, "mxfp8", true), specs), 0, m, n, k);
         let ((a, d, th), s) = (grid(&p.steps[0]), &p.steps[0]);
-        let (e, smem) = (s.kernel.source().entry(), s.kernel.needs().group_bytes);
-        (e.to_string(), a, d, th, smem, p.steps.len())
+        let e = s.kernel.source().entry().to_string();
+        (e, a, d, th, s.kernel.needs().group_bytes, p.steps.len())
     };
     // Pre-g17 keeps legacy tx_split_goal=240 and tx_split_min_k=2048 defaults.
     let pre_dev = Device::guess(&host())
@@ -525,7 +525,8 @@ fn tx_g17d_split_schedule() {
         let p = lower(&vocab_in(16, k, n, 0, true), 0, &[(Rows, 16)], &pre_dev).unwrap();
         let s = p.steps.iter().find(|s| s.rule == "mm_metal").unwrap();
         let ((a, d, _), smem) = (grid(s), s.kernel.needs().group_bytes);
-        let got = (s.kernel.source().entry(), a, d, smem);
+        let src = s.kernel.source();
+        let got = (src.entry(), a, d, smem);
         assert_eq!(got, ("mm_tx16_xbf_mxfp8", want_a, 1, 5632));
         assert!(
             p.steps
