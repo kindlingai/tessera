@@ -7,14 +7,15 @@ use tessera_attention as _;
 use tessera_kernels as _;
 
 use common::{
-    close, delta_feeds, kept_feeds, noise, ragged_kept, ragged_scaled, rows, run_step as step_plan,
+    close, delta_feeds, delta_spec, kept_feeds, native, noise, only_kernels, ragged_kept,
+    ragged_scaled, rows, run_step as step_plan, with_native,
 };
 
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_graph::{Dim, Graph};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::kept;
-use tessera_lower::{Cache, Device, Pick, Settings, View, lower, rules};
+use tessera_lower::{Cache, Device, View, lower, rules};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::{Noise, fill, graphs, max_abs_diff};
@@ -126,31 +127,16 @@ fn gpu_rules_match() {
 /// Filtered values, then six value heads over two key heads.
 #[test]
 fn delta_matches_interp() {
-    let g = graphs::delta_rule(&graphs::DeltaRule {
-        seqs: 2,
-        context: 64,
-        max_rows: None,
-        heads: 6,
-        kv_heads: 2,
-        dk: 16,
-        dv: 8,
-        decay: graphs::Decay::Scalar,
-        taps: 4,
-    });
+    let g = graphs::delta_rule(&delta_spec(64, 6, graphs::Decay::Scalar, 4));
     let mut draws = Noise(7);
     let taps = noise(vec![48, 4], &mut draws);
-    let native = Settings {
-        backend: Pick::Cpu,
-        ..host()
-    };
-    for settings in runs().into_iter().chain([native]) {
+    let ours = |n: &str| n.ends_with("delta") || n.ends_with("conv");
+    for settings in with_native() {
         let device = Device::guess(&settings);
         let inputs = delta_feeds(&[2, 50], DELTA, &mut draws);
         let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
         let plan = lower(&g, 0, &[(Seqs, 2), (Context, 50)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        let ours = |n: &&str| n.ends_with("delta") || n.ends_with("conv");
-        assert!(names.iter().all(ours), "{names:?}");
+        only_kernels(&plan, ours);
         let mut runner = open(plan, &settings).unwrap();
         runner.load(0, taps.view()).unwrap();
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
@@ -163,8 +149,7 @@ fn delta_matches_interp() {
             let want = run(&g, std::slice::from_ref(&taps), 0, &inputs).unwrap();
             let sizes = [(Seqs, 2), (Context, len as u64)];
             let (plan, bound) = plans.upto(&g, 0, &sizes, &[Context], &device).unwrap();
-            let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-            assert!(names.iter().all(ours), "{names:?}");
+            only_kernels(plan, ours);
             let slot = plan.outputs[0].slot;
             runner.replan(plan).unwrap();
             runner.bind_all(&bound);
@@ -421,10 +406,7 @@ fn cpu_ssm_matches_interp() {
         ..spec
     });
     let mut draws = Noise(19);
-    let native = Settings {
-        backend: Pick::Cpu,
-        ..host()
-    };
+    let native = native();
     let device = Device::guess(&native);
     let ins = [
         noise(vec![2, 6, 4, 4], &mut draws),

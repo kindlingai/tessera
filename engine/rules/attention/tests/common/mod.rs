@@ -4,7 +4,7 @@ use tessera_gpukit::backend::Backend;
 use tessera_graph::DimName::{self, Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::{DType, Dim, Graph, TensorType};
 use tessera_interp::Tensor;
-use tessera_lower::{Device, Limits, Plan, Platform, Settings};
+use tessera_lower::{Device, Limits, Pick, Plan, Platform, Settings};
 use tessera_run::{Run, open};
 use tessera_run_device::testing::{host, runs};
 use tessera_testkit::graphs::{self, ConvPost};
@@ -111,6 +111,40 @@ pub fn ragged_scaled(bounds: [u64; 3], mask: (Mask, f32), dims3: [u64; 3], sinks
 pub fn noise(shape: Vec<usize>, draws: &mut Noise) -> Tensor {
     let data = (0..shape.iter().product()).map(|_| draws.draw()).collect();
     Tensor::f32(shape, data)
+}
+
+/// The CPU rules on this host.
+pub fn native() -> Settings {
+    Settings {
+        backend: Pick::Cpu,
+        ..host()
+    }
+}
+
+/// Every test run, then the CPU rules.
+pub fn with_native() -> Vec<Settings> {
+    runs().into_iter().chain([native()]).collect()
+}
+
+/// Whole delta rule: two sequences, two key heads.
+pub fn delta_spec(context: u64, heads: u64, decay: graphs::Decay, taps: u64) -> graphs::DeltaRule {
+    graphs::DeltaRule {
+        seqs: 2,
+        context,
+        max_rows: None,
+        heads,
+        kv_heads: 2,
+        dk: 16,
+        dv: 8,
+        decay,
+        taps,
+    }
+}
+
+/// Asserts every kernel of `plan` is `ours`.
+pub fn only_kernels(plan: &Plan, ours: fn(&str) -> bool) {
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
+    assert!(names.iter().all(|n| ours(n)), "{names:?}");
 }
 
 /// Unit keys, values, negative decays and rates after `lead`.

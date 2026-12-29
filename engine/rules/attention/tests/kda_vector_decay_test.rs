@@ -6,12 +6,12 @@ mod common;
 use tessera_attention as _;
 use tessera_kernels as _;
 
-use common::{close, delta_feeds, rows, run_step};
+use common::{close, delta_feeds, delta_spec, only_kernels, rows, run_step, with_native};
 use tessera_graph::DimName::{Context, Rows, Seqs};
 use tessera_interp::{Store, Tensor, run, run_kept};
 use tessera_lower::{Device, Pick, Settings, lower};
 use tessera_run::open;
-use tessera_run_device::testing::{host, runs};
+use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, cosine_f32, graphs};
 
 fn check_parity(got: &Tensor, want: &Tensor, label: &str) {
@@ -26,30 +26,15 @@ const KDA: [&[usize]; 4] = [&[2, 16], &[4, 8], &[4, 16], &[4]];
 /// Whole and ragged KDA vector decay match the interpreter.
 #[test]
 fn delta_kda_matches_interp() {
-    let spec = graphs::DeltaRule {
-        seqs: 2,
-        context: 32,
-        max_rows: None,
-        heads: 4,
-        kv_heads: 2,
-        dk: 16,
-        dv: 8,
-        decay: graphs::Decay::Vector,
-        taps: 0,
-    };
+    let spec = delta_spec(32, 4, graphs::Decay::Vector, 0);
     let g = graphs::delta_rule(&spec);
     let mut draws = Noise(17);
     let inputs = delta_feeds(&[2, 24], KDA, &mut draws);
     let want = run(&g, &[], 0, &inputs).unwrap();
-    let native = Settings {
-        backend: Pick::Cpu,
-        ..host()
-    };
-    for settings in runs().into_iter().chain([native.clone()]) {
+    for settings in with_native() {
         let device = Device::guess(&settings);
         let plan = lower(&g, 0, &[(Seqs, 2), (Context, 24)], &device).unwrap();
-        let names: Vec<&str> = plan.steps.iter().map(|s| s.kernel.name()).collect();
-        assert!(names.iter().all(|n| n.ends_with("delta")), "{names:?}");
+        only_kernels(&plan, |n| n.ends_with("delta"));
         let mut runner = open(plan, &settings).unwrap();
         let views: Vec<_> = inputs.iter().map(|t| t.view()).collect();
         let got = runner.run(&views).unwrap().remove(0);
@@ -62,7 +47,7 @@ fn delta_kda_matches_interp() {
         ..spec
     });
     let launches: [&[(u32, u32, u32)]; 2] = [&[(0, 0, 12), (1, 0, 7)], &[(0, 12, 1), (1, 7, 2)]];
-    for settings in runs().into_iter().chain([native]) {
+    for settings in with_native() {
         let (mut store, mut runner) = (Store::default(), None);
         for batch in launches {
             let (slots, positions) = rows(batch);
