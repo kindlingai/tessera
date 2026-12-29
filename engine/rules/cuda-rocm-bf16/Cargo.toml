@@ -8,7 +8,6 @@ description = "CUDA and ROCm BF16 decode projections and stacked matmul rules"
 
 [dependencies]
 tessera-composites = { workspace = true }
-tessera-cuda-relu2 = { workspace = true }
 tessera-device = { workspace = true }
 tessera-device-linear = { workspace = true }
 tessera-graph = { workspace = true }
