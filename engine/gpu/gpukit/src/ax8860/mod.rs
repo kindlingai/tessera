@@ -10,7 +10,7 @@ use std::ptr::{NonNull, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::device::{Caches, Device};
-use crate::launch::{KernelArgs, Launch};
+use crate::launch::{Bound, KernelArgs, Launch};
 use crate::platform::Asked;
 use crate::{Error, Limits, Platform, backend::Backend};
 use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
@@ -153,7 +153,7 @@ fn build_platform(api: &Api) -> Platform {
             lanes: 16,
             group_bytes: 0,
             group_threads: 1,
-            compiler: false,
+            compiler: true,
             msl_bfloat: true,
             tensor_ops: true,
             ..Limits::assumed()
@@ -375,20 +375,6 @@ impl Context {
             "AX_ENGINE_RunSync",
         )
     }
-
-    fn checked_span(&self, ptr: u64, len: usize) -> Result<(), Error> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let block = allocs
-            .get(&ptr)
-            .ok_or_else(|| Error::Ax8860(format!("unknown CMM pointer {ptr:#x}")))?;
-        if len > block.size {
-            return Err(Error::Ax8860(format!(
-                "CMM access out of bounds: {len} > {}",
-                block.size
-            )));
-        }
-        Ok(())
-    }
 }
 
 /// Process-wide cached context, opened lazily on first call.
@@ -415,11 +401,7 @@ impl Device for Context {
     }
 
     fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let block = allocs.get(&ptr)?;
-        if size > block.size {
-            return None;
-        }
+        self.resolve_span(ptr, size).ok()?;
         NonNull::new(ptr as *mut u8)
     }
 
@@ -427,7 +409,7 @@ impl Device for Context {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.checked_span(ptr, bytes.len())?;
+        self.resolve_span(ptr, bytes.len())?;
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
         Ok(())
     }
@@ -436,7 +418,7 @@ impl Device for Context {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.checked_span(ptr, bytes.len())?;
+        self.resolve_span(ptr, bytes.len())?;
         unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
         Ok(())
     }
@@ -445,7 +427,7 @@ impl Device for Context {
         if size == 0 {
             return Ok(());
         }
-        self.checked_span(ptr, size)?;
+        self.resolve_span(ptr, size)?;
         unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
         Ok(())
     }
@@ -454,16 +436,16 @@ impl Device for Context {
         if size == 0 || dst == src {
             return Ok(());
         }
-        self.checked_span(dst, size)?;
-        self.checked_span(src, size)?;
+        self.resolve_span(dst, size)?;
+        self.resolve_span(src, size)?;
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size) };
         Ok(())
     }
 
-    fn compile(&self, _source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
-        Err(Error::Ax8860(
-            "source compilation is unsupported; use Context::load_axmodel".to_string(),
-        ))
+    fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
+        let module = ax_tinyc::asm::parse(source).map_err(Error::Ax8860)?;
+        let bytes = ax_tinyc::asm::write_axmodel(&module).map_err(Error::Ax8860)?;
+        self.load_axmodel(&bytes)
     }
 
     fn finish(&self) -> Result<Option<f64>, Error> {
@@ -471,19 +453,43 @@ impl Device for Context {
     }
 }
 
+/// Split pointer arguments in `args` into `(inputs, outputs)`.
+pub(crate) fn split_launch_ptrs(
+    args: &KernelArgs,
+    n_in: usize,
+    n_out: usize,
+) -> Result<(Vec<u64>, Vec<u64>), Error> {
+    let mut ptrs: Vec<u64> = args
+        .bound()
+        .filter_map(|a| match a {
+            Bound::Pointer(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    if ptrs.len() != n_in + n_out {
+        return Err(Error::Ax8860(format!(
+            "launch pointer count mismatch: got {}, expected {}",
+            ptrs.len(),
+            n_in + n_out
+        )));
+    }
+    let outputs = ptrs.split_off(n_in);
+    Ok((ptrs, outputs))
+}
+
 impl Launch for Context {
     type Kernel = Kernel;
 
     fn launch(
         &self,
-        _kernel: &Self::Kernel,
+        kernel: &Self::Kernel,
         _grid: (u32, u32, u32),
         _block: (u32, u32, u32),
         _shared_bytes: u32,
-        _args: &mut KernelArgs,
+        args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        Err(Error::Ax8860(
-            "generic grid launch is unsupported; use Context::run_sync".to_string(),
-        ))
+        let (inputs, outputs) =
+            split_launch_ptrs(args, kernel.inputs().len(), kernel.outputs().len())?;
+        self.run_sync(kernel, &inputs, &outputs)
     }
 }
