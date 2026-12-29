@@ -111,10 +111,8 @@ fn release_rules_and_offer() {
     let cfg = parse_config(RELEASE_CFG, [2, 256]).unwrap();
     let got = [cfg.stack.layers, cfg.block_size, cfg.experts, cfg.top_k];
     assert_eq!((got, cfg.noise_token), ([3, 5, 128, 3], 128_799));
-    assert_eq!(
-        (cfg.target_layers, cfg.markov_rank),
-        (vec![37, 38, 39], 256)
-    );
+    assert_eq!(cfg.target_layers, [37, 38, 39]);
+    assert_eq!(cfg.markov_rank, 256);
     let wj = RELEASE_CFG.replace(
         r#""dspark_block_size":5"#,
         r#""dspark_block_size":5,"dspark_wide_block_size":7,"dspark_markov_shortlist":64"#,
