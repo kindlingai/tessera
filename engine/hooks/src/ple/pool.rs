@@ -533,7 +533,8 @@ impl super::PleInner {
                     pos0 = row.position as usize;
                 }
                 if is_mine(r) {
-                    let at = |p| (p >= pos0).then(|| rows[run_start + (p - pos0)].token as i32);
+                    let at =
+                        |p: usize| (p >= pos0).then(|| rows[run_start + (p - pos0)].token as i32);
                     self.queue_warm(row, max_ctx, head_shard, at);
                 }
             }
@@ -556,7 +557,7 @@ impl super::PleInner {
                 written.insert(pos, tok);
                 if is_mine(r) {
                     let (reset, pad) = (*reset, self.pad_token);
-                    let at = |p| written.get(&p).copied().or(reset.then_some(pad));
+                    let at = |p: usize| written.get(&p).copied().or(reset.then_some(pad));
                     self.queue_warm(row, max_ctx, head_shard, at);
                 }
             }
