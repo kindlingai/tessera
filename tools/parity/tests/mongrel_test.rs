@@ -320,7 +320,7 @@ fn qwen35_mhsp_parity() {
                 idx_hd: 0,
                 idx_kpool: 0,
                 ple_index: 0,
-                hc: 0,
+                hc: if label == "v2_q8" { 1 } else { 0 },
                 gdn_nk: dl.key_heads as u32,
                 gdn_nv: dl.value_heads as u32,
                 gdn_dk: dl.key_dim as u32,
@@ -369,7 +369,11 @@ fn qwen35_mhsp_parity() {
             ],
             ple_conv: Vec::new(),
             tok_hist: tok_hist.clone(),
-            last_h_nextn: Vec::new(),
+            last_h_nextn: if label == "v2_q8" {
+                vec![0.0f32; cfg.stack.hidden as usize]
+            } else {
+                Vec::new()
+            },
         };
         if label == "v2_bf16" {
             page.layers.reverse();

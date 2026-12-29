@@ -734,7 +734,7 @@ fn check_mkkv(plan: &MongrelPlan, page: &MongrelPage, mkkv: &MkkvPage) -> Result
 }
 
 fn check_mhsp(plan: &MongrelPlan, mhsp: &Qwen4StatePage) -> Result<(), MongrelError> {
-    if mhsp.header.has_mtp != 0 || !mhsp.last_h_nextn.is_empty() {
+    if mhsp.header.has_mtp != 0 {
         return Err(MongrelError::Unsupported(
             "MHSP carries MTP next-n state unsupported here".into(),
         ));
