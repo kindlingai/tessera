@@ -38,11 +38,11 @@ pub(super) fn valid_inv(rows_len: usize, filled: Option<usize>, inv: Option<&[u3
     if inv.len() != rows_len {
         return false;
     }
-    let bound = match filled {
-        Some(n) => n,
-        None => inv.iter().max().map_or(0, |&m| m as usize + 1),
+    let Some(n) = filled else {
+        let mut seen = std::collections::HashSet::with_capacity(inv.len());
+        return inv.iter().all(|&dst| seen.insert(dst));
     };
-    let mut seen = vec![false; bound];
+    let mut seen = vec![false; n];
     inv.iter().all(|&dst| {
         seen.get_mut(dst as usize)
             .is_some_and(|s| !std::mem::replace(s, true))

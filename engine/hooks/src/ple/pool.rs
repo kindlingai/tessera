@@ -506,7 +506,7 @@ impl super::PleInner {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) -> bool {
-        if rows.is_empty() || !super::valid_inv(rows.len(), None, inv) {
+        if rows.is_empty() {
             return false;
         }
         let ctx = |t: &super::TableReader| t.cfg.multipliers.len().max(1);
@@ -795,7 +795,7 @@ impl super::PleStore {
         own: Option<(usize, usize)>,
         inv: Option<&[u32]>,
     ) {
-        if rows.is_empty() {
+        if rows.is_empty() || !super::valid_inv(rows.len(), None, inv) {
             return;
         }
         if self.last_warm == rows {
