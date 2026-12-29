@@ -712,7 +712,11 @@ fn tree_delta_conv_metal() {
         (3, 0, false, 1e-4),
     ] {
         let gr = tree_conv_graph(3, w, 4, mode);
-        let g = if bf { conv_bf16(gr.clone()) } else { gr.clone() };
+        let g = if bf {
+            conv_bf16(gr.clone())
+        } else {
+            gr.clone()
+        };
         let w_vals = draws.tensor(vec![w as usize, 4]).floats().unwrap().to_vec();
         let (dw, rw) = pack_pair(vec![w as usize, 4], w_vals, bf);
         let dev = dev_with(&Device::guess(&settings), bf, "");

@@ -4,8 +4,8 @@ mod common;
 
 use common::{bf_graph, dev_with, hh_graph, hh_inputs, kda_graph, make_pair};
 use tessera_attention as _;
-use tessera_graph::{DType, Graph};
 use tessera_graph::DimName::{Rows, Seqs};
+use tessera_graph::{DType, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
 use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
@@ -329,7 +329,8 @@ fn check_wy_plans(rows_k: &str, g_guard: &Graph, sq_guard: u64, cases: &[PlanCas
     let peek = [(Seqs, sq_guard), (Rows, 2048), (PEEK, 1)];
     assert!(has(&lower(g_guard, 0, &rows, &exact).unwrap(), rows_k));
     assert!(has(&lower(g_guard, 0, &peek, &dev).unwrap(), rows_k));
-    for chip in [apple("applegpu_g13g", "M1", 8, 68e9), m4_pro(true), m5(false)] {
+    let m1 = apple("applegpu_g13g", "M1", 8, 68e9);
+    for chip in [m1, m4_pro(true), m5(false)] {
         let d = Device::guess(&host()).on(chip).with_compute(Compute::Bf16);
         let p = lower(g_guard, 0, &rows, &d).unwrap();
         assert!(has(&p, rows_k) && !has(&p, "delta_rows"));

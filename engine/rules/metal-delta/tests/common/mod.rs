@@ -48,7 +48,11 @@ pub fn dev_with(dev: &Device, bf: bool, knob: &str) -> Device {
 /// `g`, retyped to BF16 when `bf`.
 pub fn bf_graph(g: &Graph, bf: bool) -> Graph {
     let g = g.clone();
-    if bf { retyped(g, DType::Bf16, DType::Bf16) } else { g }
+    if bf {
+        retyped(g, DType::Bf16, DType::Bf16)
+    } else {
+        g
+    }
 }
 
 /// The device tensor and its f32 round trip.
