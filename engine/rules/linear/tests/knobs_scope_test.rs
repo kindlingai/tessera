@@ -34,7 +34,7 @@ fn scoped(g: &Graph, hit: &Sizes, miss: &Sizes, knob: &str, drops: bool) {
     let spec = &format!("{knob},rows=4..4,chip=sm_120");
     let acts = |sz: &Sizes, arch: &str| {
         let tuned = step_sig(g, sz, arch, rule, spec);
-        // A row cap drops the step. Other knobs change it.
+        // A row cap drops the step.
         if drops {
             return tuned.is_none();
         }
