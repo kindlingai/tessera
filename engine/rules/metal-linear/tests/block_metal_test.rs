@@ -298,8 +298,7 @@ fn fp8_g128_schedule() {
 #[test]
 fn mx8_chip_schedule() {
     let form = named("mxfp8").unwrap();
-    // Non-g17d keeps NC=4 and lo_max_ntiles=16. applegpu_g17+ enables auto NC
-    // and unit-scaled split-K thresholds.
+    // Before g17: NC=4, lo_max_ntiles=16. From g17: auto NC, unit-scaled split-K.
     let (q8, mx) = ("q8_0", "mxfp8");
     let (a9, g17, g18) = ("apple9", "applegpu_g17d", "applegpu_g18d");
     for (fname, dims, arch, want) in [

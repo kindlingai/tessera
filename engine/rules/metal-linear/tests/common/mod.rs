@@ -104,7 +104,7 @@ pub fn overflow_dot(rows: usize) -> ([Tensor; 2], [Tensor; 1]) {
     ([av, bv], [wv])
 }
 
-/// Each `got` value is finite and within 1e-2 of `want`, relative.
+/// `got` is finite and within 1e-2 of `want`, relative.
 pub fn assert_rel(got: &Tensor, want: &Tensor) {
     for (g, w) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
         assert!(g.is_finite(), "cat_rms overflowed");
