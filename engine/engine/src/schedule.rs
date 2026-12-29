@@ -324,3 +324,21 @@ impl Host for Engine {
         Engine::ready(self)
     }
 }
+
+impl crate::Engine {
+    /// Decodes greedily after `request.tokens`, one event per token.
+    pub fn generate(
+        &mut self,
+        request: crate::Request,
+        emit: &mut dyn FnMut(crate::Event),
+    ) -> Result<(), crate::Error> {
+        let (events, taken) = std::sync::mpsc::channel();
+        let mut batch = Batch::new(self, Box::new(Fair));
+        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
+        while batch.step()? {
+            taken.try_iter().for_each(&mut *emit);
+        }
+        taken.try_iter().for_each(emit);
+        Ok(())
+    }
+}

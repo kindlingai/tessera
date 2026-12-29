@@ -12,7 +12,6 @@ use tessera_codec_qwen35 as _;
 use tessera_rules as _;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::mpsc;
 use std::time::Instant;
 pub(crate) use tessera_engine_batch::ends;
 use tessera_engine_forward::owned::{Ranked, stage_ranked};
@@ -986,17 +985,5 @@ impl Engine {
     /// Rejects control exchanges after an earlier failed visual round.
     pub(crate) fn check_control(&self) -> Result<(), Error> {
         (!self.control_broken).then_some(()).ok_or(Error::Wire)
-    }
-
-    /// Decodes greedily after `request.tokens`, one event per token.
-    pub fn generate(&mut self, request: Request, emit: &mut dyn FnMut(Event)) -> Result<(), Error> {
-        let (events, taken) = mpsc::channel();
-        let mut batch = Batch::new(self, Box::new(Fair));
-        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
-        while batch.step()? {
-            taken.try_iter().for_each(&mut *emit);
-        }
-        taken.try_iter().for_each(emit);
-        Ok(())
     }
 }
