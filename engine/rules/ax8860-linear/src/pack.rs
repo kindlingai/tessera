@@ -1,4 +1,4 @@
-//! Weight packing for AX8860P W4A8, Code2, and LUT4 kernels.
+//! Weight packing for AX8860P W4A8 and Code2 kernels.
 
 use ax_tinyc::compile::CodeTable;
 
@@ -82,20 +82,6 @@ pub fn unpack_w4_s4(packed: &PackedW4) -> Vec<f32> {
         out.push(f32::from(signed) * packed.scale);
     }
     out
-}
-
-/// Quantize weights into 4-bit LUT codes and group scales.
-pub fn quant_lut4(
-    weights: &[f32],
-    levels: &[f32; 16],
-    group_size: usize,
-) -> Result<(Vec<u8>, Vec<f32>), String> {
-    if group_size == 0 {
-        return Err("LUT4 group_size must be positive".to_string());
-    }
-    Ok(tessera_ax8860::transcode::quant_lut4(
-        weights, levels, group_size,
-    ))
 }
 
 /// Build a 256-entry `CodeTable` for 2-bit codes.

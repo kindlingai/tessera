@@ -27,9 +27,7 @@ fn ax8860() -> Device {
 /// Runs `asm` on `inputs` and returns its output.
 fn run(asm: &str, inputs: &[Vec<u8>]) -> Vec<u8> {
     let kernel = Kernel::from_axmodel(&write_axmodel(&parse(asm).unwrap()).unwrap()).unwrap();
-    let mut memory = Memory::new();
-    let mut args = Vec::new();
-    let mut inputs = inputs.iter();
+    let (mut memory, mut args, mut inputs) = (Memory::new(), Vec::new(), inputs.iter());
     for region in kernel.inputs().iter().chain(kernel.outputs()) {
         let (at, _) = memory.alloc(region.bytes, ADDRESS_UNIT, false).unwrap();
         // The runtime gives byte offsets of 0.
@@ -97,8 +95,7 @@ fn lowered_kernels_multiply() {
 #[test]
 fn stitches_two_stages() {
     let w = noise(128, 3);
-    let packed = pack_w4_s4(&w, 4, 32).unwrap();
-    assert!(sqnr_db(&w, &unpack_w4_s4(&packed)) > 18.0);
+    assert!(sqnr_db(&w, &unpack_w4_s4(&pack_w4_s4(&w, 4, 32).unwrap())) > 18.0);
     let (_, table, _) = pack_code2(&w, 4, 32, [-3, -1, 1, 3]).unwrap();
     let matmul = MatMul {
         cores: 4,
