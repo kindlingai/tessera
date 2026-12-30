@@ -241,6 +241,54 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// Checks unified host memory periodically and evicts caches across ranks.
+    pub(crate) fn trim_pressure(&mut self) -> Result<(), Error> {
+        use tessera_run::{
+            CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, lowered_trim_caps,
+            lowered_unified_floor,
+        };
+        self.pressure_steps = self.pressure_steps.wrapping_add(1);
+        let (n, steps) = (self.plans.len(), self.plans.total_steps());
+        let trim = self.runner.check_memory_pressure(n, steps)?;
+        if trim == CacheTrim::None {
+            return Ok(());
+        }
+        let full = trim == CacheTrim::Full;
+        let unified = self.runner.platform().integrated;
+        let trimmed = if unified {
+            let (max_p, max_s) = lowered_trim_caps(full);
+            if max_p == 0 {
+                self.plans.clear();
+                true
+            } else {
+                self.plans.trim_to(max_p, max_s) > 0
+            }
+        } else {
+            self.pressure_full = full && !self.pressure_full;
+            match trim {
+                CacheTrim::None => false,
+                CacheTrim::Partial => {
+                    self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) > 0
+                }
+                CacheTrim::Full => {
+                    match self.pressure_full {
+                        true => _ = self.plans.trim_to(2, PRESSURE_KEEP_STEPS),
+                        false => self.plans.clear(),
+                    }
+                    true
+                }
+            }
+        };
+        if full {
+            self.plans.set_unified(unified);
+            if unified {
+                self.plans.set_max_steps(lowered_unified_floor());
+            }
+        }
+        _ = (full || trimmed).then(crate::trim_heap);
+        Ok(())
+    }
 }
 
 /// Launch row buckets for `device` up to `cap` rows.

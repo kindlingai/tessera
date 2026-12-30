@@ -22,7 +22,7 @@ use tessera_engine_hooks::{Head, resolve_engine, stored_device};
 use tessera_engine_hooks::{guide, kept, lanes, sample, visual};
 use tessera_graph::DimName::{Context, EditWords, Segments, Seqs, VocabWords};
 use tessera_lower::{Cache, Device};
-use tessera_run::{CacheTrim, Run, lowered_trim_caps, lowered_unified_floor, open};
+use tessera_run::{Run, lowered_unified_floor, open};
 use tessera_run_device as _;
 
 mod bounded;
@@ -255,6 +255,8 @@ pub struct Engine {
     pending_bounded: Vec<[u32; 2]>,
     /// Unified-memory launch counter gating periodic pressure checks.
     pressure_steps: u32,
+    /// Whether the prior pressure check already MRU-trimmed under `Full`.
+    pressure_full: bool,
 }
 
 /// Launches between unified-memory pressure checks.
@@ -482,6 +484,7 @@ impl Engine {
             bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,
+            pressure_full: false,
         };
         engine.check_bounded_layout()?;
         Ok(engine)
@@ -960,37 +963,6 @@ impl Engine {
             self.runner.note(name, dt.as_secs_f64());
         }
         Ok(out)
-    }
-
-    /// Checks unified host memory periodically and evicts caches across ranks.
-    fn trim_pressure(&mut self) -> Result<(), Error> {
-        self.pressure_steps = self.pressure_steps.wrapping_add(1);
-        let (n, steps) = (self.plans.len(), self.plans.total_steps());
-        let trim = self.runner.check_memory_pressure(n, steps)?;
-        if trim == CacheTrim::None {
-            return Ok(());
-        }
-        let full = trim == CacheTrim::Full;
-        let (max_p, max_s) = lowered_trim_caps(full);
-        let trimmed = if max_p == 0 {
-            self.plans.clear();
-            true
-        } else {
-            self.plans.trim_to(max_p, max_s) > 0
-        };
-        if full {
-            let unified = self.runner.platform().integrated;
-            self.plans.set_unified(unified);
-            if unified {
-                self.plans.set_max_steps(lowered_unified_floor());
-            }
-            self.ple_out = Vec::new();
-            if let Some(p) = &mut self.ple {
-                p.clear_raw_spare();
-            }
-        }
-        _ = (full || trimmed).then(trim_heap);
-        Ok(())
     }
 
     /// Rejects control exchanges after an earlier failed visual round.

@@ -269,7 +269,7 @@ fn solo_pool_grow() {
     use tessera_lower::kept as layout;
 
     let mk = |flags: &[&str]| {
-        let mut shape = Knobs::default();
+        let mut shape = tessera_lower::Knobs::default();
         flags.iter().for_each(|f| shape.parse(f).unwrap());
         Recipe {
             kept: &layout::PAGED16,
@@ -307,7 +307,7 @@ fn kv_bounds_align() {
     use tessera_lower::kept::{self as layout, Layout};
 
     let mk = |rows: usize, flags: &[&str]| {
-        let mut shape = Knobs::default();
+        let mut shape = tessera_lower::Knobs::default();
         flags.iter().for_each(|f| shape.parse(f).unwrap());
         Recipe {
             kept: &layout::PAGED16,
