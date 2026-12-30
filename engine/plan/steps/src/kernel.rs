@@ -544,7 +544,8 @@ impl Needs {
             && (self.dynamic_shared == 0 || self.dynamic_shared <= max_dyn)
             && self.group_threads <= limits.group_threads
             && (!self.compiler || limits.compiler)
-            && !Backend::named(&platform.backend).is_some_and(|b| self.lacks.contains(&b))
+            && !Backend::named(&platform.backend)
+                .is_some_and(|b| self.lacks.contains(&b) || !(self.compiler || b.generated()))
             && (!self.tile || platform.tile().is_some())
             && (!self.fp16_tile || platform.fp16_tile().is_some())
             && (!self.bf16_tile || platform.bf16_tile().is_some())
@@ -560,6 +561,9 @@ impl Needs {
             && self.lacks.contains(&b)
         {
             return Some(format!("backend {} not supported", platform.backend));
+        }
+        if !self.compiler && Backend::named(&platform.backend).is_some_and(|b| !b.generated()) {
+            return Some(format!("{} needs hand-written text", platform.backend));
         }
         if self.compiler && !limits.compiler {
             return Some("requires kernel compiler".into());

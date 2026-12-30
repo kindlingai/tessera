@@ -1,6 +1,6 @@
 //! Kernel reference caching tests.
 
-use crate::{Kernel, KernelRef, Launch, Source, Step};
+use crate::{Kernel, KernelRef, Launch, Needs, Source, Step};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -40,4 +40,14 @@ fn lanes_fit_list() {
         [0, 64].map(|n| crate::Lanes::from(n).fits(32)),
         [true, false]
     );
+}
+
+#[test]
+fn ax8860_needs_text() {
+    let ax8860 = tessera_platform::platform::LowerPlatform {
+        backend: "ax8860".into(),
+        ..Default::default()
+    };
+    let fits = [Needs::NONE, Needs::text()].map(|n| n.fits(&ax8860));
+    assert_eq!(fits, [false, true]);
 }
