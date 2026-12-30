@@ -77,7 +77,7 @@ const MAX_THREADS: u32 = 256;
 /// Bit flag in `sched` selecting BF16 input and output buffers.
 const SCHED_IO_BF16: u32 = 8;
 
-/// Adds the BF16 io bit to `sched` for BF16 io buffers.
+/// Sets the BF16 io bit in `sched` for BF16 buffers.
 pub(crate) const fn io_sched(sched: u32, bf16: bool) -> u32 {
     if bf16 { sched | SCHED_IO_BF16 } else { sched }
 }
