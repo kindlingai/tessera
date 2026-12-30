@@ -5,7 +5,7 @@ use std::path::Path;
 use tessera_bundle_core::arch::{Arch, Spot};
 use tessera_bundle_core::names::repo;
 use tessera_bundle_core::parts::{Cut, Part};
-use tessera_bundle_core::{Overrides, Weights, pull, streamed};
+use tessera_bundle_core::{Overrides, Weights, streamed};
 use tessera_checkpoint::Offer;
 use tessera_engine::DimName::Rows;
 use tessera_engine::flux2::{Config, program};
@@ -18,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let root = cut.root();
     let [seqs, text] = cut.sized(512);
-    let sizes = [seqs, text, cut.at(Rows, 1024)];
+    let sizes = [seqs, text, cut.at(Rows, 1024), 0];
     let graph = graph(&root, sizes, &Overrides::default())?;
     Ok(Part::new(graph, move |g| weights(&root, g)))
 }
@@ -39,7 +39,7 @@ pub struct Transformer {
 /// `dir/transformer`, sized by `sizes`, with optional LoRA adapters.
 pub fn transformer(
     dir: &Path,
-    sizes: [u64; 3],
+    sizes: [u64; 4],
     overrides: &Overrides,
     loras: &[LoraSpec],
     manifest: Option<&str>,
@@ -61,19 +61,21 @@ pub fn transformer(
 }
 
 /// The transformer `dir/transformer/config.json` describes.
-pub fn graph(dir: &Path, [seqs, text, rows]: [u64; 3], overrides: &Overrides) -> Result<Graph> {
+pub fn graph(
+    dir: &Path,
+    [seqs, text, rows, cond]: [u64; 4],
+    overrides: &Overrides,
+) -> Result<Graph> {
     const FILE: &str = "transformer/config.json";
     let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
-        Config::read(k, seqs, text, rows)
+        Config::read(k, seqs, text, rows).with_cond(cond)
     })?;
     Ok(program(&config))
 }
 
 /// The weights `graph` reads from `dir/transformer`, and their forms.
 pub fn weights(dir: &Path, graph: &Graph) -> Result<(Vec<Weight>, Pins)> {
-    let offer = tessera_bundle_core::offer(&dir.join("transformer"), None)?;
-    let rules = repo("flux2").unwrap_or_default();
-    pull(graph, &*offer, 0, &[&rules])
+    super::pull_transformer(dir, graph, "flux2")
 }
 
 tessera_overlay::key_mapper!("flux2", flux2_targets);

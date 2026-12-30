@@ -180,6 +180,7 @@ for offline analysis.
 <tr><td colspan="3">&emsp;<a href="engine/ir"><b>ir/</b></a></td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/graph">graph/</a></td><td>tessera-graph</td><td>The model graph: typed nodes, symbolic shapes, a JSON form</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/graph-passes">graph-passes/</a></td><td>tessera-graph-passes</td><td>Graph passes: tensor and expert parallel splits, owned rows</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/ir/ibv">ibv/</a></td><td>tessera-ibv</td><td>Types and constants of infiniband/verbs.h</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/interp">interp/</a></td><td>tessera-interp</td><td>The CPU reference for every plan: runs a graph op by op</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/kv">kv/</a></td><td>tessera-kv</td><td>Pages of kept rows, shared between runs by refcount</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/ir/mem">mem/</a></td><td>tessera-mem</td><td>Buffers in zones, typed views onto them, and storage forms</td></tr>
@@ -206,6 +207,8 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/plan/profile">profile/</a></td><td>tessera-profile</td><td>Kernel timing, ptxas checks, kernel and graph caches, kernel overrides, fusion checks</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
+<tr><td colspan="3">&emsp;&emsp;<a href="engine/plan/run"><b>run/</b></a></td></tr>
+<tr><td>&emsp;&emsp;&emsp;<a href="engine/plan/run/rank">rank/</a></td><td>tessera-run-rank</td><td>Runs one rank of a plan, or all ranks in one process</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
@@ -259,9 +262,11 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-attention-tx">metal-attention-tx/</a></td><td>tessera-metal-attention-tx</td><td>Metal 4 tensor-op kernels for attention and group indexing</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/metal-ds41">metal-ds41/</a></td><td>tessera-metal-ds41</td><td>Metal rules for DeepSeek-V4.1 attention, sparse indexing and routing</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/metal-linear-tx">metal-linear-tx/</a></td><td>tessera-metal-linear-tx</td><td>Metal 4 tensor-op stacked and linear lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>

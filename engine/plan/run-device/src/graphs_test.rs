@@ -1,5 +1,6 @@
 //! Multi-plan graph retention and scratch buffer stability on device runners.
 
+use crate::device::{Runner, io_stage::MIN_STAGE_BYTES as M, replay_test::lanes_ctx};
 use crate::paged_test::{ag_step, ar_step, rd, step};
 use crate::testing::device;
 use crate::tiny_test::{
@@ -13,7 +14,8 @@ use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
 use tessera_mem::{DType, Tensor};
-use tessera_run::{Error as RunError, Rank, Run, SharedSum, testing::host};
+use tessera_run::{Error as RunError, Run, testing::host};
+use tessera_run_rank::{Rank, SharedSum};
 use tessera_trace::{EntryKind, Model, Port, Role};
 
 fn replayed(ctx: &TinyDevice) -> Vec<u64> {
@@ -227,7 +229,7 @@ fn rank_oom_evicts() {
     let (_guard, ctx) = lock_ctx();
     ctx.state().fixed_stats = Some((40, 2048, 4));
     let (mock_sum, log, job) = MockSum::new(ctx, true, true);
-    let mut grids = tessera_run::SharedSum::share::<2>(Box::new(mock_sum)).into_iter();
+    let mut grids = SharedSum::share::<2>(Box::new(mock_sum)).into_iter();
     let mut make = |p: Plan| rank_on(p, None, Some(grids.next().unwrap())).0;
     let plan = ranked_plan(256);
     let steps = plan.steps.len();
@@ -439,12 +441,9 @@ fn ranked_dev_state_snaps() {
 
 #[test]
 fn rank_io_kv_pause() {
-    use crate::device::Runner;
-    use crate::device::io_stage::MIN_STAGE_BYTES;
-    use crate::device::replay_test::{kn_plan, lanes_ctx};
+    use crate::device::{io_stage::MIN_STAGE_BYTES, replay_test::kn_plan};
     use tessera_gpukit::device::Device;
-    use tessera_mem::DType;
-    use tessera_run::{KvBulkOp, KvShiftOp, SharedSum, Sum};
+    use tessera_run::{KvBulkOp, KvShiftOp, Sum};
 
     let (_guard, ctx) = lanes_ctx();
     let n = MIN_STAGE_BYTES / 4;
@@ -624,7 +623,6 @@ fn eager_rows_skip_graph() {
 
 #[test]
 fn write_staged_fence() {
-    use crate::device::{Runner, io_stage::MIN_STAGE_BYTES as M, replay_test::lanes_ctx};
     let (_g, ctx) = lanes_ctx();
     let (sl, p1, p2) = (Slot::floats(0, M / 4), [0x11u8; 256], [0x22u8; 256]);
     let snap = || {
@@ -782,4 +780,16 @@ fn cuda_kv_growth_survival() {
         r.replan(&pb).unwrap();
         run(&mut *r, &mut kv, true, true);
     }
+}
+#[test]
+fn reuse_fast_replan() {
+    let ((_g, c), w) = (lanes_ctx(), Slot::floats(0, 128));
+    let [mut a, mut p] = [1024, 512].map(|b| make_plan(vec![b, M], vec![]));
+    (a.id, p.id, p.weights) = (70, 71, vec![loaded(1, w)]);
+    a.weights = vec![loaded(0, w), loaded(1, Slot { offset: 512, ..w })];
+    let mut r = Runner::<TinyDevice>::new(a.clone(), &settings(None)).unwrap();
+    assert!(r.replan(&p).is_ok() && r.write_at(Slot::floats(1, M / 4), 0, &[51; 64]).is_ok());
+    let f = || [c.state()].map(|s| s.finishes + s.work_finishes)[0];
+    assert_eq!(f(), ([&p, &a, &p].map(|x| r.replan(x).unwrap()), f()).1);
+    assert!((p.buffers[1] *= 2, r.replan(&p)).1.is_ok() && r.base().plan.buffers == [1024, M * 2]);
 }

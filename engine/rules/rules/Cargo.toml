@@ -52,9 +52,11 @@ tessera-kernels = { workspace = true }
 tessera-linear = { workspace = true }
 tessera-metal-attention = { workspace = true }
 tessera-metal-delta = { workspace = true }
+tessera-metal-ds41 = { workspace = true }
 tessera-metal-flash = { workspace = true }
 tessera-metal-kernels = { workspace = true }
 tessera-metal-linear = { workspace = true }
+tessera-metal-linear-tx = { workspace = true }
 tessera-metal-mhc = { workspace = true }
 tessera-metal-trellis = { workspace = true }
 tessera-rocm-linear = { workspace = true }
@@ -67,6 +69,7 @@ tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-rule-cases = { workspace = true }
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-run-device = { workspace = true }
 tessera-testkit = { workspace = true }
 tessera-trace = { workspace = true }

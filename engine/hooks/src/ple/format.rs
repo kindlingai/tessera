@@ -43,6 +43,11 @@ pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
     total
 }
 
+/// Whether split scale spans use OS page cache.
+pub(super) fn buffer_scale_spans(disk_bytes: usize, scale_bytes: usize) -> bool {
+    scale_bytes > 0 && scale_bytes.checked_mul(8).is_some_and(|n| n <= disk_bytes)
+}
+
 /// Returns whether PLE tables exceed host page-cache headroom.
 pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
     if table_bytes < DIRECT_MIN_BYTES {
@@ -55,6 +60,34 @@ pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
         .saturating_mul(2)
         .max(table_bytes.saturating_add(SCALE_RESERVE));
     avail < need
+}
+
+/// Returns the host OS page size in bytes.
+#[cfg(target_os = "linux")]
+pub(super) fn os_page_size() -> usize {
+    unsafe extern "C" {
+        fn getpagesize() -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` has no preconditions.
+    let n = unsafe { getpagesize() };
+    usize::try_from(n).ok().filter(|&p| p > 0).unwrap_or(4096)
+}
+
+/// Returns the host OS page size in bytes.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn os_page_size() -> usize {
+    4096
+}
+
+/// Selects `O_DIRECT` on large-page kernels or tight RAM.
+pub(super) fn direct_for_page(table_bytes: u64, mem_avail: Option<u64>, page_bytes: usize) -> bool {
+    if table_bytes < DIRECT_MIN_BYTES {
+        return false;
+    }
+    if page_bytes > super::COALESCE_BYTES as usize {
+        return true;
+    }
+    use_direct_io(table_bytes, mem_avail)
 }
 
 /// Minimum decoded floats before fanning out across worker threads.

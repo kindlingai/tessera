@@ -11,7 +11,7 @@ use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
-use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
@@ -79,6 +79,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
+    /// Caller's un-rewritten buffer sizes for the active plan.
+    pub(crate) raw_buffers: Vec<usize>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
     pub(crate) graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
@@ -149,26 +151,6 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-/// Launches `kernel` with a fixed shape.
-fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    ctx: &D,
-    kernel: &<D as Device>::Kernel,
-    shape: Shape,
-    shared: u32,
-    args: &mut KernelArgs,
-) -> Result<(), Error> {
-    match shape {
-        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
-        Shape::Grid {
-            across,
-            down,
-            threads,
-        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
-        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
-    }
-    Ok(())
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub fn new(plan: Plan, settings: &Settings) -> Result<Self, Error> {
         let ctx = cached_context::<D>()?;
@@ -200,6 +182,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             compiled: Kernels::default(),
             plans: Lru::bounded(usize::MAX, prepared_budget(integrated)),
             ptrs: Vec::new(),
+            raw_buffers: Vec::new(),
             graphs: Lru::bounded(max_graphs, max_graph_steps),
             evicted: Vec::new(),
             retired: Vec::new(),
@@ -279,7 +262,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         shared: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        fire_shape(self.ctx, kernel, shape, shared, args)
+        build::fire_shape(self.ctx, kernel, shape, shared, args, |id| {
+            self.ptrs[id as usize]
+        })
     }
 
     /// Passes each argument by position, then enqueues.
@@ -709,7 +694,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.upload(self.ctx, &mut self.base, p, g, src) };
             take_host_kv() -> Option<SavedKv> { self.kv.take() };
             stash_host_kv(pool: Option<SavedKv>) -> () { self.kv.stash(pool); };
-            move_kv_pages(kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
+            move_kv_pages(kind: tessera_mem::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
             copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error> { self.copy_state_dev(slot, snap, save) };
             clear_state_snaps(slot: u32, keep: &[u32]) -> () { crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps); };
             tap_stage(op: TapStageOp<'_>) -> Result<TapStageOut, Error> { self.run_tap_stage(op) };
@@ -832,6 +817,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
         crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+    }
+
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.trim_scratch_impl()
     }
 
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {

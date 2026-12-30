@@ -12,6 +12,7 @@ members = [
     "engine/ir/*",
     "engine/models/*",
     "engine/plan/*",
+    "engine/plan/run/rank",
     "engine/registry",
     "engine/rules/*",
     "engine/settings",
@@ -101,6 +102,7 @@ tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-graph-passes = { path = "engine/ir/graph-passes" }
 tessera-guest = { path = "engine/rules/guest" }
+tessera-ibv = { path = "engine/ir/ibv" }
 tessera-interp = { path = "engine/ir/interp" }
 tessera-host = { path = "engine/plan/host" }
 tessera-jit = { path = "engine/plan/jit" }
@@ -151,9 +153,11 @@ tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-attention-tx = { path = "engine/rules/metal-attention-tx" }
 tessera-metal-delta = { path = "engine/rules/metal-delta" }
+tessera-metal-ds41 = { path = "engine/rules/metal-ds41" }
 tessera-metal-flash = { path = "engine/rules/metal-flash" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-metal-linear-tx = { path = "engine/rules/metal-linear-tx" }
 tessera-metal-mhc = { path = "engine/rules/metal-mhc" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
@@ -189,6 +193,7 @@ tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
 tessera-resident = { path = "engine/rules/resident" }
 tessera-run-device = { path = "engine/plan/run-device" }
+tessera-run-rank = { path = "engine/plan/run/rank" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }

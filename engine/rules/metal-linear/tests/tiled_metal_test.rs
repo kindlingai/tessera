@@ -126,12 +126,8 @@ fn matches_cpu(
         assert_eq!(entries(&plan), [want_entry], "{case}");
     }
     let got = run_floats(plan, settings, weights, inputs);
-    assert_cos(
-        got.floats().unwrap(),
-        want[0].floats().unwrap(),
-        0.9995,
-        case,
-    );
+    let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+    assert_cos(got, want, 0.9995, case);
 }
 
 fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u64, u32, &str)]) {
@@ -179,14 +175,29 @@ fn thin_load_widths() {
 
 #[test]
 fn metal_tiled_matches_cpu() {
+    let Some(settings) = any_gpu() else {
+        return;
+    };
+    let chip = Device::guess(&settings).platform.arch;
+    let g17 = chip
+        .strip_prefix("applegpu_g")
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|fam| fam >= 17);
+    let small_hi = if chip == "applegpu_g17d" {
+        "tiled_metal_bf16"
+    } else {
+        "tiled_bf16_8x64"
+    };
+    let wide_m = if g17 { 9 } else { 7 };
     check_metal_cases(
         97,
         BF16_FORM,
         &[
-            (7, 8192, 256, 0, "tiled_bf16_8x64"),
+            (wide_m, 8192, 256, 0, "tiled_bf16_8x64"),
             (8, 1024, 256, 0, "tiled_bf16_8x64"),
             (7, 1030, 264, 0, "tiled_bf16_8x64"),
-            (15, 1031, 280, 0, "tiled_bf16_8x64"),
+            (15, 1031, 280, 0, small_hi),
             (16, 1024, 256, 0, "tiled_metal_bf16"),
             (64, 32, 64, 0, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 0, "tiled_metal_bf16_64x32"),
@@ -200,7 +211,7 @@ fn metal_tiled_matches_cpu() {
             (8, 1024, 256, 4, "tiled_bf16_8x64"),
             (7, 1030, 264, 1, "tiled_bf16_8x64"),
             (7, 1030, 264, 3, "tiled_bf16_8x64"),
-            (9, 1027, 264, 4, "tiled_bf16_8x64"),
+            (9, 1027, 264, 4, small_hi),
             (64, 32, 64, 1, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 2, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 1, "tiled_metal_bf16"),
@@ -369,13 +380,8 @@ fn metal_gate2_matches_cpu() {
         (8, 67, 160, true),
     ] {
         let g = gate2_graph(k, n, sliced, false);
-        let mut weights = Vec::new();
-        for _ in 0..2 {
-            weights.push(rounded(
-                BF16_FORM,
-                &draws.tensor(vec![n as usize, k as usize]),
-            ));
-        }
+        let w_shape = vec![n as usize, k as usize];
+        let weights = [(); 2].map(|_| rounded(BF16_FORM, &draws.tensor(w_shape.clone())));
         let gv = draws.tensor(vec![rows as usize, k as usize]);
         let s_shape = match sliced {
             true => vec![rows as usize, 2, n as usize],
@@ -482,17 +488,7 @@ fn cat_rms_finite() {
     if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
         assert_eq!(entries(&p), ["tiled_metal_cat_rms"]);
     }
-    let av = Tensor::f32(vec![512, 64], vec![2.0f32.powi(32); 512 * 64]);
-    let bv = Tensor::f32(vec![512, 64], vec![0.0f32; 512 * 64]);
-    let wv = [Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128])];
-    let inputs = [av, bv];
+    let (inputs, wv) = overflow_dot(512);
     let want = run(&g, &wv, 0, &inputs).unwrap();
-    let got = run_floats(p, &settings, &wv, &inputs);
-    let got_f = got.floats().unwrap();
-    let want_f = want[0].floats().unwrap();
-    assert!(got_f.iter().all(|v| v.is_finite()), "cat_rms overflowed");
-    for (g_v, w_v) in got_f.iter().zip(want_f) {
-        let rel = (g_v - w_v).abs() / w_v.abs().max(1.0);
-        assert!(rel < 1e-2, "got={g_v} want={w_v} rel={rel}");
-    }
+    assert_rel(&run_floats(p, &settings, &wv, &inputs), &want[0]);
 }
