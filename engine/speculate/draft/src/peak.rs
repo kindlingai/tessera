@@ -1,7 +1,7 @@
 //! Peak bytes a drafter needs, probed over row buckets.
 
 use tessera_run::Run;
-use tessera_run::sizer::plan_parts;
+use tessera_run::sizer::{kept_grow_overlap, plan_parts};
 
 /// Peak bytes a drafter needs across solo and batched launches.
 pub(crate) fn probe_draft_peak(
@@ -23,6 +23,7 @@ pub(crate) fn probe_draft_peak(
     );
     let base = plan_parts(runner.plan());
     let mut max = base;
+    let mut kept_ov = 0u64;
     max[0] = max[0].saturating_add(pending);
     let chip = &device.platform.arch;
     let knob_rows = (0..=slots)
@@ -67,7 +68,8 @@ pub(crate) fn probe_draft_peak(
     };
     let solo = bucket(prefill.clamp(block.min(row_cap), row_cap));
     let batch = bucket(slots.saturating_mul(block.saturating_add(1)).min(row_cap));
-    let dev = device.clone().with_kept_alloc(None);
+    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
+    let dev = device.clone().with_kept_alloc(full_alloc);
     let combined = solo.max(batch);
     let jobs = slots.max(1);
     let mut rows_list = vec![block.min(row_cap).max(1), solo, batch, combined];
@@ -118,6 +120,7 @@ pub(crate) fn probe_draft_peak(
         {
             let p = plan_parts(plan);
             max = std::array::from_fn(|i| max[i].max(p[i]));
+            kept_ov = kept_ov.max(kept_grow_overlap(runner.plan(), plan));
         }
     };
     for rows in rows_list {
@@ -132,17 +135,45 @@ pub(crate) fn probe_draft_peak(
             }
         }
     }
-    // Non-zoned scratch drops before growing, avoiding overlap spikes.
+    // Non-zoned UMA resizes KV disjoint from peak scratch.
     let zoned = runner.plan().zoned();
-    let peak_of = |i: usize, max: u64, base: u64| {
-        if max > base && (zoned || i < 4) {
-            max.saturating_mul(2)
+    let plat = runner.platform();
+    let unified = plat.integrated || plat.backend == "host";
+    let disjoint = unified && !zoned && !runner.plan().kept_pool_caps.is_empty();
+    let high = draft_peak_total(base, max, kept_ov, beside, (zoned, disjoint));
+    peak.max(high)
+}
+
+/// Peak drafter bytes across resize and runtime phases.
+pub fn draft_peak_total(
+    base: [u64; 6],
+    max: [u64; 6],
+    kept_ov: u64,
+    beside: u64,
+    (zoned, disjoint): (bool, bool),
+) -> u64 {
+    let peak_of = |i: usize, m: u64, b: u64| {
+        if m > b && (zoned || i < 4) {
+            m.saturating_mul(2)
         } else {
-            max
+            m
         }
     };
-    let high = (1..6)
-        .fold(max[0], |a, i| a.saturating_add(peak_of(i, max[i], base[i])))
-        .saturating_add(beside);
-    peak.max(high)
+    let scratch = peak_of(4, max[4], base[4]).saturating_add(peak_of(5, max[5], base[5]));
+    let kv_scratch = if max[1] > base[1] {
+        let ov = kept_ov.min(max[1]);
+        if disjoint {
+            let base_sc = base[4].saturating_add(base[5]);
+            max[1].saturating_add(base_sc.saturating_add(ov).max(scratch))
+        } else {
+            max[1].saturating_add(ov).saturating_add(scratch)
+        }
+    } else {
+        max[1].saturating_add(scratch)
+    };
+    max[0]
+        .saturating_add(kv_scratch)
+        .saturating_add(peak_of(2, max[2], base[2]))
+        .saturating_add(peak_of(3, max[3], base[3]))
+        .saturating_add(beside)
 }
