@@ -174,11 +174,26 @@ fn stage_owned(
         let pp = sizer::plan_parts(p);
         high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
         kept_ov = kept_ov.max(sizer::kept_grow_overlap(runner.plan(), p));
-        let Some(n) = sizer::stage_fits_overlap(runner, stats, high, kept_ov, reserve) else {
-            return false;
-        };
-        need = need.max(n);
-        true
+        match sizer::stage_fit_check(runner, stats, high, kept_ov, reserve) {
+            Ok(n) => {
+                need = need.max(n);
+                true
+            }
+            Err(r) => {
+                eprintln!(
+                    "tessera: stage_owned skipped: projected={} cap={} delta={} largest={} high={:?} kept_ov={} total={} live_avail={:?}",
+                    r.projected,
+                    r.cap,
+                    r.delta,
+                    r.largest,
+                    r.high,
+                    r.kept_ov,
+                    r.total,
+                    r.live_avail
+                );
+                false
+            }
+        }
     };
     if !admit(&plan) {
         return fb();
@@ -226,7 +241,11 @@ fn stage_owned(
             let host_need = need.saturating_sub(runner.held().total());
             Ok((owned_var, true, defer.then_some(plan), host_need))
         }
-        Err(tessera_run::Error::OverBudget { .. } | tessera_run::Error::Gpu(_)) => fb(),
+        Err(tessera_run::Error::OverBudget { planned, budget }) => {
+            eprintln!("tessera: stage_owned over_budget: planned={planned} budget={budget}");
+            fb()
+        }
+        Err(tessera_run::Error::Gpu(_)) => fb(),
         Err(e) => Err(e.into()),
     }
 }

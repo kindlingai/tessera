@@ -25,7 +25,9 @@ fn sizer_stage_fits_reserve() {
     let bm = r.base_mut();
     (bm.budget, bm.device_memory) = (crate::run::Base::new(Device, &pl).budget, true);
     bm.record_reserve(a, a / 2, 0, a);
-    let sf = |x, av| crate::sizer::stage_fits_at(r.as_ref(), (x, 0), ([0; 5], 0), ((a, 0), av));
+    let sf = |x, av| {
+        crate::run::budget::stage_fits_res(r.as_ref(), (x, 0), ([0; 5], 0), ((a, 0), av)).ok()
+    };
     assert!(sf(a / 4, Some(a)) == Some(a / 4 + a / 2) && sf(a * 3 / 5, Some(a)).is_none());
     assert!(sf(1, Some(0)).is_none() && sf(a, None) == Some(0));
 }
@@ -190,7 +192,7 @@ fn sizer_kept_grow_overlap() {
     let hi = [pp[1], pp[2], pp[3], pp[4], pp[5]];
     let ov = sizer::kept_grow_overlap(&base, &full);
     assert!(sizer::stage_fits(r.as_ref(), (50 * mib as u64, 0), hi, (0, 0)).is_none());
-    assert!(sizer::stage_fits_overlap(r.as_ref(), (50 * mib as u64, 0), hi, ov, (0, 0)).is_some());
+    assert!(sizer::stage_fit_check(r.as_ref(), (50 * mib as u64, 0), hi, ov, (0, 0)).is_ok());
 }
 
 #[test]
@@ -252,13 +254,23 @@ fn sizer_20m_uma_owned() {
     let mut rs = crate::sizer::passive(&static_base, pl.clone(), "test", |_| {});
     let bm = rs.base_mut();
     (bm.budget, bm.device_memory) = (crate::run::Base::new(Device, &pl).budget, true);
-    assert!(sizer::stage_fits_at(rs.as_ref(), extra, (hi, hi[0]), (reserve, live_avail)).is_none());
+    let err =
+        crate::run::budget::stage_fits_res(rs.as_ref(), extra, (hi, hi[0]), (reserve, live_avail))
+            .unwrap_err();
+    assert!(err.projected > err.cap && err.delta == extra.0 && err.largest == extra.1);
+    assert_eq!(
+        (err.high, err.kept_ov, err.total, err.live_avail),
+        (hi, hi[0], reserve.0, live_avail)
+    );
     // Admits owned-attention with and without attic headroom.
     for attic in [0u64, 16 * gib as u64] {
         let mut r = crate::sizer::passive(&base, pl.clone(), "test", |_| {});
         let bm = r.base_mut();
         (bm.budget, bm.device_memory) = (crate::run::Base::new(Device, &pl).budget, true);
         bm.extend_budget(attic);
-        assert!(sizer::stage_fits_at(r.as_ref(), extra, (hi, ov), (reserve, live_avail)).is_some());
+        assert!(
+            crate::run::budget::stage_fits_res(r.as_ref(), extra, (hi, ov), (reserve, live_avail))
+                .is_ok()
+        );
     }
 }

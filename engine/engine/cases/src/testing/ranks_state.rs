@@ -485,3 +485,53 @@ pub fn owned_dynamic_kv() {
     assert!(tight < w + 2 * fk + sc + full.largest);
     assert_eq!(measure(Memory::Bytes(tight), true).weights / 2, staged);
 }
+
+/// Narrow and packed weights stream without F32 decode in `largest_full_weight`.
+pub fn largest_weight_copy() {
+    use tessera_engine::sizer;
+    use tessera_graph::{DType, DimExpr, Graph, Shape, TensorType, Weight as GWeight};
+    use tessera_lower::form::{BF16_FORM, F32_FORM, INT4_G32_FORM};
+    use tessera_lower::{Loaded, Plan, Slot};
+
+    let mut g = Graph::new(Vec::new());
+    let ty = TensorType::new(Shape(vec![DimExpr::Const(1024)]), DType::F32);
+    g.weights.push(GWeight {
+        path: Vec::new(),
+        ty,
+    });
+    let plan = |form: &'static dyn tessera_lower::form::Load, part| {
+        let mut s = Slot::floats(0, 1024);
+        s.form = form;
+        Plan {
+            id: Plan::fresh(),
+            zones: vec![0],
+            buffers: vec![form.bytes(1024)],
+            weights: vec![Loaded {
+                weight: 0,
+                slot: s,
+                share: None,
+                part,
+                bytes: None,
+            }],
+            ..Plan::default()
+        }
+    };
+    let empty = Plan::default();
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(BF16_FORM, None), 4),
+        2048
+    );
+    let i4 = INT4_G32_FORM.bytes(1024) as u64;
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(INT4_G32_FORM, None), 4),
+        i4
+    );
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(F32_FORM, None), 4),
+        1024 * 12
+    );
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(BF16_FORM, Some(0)), 4),
+        8192
+    );
+}
