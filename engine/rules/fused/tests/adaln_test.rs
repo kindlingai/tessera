@@ -8,9 +8,8 @@ use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::{Device, Pins, lower};
 use tessera_rule_cases::testing::{gap, names};
 use tessera_rules as _;
-use tessera_run::open;
 use tessera_run_device::testing::runs;
-use tessera_testkit::{Noise, max_abs_diff};
+use tessera_testkit::Noise;
 use tessera_trace::{EntryKind, Model, Role, Tensor as Trace};
 
 const EPS: f32 = 1e-6;
