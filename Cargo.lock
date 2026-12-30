@@ -5237,6 +5237,7 @@ dependencies = [
  "tessera-kv",
  "tessera-lower",
  "tessera-mem",
+ "tessera-rule-cases",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
