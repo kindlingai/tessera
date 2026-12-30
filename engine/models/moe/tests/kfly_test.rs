@@ -78,7 +78,7 @@ fn kfly_l3_exact_taps() {
         .collect();
     // Deterministic Lock-2 s_head in {-1, +1}^256 and
     let every = |m: usize| -> Vec<f32> {
-        let sign = |i: usize| if i % m == 0 { -1.0 } else { 1.0 };
+        let sign = |i: usize| if i.is_multiple_of(m) { -1.0 } else { 1.0 };
         (0..256).map(sign).collect()
     };
     let [s_head, signs_hid, signs_kv] = [3, 5, 7].map(every);
