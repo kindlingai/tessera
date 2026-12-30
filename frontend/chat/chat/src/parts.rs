@@ -17,8 +17,6 @@ pub enum ContentFormat {
     Auto,
     /// Always join text-only parts into one string.
     String,
-    /// Always pass part lists as content arrays.
-    Parts,
 }
 
 /// Bitmask of roles whose template path unpacks content lists.
@@ -293,7 +291,6 @@ impl Template {
         match self.flags.content_format {
             ContentFormat::Auto => self.flags.parts_roles.allows(role),
             ContentFormat::String => false,
-            ContentFormat::Parts => true,
         }
     }
 
