@@ -177,6 +177,38 @@ static inline void bm_mx_accum_rows(
     }
 }
 
+// Dequantizes one int4_g32 column group and accumulates MT activation rows.
+template <uint NC, uint MT, uint CSTEP, bool SPLIT_K>
+static inline void bm_int4_accum_grp(
+    thread const uint (&er)[NC], thread const ushort2 (&q)[NC],
+    ushort quad_base, device const float *xr0, ulong x_rs, uint r0, uint m,
+    thread float (&acc)[NC][MT]) {
+    #pragma unroll
+    for (uint c0 = 0u; c0 < NC; c0 += CSTEP) {
+        float4 fa[CSTEP], fb[CSTEP];
+        #pragma unroll
+        for (uint j = 0u; j < CSTEP; j++) {
+            float sc = float(as_type<half>(ushort(simd_shuffle(er[c0 + j], quad_base))));
+            float4 sc24 = float4(sc * 0x1p24f), bias = float4(sc * -8.0f);
+            fa[j] = fma(float4(bm_int4_raw(q[c0 + j].x)), sc24, bias);
+            fb[j] = fma(float4(bm_int4_raw(q[c0 + j].y)), sc24, bias);
+        }
+        device const float *xr = xr0;
+        #pragma unroll
+        for (uint r = 0u; r < MT; r++) {
+            if (SPLIT_K || r0 + r < m) {
+                float4 xa = *(device const float4 *)(xr);
+                float4 xb = *(device const float4 *)(xr + 4u);
+                #pragma unroll
+                for (uint j = 0u; j < CSTEP; j++) {
+                    acc[c0 + j][r] += dot(xa, fa[j]) + dot(xb, fb[j]);
+                }
+            }
+            xr += x_rs;
+        }
+    }
+}
+
 // MX8/Q8_0/INT4_G32 decode: hold-x for small MT.
 template <uint KIND, uint MT, uint NC, bool SPLIT_K>
 static inline void bm_mx_body(
@@ -275,84 +307,23 @@ static inline void bm_mx_body(
                 e1[c] = (lane_sub == 0u) ? uint(*(device const ushort *)bp1) : 0u;
                 q1[c] = ushort2(*(device const packed_ushort2 *)(bp1 + sub_off));
             }
-            #pragma unroll
-            for (uint c0 = 0u; c0 < NC; c0 += CSTEP) {
-                float4 fa[CSTEP], fb[CSTEP];
-                #pragma unroll
-                for (uint j = 0u; j < CSTEP; j++) {
-                    float sc = float(as_type<half>(ushort(simd_shuffle(e0[c0 + j], quad_base))));
-                    float4 sc24 = float4(sc * 0x1p24f), bias = float4(sc * -8.0f);
-                    fa[j] = fma(float4(bm_int4_raw(q0[c0 + j].x)), sc24, bias);
-                    fb[j] = fma(float4(bm_int4_raw(q0[c0 + j].y)), sc24, bias);
-                }
-                device const float *xr = x0 + (ulong(blk) << 5u);
-                #pragma unroll
-                for (uint r = 0u; r < MT; r++) {
-                    if (SPLIT_K || r0 + r < m) {
-                        float4 xa = *(device const float4 *)(xr);
-                        float4 xb = *(device const float4 *)(xr + 4u);
-                        #pragma unroll
-                        for (uint j = 0u; j < CSTEP; j++) {
-                            acc[c0 + j][r] += dot(xa, fa[j]) + dot(xb, fb[j]);
-                        }
-                    }
-                    xr += x_rs;
-                }
-            }
-            #pragma unroll
-            for (uint c0 = 0u; c0 < NC; c0 += CSTEP) {
-                float4 fa[CSTEP], fb[CSTEP];
-                #pragma unroll
-                for (uint j = 0u; j < CSTEP; j++) {
-                    float sc = float(as_type<half>(ushort(simd_shuffle(e1[c0 + j], quad_base))));
-                    float4 sc24 = float4(sc * 0x1p24f), bias = float4(sc * -8.0f);
-                    fa[j] = fma(float4(bm_int4_raw(q1[c0 + j].x)), sc24, bias);
-                    fb[j] = fma(float4(bm_int4_raw(q1[c0 + j].y)), sc24, bias);
-                }
-                device const float *xr = x0 + (ulong(blk + 8u) << 5u);
-                #pragma unroll
-                for (uint r = 0u; r < MT; r++) {
-                    if (SPLIT_K || r0 + r < m) {
-                        float4 xa = *(device const float4 *)(xr);
-                        float4 xb = *(device const float4 *)(xr + 4u);
-                        #pragma unroll
-                        for (uint j = 0u; j < CSTEP; j++) {
-                            acc[c0 + j][r] += dot(xa, fa[j]) + dot(xb, fb[j]);
-                        }
-                    }
-                    xr += x_rs;
-                }
-            }
+            bm_int4_accum_grp<NC, MT, CSTEP, SPLIT_K>(
+                e0, q0, quad_base, x0 + (ulong(blk) << 5u), x_rs, r0, m, acc);
+            bm_int4_accum_grp<NC, MT, CSTEP, SPLIT_K>(
+                e1, q1, quad_base, x0 + (ulong(blk + 8u) << 5u), x_rs, r0, m, acc);
         }
         if (blk < blk_end) {
             ulong boff = ulong(blk) * BB;
+            uint er[NC];
+            ushort2 q[NC];
             #pragma unroll
-            for (uint c0 = 0u; c0 < NC; c0 += CSTEP) {
-                float4 fa[CSTEP], fb[CSTEP];
-                #pragma unroll
-                for (uint j = 0u; j < CSTEP; j++) {
-                    device const uchar *bp = wp[c0 + j] + boff;
-                    uint er = (lane_sub == 0u) ? uint(*(device const ushort *)bp) : 0u;
-                    float sc = float(as_type<half>(ushort(simd_shuffle(er, quad_base))));
-                    float4 sc24 = float4(sc * 0x1p24f), bias = float4(sc * -8.0f);
-                    ushort2 q = ushort2(*(device const packed_ushort2 *)(bp + sub_off));
-                    fa[j] = fma(float4(bm_int4_raw(q.x)), sc24, bias);
-                    fb[j] = fma(float4(bm_int4_raw(q.y)), sc24, bias);
-                }
-                device const float *xr = x0 + (ulong(blk) << 5u);
-                #pragma unroll
-                for (uint r = 0u; r < MT; r++) {
-                    if (SPLIT_K || r0 + r < m) {
-                        float4 xa = *(device const float4 *)(xr);
-                        float4 xb = *(device const float4 *)(xr + 4u);
-                        #pragma unroll
-                        for (uint j = 0u; j < CSTEP; j++) {
-                            acc[c0 + j][r] += dot(xa, fa[j]) + dot(xb, fb[j]);
-                        }
-                    }
-                    xr += x_rs;
-                }
+            for (uint c = 0u; c < NC; c++) {
+                device const uchar *bp = wp[c] + boff;
+                er[c] = (lane_sub == 0u) ? uint(*(device const ushort *)bp) : 0u;
+                q[c] = ushort2(*(device const packed_ushort2 *)(bp + sub_off));
             }
+            bm_int4_accum_grp<NC, MT, CSTEP, SPLIT_K>(
+                er, q, quad_base, x0 + (ulong(blk) << 5u), x_rs, r0, m, acc);
         }
     } else for (uint blk = blk_start + (lane >> 2u); blk < blk_end; blk += 8u) {
         ulong boff = ulong(blk) * BB;

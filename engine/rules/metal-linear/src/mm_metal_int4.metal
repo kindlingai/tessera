@@ -9,8 +9,6 @@ constant constexpr uint INT4_CAST_THREADS = 128u;
 constant constexpr uint INT4_CAST_PASSES = 4u;
 constant constexpr uint INT4_CAST_GROUP = INT4_CAST_THREADS * INT4_CAST_PASSES * 4u;
 
-using Int4DevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
-
 // Raw half-block of sixteen int4 weights plus shared scale.
 struct Int4HalfRaw {
     half sc;
@@ -106,39 +104,6 @@ static inline void int4_unpack_blk32(Int4BlkRaw raw, threadgroup bfloat *dst) {
     *(threadgroup bfloat4 *)(dst + 20u) = bfloat4(fma(float4(int4_nib4_raw(raw.q2.y)), sc24, bias));
     *(threadgroup bfloat4 *)(dst + 24u) = bfloat4(fma(float4(int4_nib4_raw(raw.q3.x)), sc24, bias));
     *(threadgroup bfloat4 *)(dst + 28u) = bfloat4(fma(float4(int4_nib4_raw(raw.q3.y)), sc24, bias));
-}
-
-// Applies optional post-op and stores cooperative accumulator tile.
-template <typename Acc>
-static inline void int4_nax_store(
-    thread Acc &acc, device uchar *out, uint m, uint n,
-    uint row0, uint col0, uint rem_m, uint rem_n, uint split_id,
-    uint epi, float cap) {
-    if (epi & 192u) {
-        uint post = (epi & 128u) ? 2u : 1u;
-        #pragma unroll
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) acc[i] = mx4_post(acc[i], post, cap);
-        }
-    }
-    if (epi & 512u) {
-        device bfloat *dst = (device bfloat *)out
-            + (ulong(split_id) * ulong(m) + ulong(row0)) * n + col0;
-        #pragma unroll
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto at = acc.get_multidimensional_index(i);
-                uint col = uint(at[0]), row = uint(at[1]);
-                if (row < rem_m && col < rem_n) dst[ulong(row) * n + col] = bfloat(acc[i]);
-            }
-        }
-    } else {
-        device float *dst = (device float *)out + ulong(split_id) * ulong(m) * ulong(n);
-        acc.store(Int4DevF(
-            dst + ulong(row0) * n + col0,
-            dextents<int32_t, 2>(int(rem_n), int(rem_m)),
-            array<int32_t, 2>({1, int(n)})));
-    }
 }
 
 // Coalesced F32 to packed BF16 cast for int4 NAX inputs.
@@ -252,7 +217,7 @@ static inline void mm_int4_nax_b64_body(
             buf = nxt;
         }
     }
-    int4_nax_store(acc, out, m, n, row0, col_sg, rem_m, rem_n, tg.y, epi, cap);
+    mm_tx_store(acc, out, m, n, row0, col_sg, rem_m, rem_n, tg.y, epi, cap);
 }
 
 // Single-simdgroup double-buffered K-loop over int4_g32 blocks.
@@ -302,7 +267,7 @@ static inline void int4_sg_loop(
             buf = nxt;
         }
     }
-    int4_nax_store(acc, out, m, n, row0, col_sg, rem_m, rem_n, split_id, epi, cap);
+    mm_tx_store(acc, out, m, n, row0, col_sg, rem_m, rem_n, split_id, epi, cap);
 }
 
 // Barrier-free 4-SG x 16-col native BF16xBF16 int4_g32 matmul2d.
@@ -409,7 +374,7 @@ static inline void mm_int4_nax8_body(
             buf = nxt;
         }
     }
-    int4_nax_store(acc, out, m, n, row0, col0, rem_m, rem_n, tg.y, epi, cap);
+    mm_tx_store(acc, out, m, n, row0, col0, rem_m, rem_n, tg.y, epi, cap);
 }
 
 #define MM_INT4_ARGS(XT) \

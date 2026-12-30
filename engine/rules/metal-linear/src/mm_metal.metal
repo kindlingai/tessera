@@ -369,37 +369,6 @@ constant uint MM_TX_STRIDE = 40u;
 using MmTxDevF = tensor<device float, dextents<int32_t, 2>, tensor_inline>;
 using MmTxGrpB = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>;
 
-// Applies optional post-op and stores cooperative accumulator tile.
-template <typename Acc>
-static inline void mm_tx_store(
-    thread Acc &acc, device uchar *out, uint m, uint n,
-    uint row0, uint col0, uint rem_m, uint rem_n, uint sy, uint epi, float cap) {
-    if (epi & 192u) {
-        uint post = (epi & 128u) ? 2u : 1u;
-        #pragma unroll
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) acc[i] = mx4_post(acc[i], post, cap);
-        }
-    }
-    if (epi & 512u) {
-        device bfloat *dst = (device bfloat *)out + (ulong(sy) * ulong(m) + ulong(row0)) * n + col0;
-        #pragma unroll
-        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
-            if (acc.is_valid_element(i)) {
-                auto at = acc.get_multidimensional_index(i);
-                uint col = uint(at[0]), row = uint(at[1]);
-                if (row < rem_m && col < rem_n) dst[ulong(row) * n + col] = bfloat(acc[i]);
-            }
-        }
-    } else {
-        device float *dst = (device float *)out + ulong(sy) * ulong(m) * ulong(n);
-        acc.store(MmTxDevF(
-            dst + ulong(row0) * n + col0,
-            dextents<int32_t, 2>(int(rem_n), int(rem_m)),
-            array<int32_t, 2>({1, int(n)})));
-    }
-}
-
 // Stages one BN x MM_BK weight tile into threadgroup bfloat.
 template <uint KIND, uint BN, uint NSG, bool USE_LUT>
 static inline void mm_tx_stage_b(
@@ -623,15 +592,6 @@ static inline void mm_tx_mx8_pf(
         bm_tx_tile<BM, BN, BK, STRIDE, NSG, NBUF, Xa, PAD_M, STAGE_A>(t, sb, sa);
 }
 
-#define MM_TX_MX8_PF(NAME, BM, BN, BK, STRIDE, NSG, NBUF) \
-kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[NBUF][BN][STRIDE]; \
-    mm_tx_mx8_pf<BM, BN, BK, STRIDE, NSG, NBUF>(x, w, out, m, n, k, ks, tg, tid, sb); \
-}
-
-MM_TX_MX8_PF(mm_tx48_mx8_32_pf, 48u, 32u, 64u, 72u, 4u, 2u)
-MM_TX_MX8_PF(mm_tx48_mx8_128_pf, 48u, 128u, 32u, 40u, 8u, 1u)
-
 // Casts F32 rows to zero-padded BF16 rows.
 kernel void mm_cast_bf16_pad(
     device const float *x [[buffer(0)]], device bfloat *y [[buffer(1)]],
@@ -647,63 +607,48 @@ kernel void mm_cast_bf16_pad(
     }
 }
 
-#define MM_TX_MX8_BF(NAME, BM) \
+#define MM_TX_MX8_PF(NAME, BM, BN, BK, ST, NSG, NB, XA, PAD) \
 kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[2][64][40]; \
-    mm_tx_mx8_pf<BM, 64u, 32u, 40u, 4u, 2u, bfloat, true>(x, w, out, m, n, k, ks, tg, tid, sb); \
+    threadgroup bfloat sb[NB][BN][ST]; \
+    mm_tx_mx8_pf<BM, BN, BK, ST, NSG, NB, XA, PAD>(x, w, out, m, n, k, ks, tg, tid, sb); \
 }
-#define MM_TX_MX8_SG(NAME, BM) \
-kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[4][2][16][32]; BmTxTile t; \
-    if (mm_tx_mx8_init<BM, 64u, 32u, bfloat>(x, w, out, m, n, k, ks, tg, tid, t)) \
-        bm_tx_sg_tile<BM>(t, sb[tid >> 5u]); \
-}
-#define MM_TX_MX8_BF32(NAME, BM) \
-kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[2][32][64]; \
-    mm_tx_mx8_pf<BM, 32u, 64u, 64u, 4u, 2u, bfloat, true>(x, w, out, m, n, k, ks, tg, tid, sb); \
-}
-
-MM_TX_MX8_BF(mm_tx24_mx8_64_b32, 24u) MM_TX_MX8_BF(mm_tx32_mx8_64_b32, 32u)
-MM_TX_MX8_SG(mm_tx40_mx8_64_b32, 40u) MM_TX_MX8_BF(mm_tx40_mx8_64_b32_4sg, 40u)
-MM_TX_MX8_SG(mm_tx48_mx8_64_b32, 48u) MM_TX_MX8_BF(mm_tx48_mx8_64_b32_4sg, 48u)
-MM_TX_MX8_BF(mm_tx64_mx8_64_b32, 64u)
-MM_TX_MX8_BF32(mm_tx80_mx8_32_b64, 80u) MM_TX_MX8_BF32(mm_tx96_mx8_32_b64, 96u)
-
 #define MM_TX_MX8_F32S(NAME, BM, BN, BK, ST, NB) \
 kernel void NAME(MM_TX_MX8_ARGS) { \
     threadgroup bfloat sa[NB][BM][ST], sb[NB][BN][ST]; \
     mm_tx_mx8_pf<BM, BN, BK, ST, 4u, NB, float, false, true>(x, w, out, m, n, k, ks, tg, tid, sb, &sa[0][0][0]); \
 }
+#define MM_TX_MX8_SG(NAME, BM, NSG, BN, BK, FN) \
+kernel void NAME(MM_TX_MX8_ARGS) { \
+    threadgroup bfloat sb[NSG][2][16][BK]; BmTxTile t; \
+    if (mm_tx_mx8_init<BM, BN, BK, bfloat>(x, w, out, m, n, k, ks, tg, tid, t)) \
+        FN<BM>(t, sb[tid >> 5u]); \
+}
 
+MM_TX_MX8_PF(mm_tx48_mx8_32_pf, 48u, 32u, 64u, 72u, 4u, 2u, float, false)
+MM_TX_MX8_PF(mm_tx48_mx8_128_pf, 48u, 128u, 32u, 40u, 8u, 1u, float, false)
+MM_TX_MX8_PF(mm_tx24_mx8_64_b32, 24u, 64u, 32u, 40u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx32_mx8_64_b32, 32u, 64u, 32u, 40u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx40_mx8_64_b32_4sg, 40u, 64u, 32u, 40u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx48_mx8_64_b32_4sg, 48u, 64u, 32u, 40u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx64_mx8_64_b32, 64u, 64u, 32u, 40u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx80_mx8_32_b64, 80u, 32u, 64u, 64u, 4u, 2u, bfloat, true)
+MM_TX_MX8_PF(mm_tx96_mx8_32_b64, 96u, 32u, 64u, 64u, 4u, 2u, bfloat, true)
 MM_TX_MX8_F32S(mm_tx8_mx8_32_b64s, 8u, 32u, 64u, 72u, 2u)
 MM_TX_MX8_F32S(mm_tx16_mx8_64_b32s, 16u, 64u, 32u, 32u, 1u)
 MM_TX_MX8_F32S(mm_tx16_mx8_32_b64s, 16u, 32u, 64u, 64u, 2u)
 MM_TX_MX8_F32S(mm_tx24_mx8_32_b64s, 24u, 32u, 64u, 64u, 2u)
 MM_TX_MX8_F32S(mm_tx32_mx8_32_b64s, 32u, 32u, 64u, 64u, 2u)
-
-#define MM_TX_MX8_SG2_B64(NAME, BM) \
-kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[2][2][16][64]; BmTxTile t; \
-    if (mm_tx_mx8_init<BM, 32u, 64u, bfloat>(x, w, out, m, n, k, ks, tg, tid, t)) \
-        bm_tx_sg_tile_b64<BM>(t, sb[tid >> 5u]); \
-}
-#define MM_TX_MX8_SG4_B64(NAME, BM) \
-kernel void NAME(MM_TX_MX8_ARGS) { \
-    threadgroup bfloat sb[4][2][16][64]; BmTxTile t; \
-    if (mm_tx_mx8_init<BM, 64u, 64u, bfloat>(x, w, out, m, n, k, ks, tg, tid, t)) \
-        bm_tx_sg_tile_b64<BM>(t, sb[tid >> 5u]); \
-}
-
-MM_TX_MX8_SG2_B64(mm_tx16_mx8_32_b64, 16u)
-MM_TX_MX8_SG2_B64(mm_tx24_mx8_32_b64, 24u)
-MM_TX_MX8_SG2_B64(mm_tx32_mx8_32_b64, 32u)
-MM_TX_MX8_SG2_B64(mm_tx40_mx8_32_b64, 40u)
-MM_TX_MX8_SG2_B64(mm_tx48_mx8_32_b64, 48u)
-MM_TX_MX8_SG2_B64(mm_tx64_mx8_32_b64, 64u)
-MM_TX_MX8_SG4_B64(mm_tx40_mx8_64_b64, 40u)
-MM_TX_MX8_SG4_B64(mm_tx48_mx8_64_b64, 48u)
-MM_TX_MX8_SG4_B64(mm_tx64_mx8_64_b64, 64u)
+MM_TX_MX8_SG(mm_tx40_mx8_64_b32, 40u, 4u, 64u, 32u, bm_tx_sg_tile)
+MM_TX_MX8_SG(mm_tx48_mx8_64_b32, 48u, 4u, 64u, 32u, bm_tx_sg_tile)
+MM_TX_MX8_SG(mm_tx16_mx8_32_b64, 16u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx24_mx8_32_b64, 24u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx32_mx8_32_b64, 32u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx40_mx8_32_b64, 40u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx48_mx8_32_b64, 48u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx64_mx8_32_b64, 64u, 2u, 32u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx40_mx8_64_b64, 40u, 4u, 64u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx48_mx8_64_b64, 48u, 4u, 64u, 64u, bm_tx_sg_tile_b64)
+MM_TX_MX8_SG(mm_tx64_mx8_64_b64, 64u, 4u, 64u, 64u, bm_tx_sg_tile_b64)
 
 // Coalesced MXFP8/FP8 to BF16 dequant for large-M prefill.
 template <bool MX>
