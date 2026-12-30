@@ -366,3 +366,172 @@ pub fn ranks_ernie_warm_replay() {
     let ((), res) = ranks(|_, s, c| open(Some([s, c])), lead, |e| e.follow());
     res.unwrap();
 }
+
+/// Verifies the split GLM-5.4 plan orders phased sums.
+pub fn glm54_split_phased() {
+    use tessera_engine::Launch;
+    use tessera_models::mla;
+
+    let g = mla::stepper::<mla::Moe>(&mla::Config::glm54_small());
+    let mut r = Recipe::default();
+    r.shape.set("ranks:split_rows", 8).unwrap();
+    r.shape.set("ranks:phase_heavy", 2).unwrap();
+    let [[s0, _], [c0, _]] = loopback_links();
+    // Only rank 0's plan is lowered. No peer exchange.
+    let (hs, place) = (host_settings(), two_place(true));
+    let e = Engine::open_ranked(g, 16, (&r, &hs), place, s0, Box::new(c0)).unwrap();
+    let lowered = e.probe().explain(&r, Launch::Prefill(16)).unwrap();
+    assert_eq!(format!("{:?}", lowered.picked), "Split");
+    assert_eq!(lowered.plan.steps.len(), lowered.report.total_ops);
+}
+
+/// Verifies dynamic KV row bounds alignment and device override.
+pub fn kv_bounds_align() {
+    use tessera_engine::LAYOUTS;
+    use tessera_engine_hooks::lanes::{INITIAL_DYNAMIC_KV_ROWS as I, dynamic_kv_bounds as b};
+    use tessera_lower::{Device, Knobs};
+
+    let layout = LAYOUTS
+        .iter()
+        .find_map(|e| (e.value.page() == Some(16)).then_some(e.value))
+        .unwrap();
+    let (p, s, ip) = (layout.page().unwrap(), Settings::default(), I / 16);
+    assert_eq!(p, 16);
+    let mk = |r, f: &[&str]| {
+        let mut shape = Knobs::default();
+        f.iter().for_each(|x| shape.parse(x).unwrap());
+        let mut rec = Recipe::default();
+        (rec.kept, rec.kept_rows, rec.shape) = (layout, Some(r), shape);
+        rec
+    };
+    let mut d = Device::default();
+    let f = &["kv:initial_rows=1025"][..];
+    for (be, r, fl, sl, w) in [
+        ("metal", I, &[][..], 2, (None, ip, ip)),
+        ("metal", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+        ("metal", 65 * p, f, 2, (None, 65, 65)),
+        ("metal", 128 * p, f, 4, (Some(65 * p), 65, 128)),
+        ("cuda", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+    ] {
+        d.platform.backend = be.into();
+        assert_eq!(b(&mk(r, fl), sl, p, &d, &s), w);
+    }
+    d.kept_alloc_rows = Some(p + 1);
+    assert_eq!(b(&mk(p * 2, &[]), 2, p, &d, &s), (Some(p * 2), 2, 2));
+}
+
+/// Dynamic paged KV preserves dedicated buffers during owned-attention probing.
+pub fn owned_dynamic_kv() {
+    use tessera_engine::{Memory, sizer};
+    use tessera_models::ds41::{Config as Ds41Cfg, Moe as Ds41Moe, stepper as ds41_step};
+
+    let mut cfg = Ds41Cfg::ds41_small();
+    cfg.stack.max_context = 2048;
+    let graph = ds41_step::<Ds41Moe>(&cfg);
+    let mut recipe = Recipe {
+        kept: Engine::paged_layout(),
+        kept_rows: Some(16_384),
+        ..Recipe::default()
+    };
+    for k in [
+        "kv:initial_rows=1024",
+        "ranks:own_rows=4",
+        "batch:rows=4",
+        "shard:own_unshard_elems=16000000",
+    ] {
+        recipe.shape.parse(k).unwrap();
+    }
+    let measure = |memory, starting| {
+        let guard = if starting {
+            sizer::sizing().starting_pool()
+        } else {
+            sizer::sizing()
+        };
+        let [[s0, s1], [c0, c1]] = loopback_links();
+        let cfg = Settings {
+            memory,
+            ..host_settings()
+        };
+        let pair = (
+            Engine::open_ranked(
+                graph.clone(),
+                2048,
+                (&recipe, &cfg),
+                two_place(false),
+                s0,
+                Box::new(c0),
+            )
+            .unwrap(),
+            Engine::open_ranked(
+                graph.clone(),
+                2048,
+                (&recipe, &cfg),
+                two_place(false),
+                s1,
+                Box::new(c1),
+            )
+            .unwrap(),
+        );
+        drop(pair);
+        guard.sized()
+    };
+    let full = measure(Memory::Off, false);
+    let staged = measure(Memory::Off, true).weights / 2;
+    let skipped = measure(Memory::Bytes(1), true).weights / 2;
+    assert!(staged > skipped);
+    let (fk, w, sc) = (full.kept / 2, full.weights / 2, full.scratch / 2);
+    // Tight budget below 2*fk must still admit owned-attention.
+    let tight = w + fk + fk / 2 + sc + full.largest + (4 << 20);
+    assert!(tight < w + 2 * fk + sc + full.largest);
+    assert_eq!(measure(Memory::Bytes(tight), true).weights / 2, staged);
+}
+
+/// Narrow and packed weights stream without F32 decode in `largest_full_weight`.
+pub fn largest_weight_copy() {
+    use tessera_engine::sizer;
+    use tessera_graph::{DType, DimExpr, Graph, Shape, TensorType, Weight as GWeight};
+    use tessera_lower::form::{BF16_FORM, F32_FORM, INT4_G32_FORM};
+    use tessera_lower::{Loaded, Plan, Slot};
+
+    let mut g = Graph::new(Vec::new());
+    let ty = TensorType::new(Shape(vec![DimExpr::Const(1024)]), DType::F32);
+    g.weights.push(GWeight {
+        path: Vec::new(),
+        ty,
+    });
+    let plan = |form: &'static dyn tessera_lower::form::Load, part| {
+        let mut s = Slot::floats(0, 1024);
+        s.form = form;
+        Plan {
+            id: Plan::fresh(),
+            zones: vec![0],
+            buffers: vec![form.bytes(1024)],
+            weights: vec![Loaded {
+                weight: 0,
+                slot: s,
+                share: None,
+                part,
+                bytes: None,
+            }],
+            ..Plan::default()
+        }
+    };
+    let empty = Plan::default();
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(BF16_FORM, None), 4),
+        2048
+    );
+    let i4 = INT4_G32_FORM.bytes(1024) as u64;
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(INT4_G32_FORM, None), 4),
+        i4
+    );
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(F32_FORM, None), 4),
+        1024 * 12
+    );
+    assert_eq!(
+        sizer::largest_full_weight(&g, &empty, &plan(BF16_FORM, Some(0)), 4),
+        8192
+    );
+}

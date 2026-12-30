@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
-mod budget;
+pub(crate) mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
 use tessera_lower::{
@@ -550,6 +550,10 @@ pub trait Run {
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())
     }
+    /// Reclaims oversized scratch buffers on unified memory.
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
         Ok(None)
     }
@@ -564,11 +568,7 @@ pub trait Run {
     /// Charges host-pool bytes against the budget on unified memory.
     fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
         let p = self.platform();
-        let charge = if p.integrated || p.backend == "host" {
-            bytes
-        } else {
-            0
-        };
+        let charge = u64::from(p.integrated || p.backend == "host") * bytes;
         let attic = self.attic_bytes();
         self.make_room(charge)?;
         self.base_mut().set_host_pool_net(charge, attic)
