@@ -2,9 +2,9 @@
 
 use mongrelkv::{
     CascadeStatePage, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, MemoryPageManifest, MkkvPage,
-    PageFormat, PageSecurityPolicy, Qwen4StatePage, RopeStyle, constant_time_eq, decode_mkkv,
-    escape_standard_cache_salt, parse_manifest_json, read_confined_page_bundle, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security,
+    PageFormat, PageSecurityPolicy, Qwen4StatePage, RopeStyle, constant_time_eq, crc32_ieee,
+    decode_mkkv, escape_standard_cache_salt, parse_manifest_json, read_confined_page_bundle,
+    sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -327,7 +327,15 @@ pub fn verify_bytes(
     policy: &PageSecurityPolicy,
 ) -> Result<MongrelPage, MongrelError> {
     let format = PageFormat::detect(blob)?;
-    let page_sha256 = sha256_hex(blob);
+    if let Some(exp_crc) = policy.expected_crc32 {
+        let actual_crc = crc32_ieee(blob);
+        if actual_crc != exp_crc {
+            return Err(mongrelkv::Error::Security(format!(
+                "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
+            ))
+            .into());
+        }
+    }
     if req.base_fp.is_some()
         && manifest
             .as_ref()
@@ -390,12 +398,48 @@ pub fn verify_bytes(
     let rope_style = req.rope_style.or(cfg.rope_style);
     let tenant = req.tenant_id.as_deref().unwrap_or("");
 
+    // Strip already-checked CRC32 and SHA-256 from the policy handed to `verify_page_security`
+    // so `blob` is hashed at most once for `page_sha256` instead of 2-3x.
+    let mut delegated_policy = policy.clone();
+    delegated_policy.expected_crc32 = None;
+    delegated_policy.expected_sha256 = None;
+
+    const PARALLEL_HASH_THRESHOLD: usize = 256 * 1024;
+    let hash_and_decode = |decode: fn(&[u8]) -> Result<MongrelPayload, MongrelError>| -> Result<(String, MongrelPayload), MongrelError> {
+        let (page_sha256, decoded) = if blob.len() >= PARALLEL_HASH_THRESHOLD {
+            std::thread::scope(|s| {
+                let hash_handle = s.spawn(|| sha256_hex(blob));
+                let decoded = decode(blob);
+                let sha = hash_handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                (sha, decoded)
+            })
+        } else {
+            let sha = sha256_hex(blob);
+            let decoded = decode(blob);
+            (sha, decoded)
+        };
+        if let Some(ref exp_sha) = policy.expected_sha256
+            && !eq_hex(&page_sha256, exp_sha)
+        {
+            return Err(
+                mongrelkv::Error::Security("page SHA-256 digest mismatch".into()).into(),
+            );
+        }
+        Ok((page_sha256, decoded?))
+    };
+
     match format {
         PageFormat::Mkkv => {
-            let page = decode_mkkv(blob)?;
+            let (page_sha256, payload) =
+                hash_and_decode(|b| Ok(MongrelPayload::Mkkv(decode_mkkv(b)?)))?;
+            let MongrelPayload::Mkkv(page) = payload else {
+                unreachable!();
+            };
             verify_page_security(
                 blob,
-                policy,
+                &delegated_policy,
                 manifest.as_ref(),
                 raw_sidecar,
                 Some(&page),
@@ -429,10 +473,14 @@ pub fn verify_bytes(
             })
         }
         PageFormat::Mhsp => {
-            let page = Qwen4StatePage::decode(blob)?;
+            let (page_sha256, payload) =
+                hash_and_decode(|b| Ok(MongrelPayload::Mhsp(Qwen4StatePage::decode(b)?)))?;
+            let MongrelPayload::Mhsp(page) = payload else {
+                unreachable!();
+            };
             verify_page_security(
                 blob,
-                policy,
+                &delegated_policy,
                 manifest.as_ref(),
                 raw_sidecar,
                 None,
@@ -468,10 +516,14 @@ pub fn verify_bytes(
             })
         }
         PageFormat::Chsp => {
-            let page = CascadeStatePage::decode(blob)?;
+            let (page_sha256, payload) =
+                hash_and_decode(|b| Ok(MongrelPayload::Chsp(CascadeStatePage::decode(b)?)))?;
+            let MongrelPayload::Chsp(page) = payload else {
+                unreachable!();
+            };
             verify_page_security(
                 blob,
-                policy,
+                &delegated_policy,
                 manifest.as_ref(),
                 raw_sidecar,
                 None,

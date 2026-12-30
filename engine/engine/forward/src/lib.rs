@@ -18,6 +18,8 @@ mod lower_test;
 mod model;
 pub mod mongrel;
 mod mongrel_io;
+#[cfg(test)]
+mod mongrel_io_test;
 mod offload;
 #[cfg(test)]
 mod offload_test;
