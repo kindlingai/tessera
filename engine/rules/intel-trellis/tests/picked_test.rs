@@ -78,10 +78,17 @@ fn picked_thin_shapes() {
 /// Qwen4's picked grids reach the 512-work-group target.
 #[test]
 fn picked_qwen4_grids() {
-    let plan = |k, n| plan_form(&picked_ffn(1, [64, 8, k, n], false, false), "trellis_k4_pmcgx");
     // Gate/up: 2048 channels over 512 columns want 16 stripes.
+    let up = plan_form(
+        &picked_ffn(1, [64, 8, 2048, 512], false, false),
+        "trellis_k4_pmcgx",
+    );
     // Down: 512 channels over 2048 columns, four K blocks.
-    tu::check_qwen4_grids(&plan(2048, 512), &plan(512, 2048));
+    let down = plan_form(
+        &picked_ffn(1, [64, 8, 512, 2048], false, false),
+        "trellis_k4_pmcgx",
+    );
+    tu::check_qwen4_grids(&up, &down);
 }
 
 /// `ocloc -device bmg` gate on the 16-stripe split.
