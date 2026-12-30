@@ -437,11 +437,11 @@ fn gumbel_verify_edges() {
         "equal 2^100 logits must preserve Gumbel diversity, got {winners:?}"
     );
 
-    // `min_p > 1.0` empties candidates -> engine falls back to exact argmax.
-    // `T = 0.0` and `T < 0.0` dispatch greedy cleanly.
     for cfg in [
+        // `min_p > 1.0` falls back to exact argmax.
         SparseSample::single(0.8, 1.5, 0, 42, 7),
         SparseSample::single(0.8, 1.5, 4, 42, 7),
+        // `T = 0.0` and `T < 0.0` dispatch greedy cleanly.
         SparseSample::single(0.0, 0.05, 8, 99, 3),
         SparseSample::single(-0.5, 0.05, 8, 99, 3),
     ] {
