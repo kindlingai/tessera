@@ -1,6 +1,7 @@
 //! Links every rule crate. Use `use rules as _;`.
 
 use tessera_attention as _;
+use tessera_ax8860_linear as _;
 use tessera_cpu as _;
 use tessera_cuda_attention as _;
 use tessera_cuda_conv as _;
@@ -54,10 +55,8 @@ use tessera_tree_kda as _;
 mod bf16_multi;
 mod dwconv;
 mod gdn_ab;
-pub mod grouped;
 mod mxfp8_multi;
 mod near_bf16;
-mod picked_bf16;
 mod q8_multi;
 mod q8_pf;
 mod resid_gate_norm;

@@ -2615,6 +2615,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-linear"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-ax8860",
+ "tessera-gpukit",
+ "tessera-graph",
+ "tessera-lower",
+ "tessera-testkit",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -3331,6 +3343,7 @@ dependencies = [
  "tessera-composites",
  "tessera-device",
  "tessera-device-linear",
+ "tessera-gpukit",
  "tessera-graph",
  "tessera-interp",
  "tessera-kernels",
@@ -3529,9 +3542,11 @@ dependencies = [
  "tessera-lower",
  "tessera-mem",
  "tessera-rule-cases",
+ "tessera-rules",
  "tessera-run",
  "tessera-run-device",
  "tessera-testkit",
+ "tessera-trace",
 ]
 
 [[package]]
@@ -3865,6 +3880,7 @@ dependencies = [
  "serde_json",
  "tessera-bundle",
  "tessera-checkpoint",
+ "tessera-cuda-rocm-bf16",
  "tessera-engine-settings",
  "tessera-gpukit",
  "tessera-graph",
@@ -4828,6 +4844,7 @@ name = "tessera-rules"
 version = "0.1.0"
 dependencies = [
  "tessera-attention",
+ "tessera-ax8860-linear",
  "tessera-cpu",
  "tessera-cuda-attention",
  "tessera-cuda-conv",
