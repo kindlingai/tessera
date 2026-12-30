@@ -164,7 +164,7 @@ fn chunked_request_body() {
         part2.len()
     );
     let second = "GET /health HTTP/1.1\r\nConnection: close\r\n\r\n";
-    let out = exchange(&format!("{first}{second}"));
+    let out = exchange(format!("{first}{second}"));
     assert!(out.starts_with("HTTP/1.1 200 OK"), "{out}");
     assert!(out.contains(r#""len":15"#), "{out}");
     assert_eq!(out.matches("HTTP/1.1 200 OK").count(), 2, "{out}");
