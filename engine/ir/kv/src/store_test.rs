@@ -34,3 +34,51 @@ fn saved_pages_private() {
     fs::remove_dir_all(&root).unwrap();
     assert_eq!(modes, (0o700, 0o700, 0o600));
 }
+
+#[test]
+fn async_fifo_rollback() {
+    use crate::remote::{AsyncIo, BulkIo};
+    use crate::store::PageKey;
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    struct MockIo(Arc<Mutex<HashMap<u64, Vec<u8>>>>, Option<Arc<Barrier>>);
+    impl BulkIo for MockIo {
+        fn write_batch(&mut self, offs: &[u64], data: &[u8], stride: usize) -> io::Result<()> {
+            if let Some(g) = self.1.take() {
+                g.wait();
+            }
+            if data.contains(&0xEE) {
+                return Err(io::Error::other("injected write error"));
+            }
+            let mut m = self.0.lock().unwrap();
+            for (i, &o) in offs.iter().enumerate() {
+                m.insert(o, data[i * stride..(i + 1) * stride].to_vec());
+            }
+            Ok(())
+        }
+        fn read_batch(&mut self, offs: &[u64], dst: &mut [u8], stride: usize) -> io::Result<()> {
+            let m = self.0.lock().unwrap();
+            for (i, &o) in offs.iter().enumerate() {
+                dst[i * stride..(i + 1) * stride].copy_from_slice(&m[&o]);
+            }
+            Ok(())
+        }
+    }
+
+    let mem = Arc::new(Mutex::new(HashMap::new()));
+    let gate = Arc::new(Barrier::new(2));
+    let io = AsyncIo::spawn(MockIo(Arc::clone(&mem), Some(Arc::clone(&gate))), 64).unwrap();
+    let (k0, k1) = (PageKey([1, 2]), PageKey([3, 4]));
+    io.enqueue_write(vec![0], vec![0x11; 16], 16, vec![(k0, 0)]);
+    gate.wait();
+    assert_eq!(io.read_sync(vec![0], 16).unwrap(), vec![0x11; 16]);
+    io.enqueue_write(vec![16], vec![0xEE; 16], 16, vec![(k1, 1)]);
+    assert_eq!(io.read_sync(vec![0], 16).unwrap(), vec![0x11; 16]);
+    let (err, rb) = io.take_failures();
+    assert!(err.is_some() && rb == vec![(k1, 1)]);
+    io.enqueue_write(vec![32], vec![0x22; 16], 16, vec![(k1, 2)]);
+    drop(io);
+    assert_eq!(mem.lock().unwrap()[&32], vec![0x22; 16]);
+}

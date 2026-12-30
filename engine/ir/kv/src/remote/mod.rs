@@ -6,11 +6,12 @@ pub mod verbs;
 use crate::spec::GroupSpec;
 use crate::store::{LruClock, PageKey, StoreStats};
 use ibv::{SendWr, Sge, Wc};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use verbs::{Cq, Device, Mr, Pd, Qp, QpEnd};
 
@@ -29,7 +30,8 @@ const MAX_ERR_MSG: usize = 4096;
 const QP_DEPTH: u32 = 256;
 const QP_TIMEOUT: u8 = 14;
 const SIGNAL_STRIDE: usize = 32;
-const MIN_STAGE_BYTES: usize = 4 << 20;
+const MIN_STAGE_BYTES: usize = 16 << 20;
+const MAX_PENDING_BYTES: u64 = 256 << 20;
 
 static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -317,6 +319,199 @@ impl RdmaWire {
     }
 }
 
+/// Transport ops executed serially by the background worker.
+pub(crate) trait BulkIo: Send + 'static {
+    fn write_batch(&mut self, offs: &[u64], data: &[u8], stride: usize) -> io::Result<()>;
+    fn read_batch(&mut self, offs: &[u64], dst: &mut [u8], stride: usize) -> io::Result<()>;
+}
+
+enum IoCmd {
+    Write {
+        offs: Vec<u64>,
+        data: Vec<u8>,
+        stride: usize,
+        rollback: Vec<(PageKey, u64)>,
+    },
+    Read {
+        offs: Vec<u64>,
+        stride: usize,
+        reply: mpsc::SyncSender<io::Result<Vec<u8>>>,
+    },
+    Stop,
+}
+
+struct IoQueue {
+    cmds: VecDeque<IoCmd>,
+    pending_bytes: usize,
+    failed: Vec<(io::Error, Vec<(PageKey, u64)>)>,
+}
+
+/// Byte-bounded FIFO worker overlapping remote spills with compute.
+pub(crate) struct AsyncIo {
+    state: Arc<(Mutex<IoQueue>, Condvar)>,
+    max_pending: usize,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncIo {
+    pub(crate) fn spawn<B: BulkIo>(mut io: B, max_pending: usize) -> io::Result<Self> {
+        let state = Arc::new((
+            Mutex::new(IoQueue {
+                cmds: VecDeque::new(),
+                pending_bytes: 0,
+                failed: Vec::new(),
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("kv-remote-io".into())
+            .spawn(move || {
+                loop {
+                    let cmd = {
+                        let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.cmds.is_empty() {
+                            q = shared.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        q.cmds.pop_front().expect("non-empty queue")
+                    };
+                    match cmd {
+                        IoCmd::Write {
+                            offs,
+                            data,
+                            stride,
+                            rollback,
+                        } => {
+                            let bytes = data.len();
+                            let res = io.write_batch(&offs, &data, stride);
+                            let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                            q.pending_bytes = q.pending_bytes.saturating_sub(bytes);
+                            if let Err(err) = res {
+                                q.failed.push((err, rollback));
+                            }
+                            shared.1.notify_all();
+                        }
+                        IoCmd::Read {
+                            offs,
+                            stride,
+                            reply,
+                        } => {
+                            let mut dst = vec![0u8; offs.len().saturating_mul(stride)];
+                            let res = io.read_batch(&offs, &mut dst, stride).map(|()| dst);
+                            let _ = reply.send(res);
+                        }
+                        IoCmd::Stop => break,
+                    }
+                }
+            })?;
+        Ok(Self {
+            state,
+            max_pending: max_pending.max(1),
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn take_failures(&self) -> (Option<io::Error>, Vec<(PageKey, u64)>) {
+        let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut first, mut rollback) = (None, Vec::new());
+        for (err, rb) in q.failed.drain(..) {
+            if first.is_none() {
+                first = Some(err);
+            }
+            rollback.extend(rb);
+        }
+        (first, rollback)
+    }
+
+    pub(crate) fn enqueue_write(
+        &self,
+        offs: Vec<u64>,
+        data: Vec<u8>,
+        stride: usize,
+        rollback: Vec<(PageKey, u64)>,
+    ) {
+        let bytes = data.len();
+        let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        while q.pending_bytes > 0 && q.pending_bytes.saturating_add(bytes) > self.max_pending {
+            q = self.state.1.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        q.pending_bytes = q.pending_bytes.saturating_add(bytes);
+        q.cmds.push_back(IoCmd::Write {
+            offs,
+            data,
+            stride,
+            rollback,
+        });
+        self.state.1.notify_all();
+    }
+
+    pub(crate) fn read_sync(&self, offs: Vec<u64>, stride: usize) -> io::Result<Vec<u8>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.cmds.push_back(IoCmd::Read {
+                offs,
+                stride,
+                reply: tx,
+            });
+            self.state.1.notify_all();
+        }
+        rx.recv()
+            .map_err(|_| io::Error::other("remote KV worker exited"))?
+    }
+}
+
+impl Drop for AsyncIo {
+    fn drop(&mut self) {
+        {
+            let mut q = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.cmds.push_back(IoCmd::Stop);
+            self.state.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl BulkIo for RdmaWire {
+    fn write_batch(&mut self, offs: &[u64], data: &[u8], stride: usize) -> io::Result<()> {
+        self.ensure_stage(stride)?;
+        let cap = (self.staging.len() / stride).max(1);
+        let mut idx = 0usize;
+        while idx < offs.len() {
+            let take = (offs.len() - idx).min(cap);
+            let bytes = take * stride;
+            self.staging[..bytes].copy_from_slice(&data[idx * stride..idx * stride + bytes]);
+            let mut ops = Vec::with_capacity(take);
+            for j in 0..take {
+                ops.push((j * stride, offs[idx + j], stride));
+            }
+            self.post_batch(ibv::WR_RDMA_WRITE, &ops)?;
+            idx += take;
+        }
+        Ok(())
+    }
+
+    fn read_batch(&mut self, offs: &[u64], dst: &mut [u8], stride: usize) -> io::Result<()> {
+        self.ensure_stage(stride)?;
+        let cap = (self.staging.len() / stride).max(1);
+        let mut idx = 0usize;
+        while idx < offs.len() {
+            let take = (offs.len() - idx).min(cap);
+            let mut ops = Vec::with_capacity(take);
+            for j in 0..take {
+                ops.push((j * stride, offs[idx + j], stride));
+            }
+            self.post_batch(ibv::WR_RDMA_READ, &ops)?;
+            let bytes = take * stride;
+            dst[idx * stride..idx * stride + bytes].copy_from_slice(&self.staging[..bytes]);
+            idx += take;
+        }
+        Ok(())
+    }
+}
+
 fn fetch_segs(ctl: &mut TcpStream) -> io::Result<(u64, Vec<(u64, u32)>)> {
     Header::new(OP_SEGS, 0, 0, 0).write(ctl)?;
     let hdr = read_reply(ctl)?;
@@ -333,7 +528,7 @@ fn fetch_segs(ctl: &mut TcpStream) -> io::Result<(u64, Vec<(u64, u32)>)> {
 
 enum Wire {
     Tcp,
-    Rdma(Box<RdmaWire>),
+    Rdma(AsyncIo),
 }
 
 /// LRU-bounded remote KV page store over TCP or RoCEv2 RDMA.
@@ -403,8 +598,9 @@ impl RemoteStore {
         let mut token = [0u8; 16];
         ctl.read_exact(&mut token)?;
         let stage_bytes = page_bytes.unwrap_or(MIN_STAGE_BYTES);
+        let max_pending = (lease_bytes / 8).clamp(stage_bytes as u64, MAX_PENDING_BYTES) as usize;
         let wire = match RdmaWire::setup(&mut ctl, local, per_seg, lease_bytes, stage_bytes) {
-            Ok(rdma) => Wire::Rdma(Box::new(rdma)),
+            Ok(rdma) => Wire::Rdma(AsyncIo::spawn(rdma, max_pending)?),
             Err(_) => Wire::Tcp,
         };
         let (slot_bytes, max_slots) = match page_bytes {
@@ -488,8 +684,27 @@ impl RemoteStore {
         Some(slot)
     }
 
+    fn drain_failures(&mut self) -> io::Result<()> {
+        let Wire::Rdma(io) = &self.wire else {
+            return Ok(());
+        };
+        let (err, rollback) = io.take_failures();
+        for (key, slot) in rollback {
+            if self.entries.get(&key) == Some(&slot) {
+                self.entries.remove(&key);
+                self.lru.remove(&key);
+                self.free_slots.push(slot);
+            }
+        }
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// Reads `key` from the remote store into `dst`.
     pub fn load(&mut self, key: PageKey, dst: &mut [u8]) -> io::Result<bool> {
+        self.drain_failures()?;
         let Some(&slot) = self.entries.get(&key) else {
             self.misses += 1;
             return Ok(false);
@@ -515,6 +730,7 @@ impl RemoteStore {
         dst: &mut [u8],
         stride: usize,
     ) -> io::Result<usize> {
+        self.drain_failures()?;
         if keys.is_empty() || stride == 0 || stride != self.slot_bytes {
             return Ok(0);
         }
@@ -531,21 +747,11 @@ impl RemoteStore {
         }
         let count = plan.len();
         match &mut self.wire {
-            Wire::Rdma(rdma) => {
-                rdma.ensure_stage(stride)?;
-                let cap = (rdma.staging.len() / stride).max(1);
-                let mut idx = 0usize;
-                while idx < count {
-                    let take = (count - idx).min(cap);
-                    let mut ops = Vec::with_capacity(take);
-                    for j in 0..take {
-                        ops.push((j * stride, plan[idx + j].1, stride));
-                    }
-                    rdma.post_batch(ibv::WR_RDMA_READ, &ops)?;
-                    let bytes = take * stride;
-                    dst[idx * stride..idx * stride + bytes].copy_from_slice(&rdma.staging[..bytes]);
-                    idx += take;
-                }
+            Wire::Rdma(io) => {
+                let offs: Vec<u64> = plan.iter().map(|&(_, o)| o).collect();
+                let got = io.read_sync(offs, stride)?;
+                self.drain_failures()?;
+                dst[..got.len()].copy_from_slice(&got);
             }
             Wire::Tcp => {
                 let mut idx = 0usize;
@@ -581,6 +787,7 @@ impl RemoteStore {
 
     /// Writes `data` under `key`, evicting LRU slots when full.
     pub fn save(&mut self, key: PageKey, data: &[u8]) -> io::Result<bool> {
+        self.drain_failures()?;
         if !self.bind_size(data.len()) {
             return Ok(false);
         }
@@ -592,6 +799,16 @@ impl RemoteStore {
             return Ok(false);
         };
         let off = self.slot_offset(slot);
+        match &self.wire {
+            Wire::Rdma(io) => {
+                self.entries.insert(key, slot);
+                self.lru.touch(key);
+                self.saves += 1;
+                io.enqueue_write(vec![off], data.to_vec(), data.len(), vec![(key, slot)]);
+                return Ok(true);
+            }
+            Wire::Tcp => {}
+        }
         if let Err(err) = self.write_raw(off, data) {
             self.free_slots.push(slot);
             return Err(err);
@@ -604,6 +821,7 @@ impl RemoteStore {
 
     /// Writes a batch of contiguous `stride`-byte pages.
     pub fn save_many(&mut self, keys: &[PageKey], src: &[u8], stride: usize) -> io::Result<usize> {
+        self.drain_failures()?;
         if keys.is_empty() || !self.bind_size(stride) {
             return Ok(0);
         }
@@ -630,6 +848,19 @@ impl RemoteStore {
         if plan.is_empty() {
             return Ok(0);
         }
+        if let Wire::Rdma(io) = &self.wire {
+            let mut offs = Vec::with_capacity(plan.len());
+            let mut data = Vec::with_capacity(plan.len() * stride);
+            let mut rollback = Vec::with_capacity(plan.len());
+            for &(src_i, key, slot) in &plan {
+                offs.push(self.slot_offset(slot));
+                data.extend_from_slice(&src[src_i * stride..(src_i + 1) * stride]);
+                rollback.push((key, slot));
+            }
+            io.enqueue_write(offs, data, stride, rollback);
+            self.saves += plan.len() as u64;
+            return Ok(plan.len());
+        }
         let res = self.write_batch(&plan, src, stride);
         if let Err(err) = res {
             for &(_, key, slot) in &plan {
@@ -650,44 +881,21 @@ impl RemoteStore {
         stride: usize,
     ) -> io::Result<()> {
         let offs: Vec<u64> = plan.iter().map(|&(_, _, s)| self.slot_offset(s)).collect();
-        match &mut self.wire {
-            Wire::Rdma(rdma) => {
-                rdma.ensure_stage(stride)?;
-                let cap = (rdma.staging.len() / stride).max(1);
-                let mut idx = 0usize;
-                while idx < plan.len() {
-                    let take = (plan.len() - idx).min(cap);
-                    let mut ops = Vec::with_capacity(take);
-                    for j in 0..take {
-                        let src_i = plan[idx + j].0;
-                        let dst_off = j * stride;
-                        rdma.staging[dst_off..dst_off + stride]
-                            .copy_from_slice(&src[src_i * stride..(src_i + 1) * stride]);
-                        ops.push((dst_off, offs[idx + j], stride));
-                    }
-                    rdma.post_batch(ibv::WR_RDMA_WRITE, &ops)?;
-                    idx += take;
-                }
-                Ok(())
-            }
-            Wire::Tcp => {
-                for (j, &(src_i, _, _)) in plan.iter().enumerate() {
-                    let data = &src[src_i * stride..(src_i + 1) * stride];
-                    Header::new(OP_WRITE, offs[j], stride as u64, 0).write(&mut self.ctl)?;
-                    self.ctl.write_all(data)?;
-                    let _ = read_reply(&mut self.ctl)?;
-                }
-                Ok(())
-            }
+        for (j, &(src_i, _, _)) in plan.iter().enumerate() {
+            let data = &src[src_i * stride..(src_i + 1) * stride];
+            Header::new(OP_WRITE, offs[j], stride as u64, 0).write(&mut self.ctl)?;
+            self.ctl.write_all(data)?;
+            let _ = read_reply(&mut self.ctl)?;
         }
+        Ok(())
     }
 
     fn read_raw(&mut self, off: u64, dst: &mut [u8]) -> io::Result<()> {
-        match &mut self.wire {
-            Wire::Rdma(rdma) => {
-                rdma.ensure_stage(dst.len())?;
-                rdma.post_batch(ibv::WR_RDMA_READ, &[(0, off, dst.len())])?;
-                dst.copy_from_slice(&rdma.staging[..dst.len()]);
+        match &self.wire {
+            Wire::Rdma(io) => {
+                let got = io.read_sync(vec![off], dst.len())?;
+                self.drain_failures()?;
+                dst.copy_from_slice(&got);
                 Ok(())
             }
             Wire::Tcp => {
@@ -709,18 +917,9 @@ impl RemoteStore {
     }
 
     fn write_raw(&mut self, off: u64, data: &[u8]) -> io::Result<()> {
-        match &mut self.wire {
-            Wire::Rdma(rdma) => {
-                rdma.ensure_stage(data.len())?;
-                rdma.staging[..data.len()].copy_from_slice(data);
-                rdma.post_batch(ibv::WR_RDMA_WRITE, &[(0, off, data.len())])
-            }
-            Wire::Tcp => {
-                Header::new(OP_WRITE, off, data.len() as u64, 0).write(&mut self.ctl)?;
-                self.ctl.write_all(data)?;
-                let _ = read_reply(&mut self.ctl)?;
-                Ok(())
-            }
-        }
+        Header::new(OP_WRITE, off, data.len() as u64, 0).write(&mut self.ctl)?;
+        self.ctl.write_all(data)?;
+        let _ = read_reply(&mut self.ctl)?;
+        Ok(())
     }
 }
