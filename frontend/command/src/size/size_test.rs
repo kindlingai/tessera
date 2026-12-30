@@ -127,13 +127,8 @@ fn checks_clamp_kv() {
             "{want}"
         );
     }
-    let kb = Sizes {
-        weights: 4 * G,
-        kept: 10 * G,
-        largest: 2 * G,
-        max_buffer: 10 * G,
-        ..Sizes::default()
-    };
+    let mut kb = Sizes::default();
+    (kb.weights, kb.kept, kb.largest, kb.max_buffer) = (4 * G, 10 * G, 2 * G, 10 * G);
     let e = check_plan_mode(&mk_plan(kb, 20 * G, full, None), &sp(mem), false).unwrap_err();
     assert!(e.to_string().contains("max buffer"), "{e}");
     let (page, u_mem) = (kv_page_rows(), 128u64 << 30);

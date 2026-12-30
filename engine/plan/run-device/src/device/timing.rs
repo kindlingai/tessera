@@ -528,11 +528,8 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             CacheTrim::None => CacheTrim::None,
             CacheTrim::Full => {
                 let (max_p, max_s) = tessera_run::lowered_trim_caps(true);
-                let plans_over = if max_p == 0 {
-                    plans_len > 1
-                } else {
-                    plans_len > max_p || plans_steps > max_s
-                };
+                let plans_over = (max_p == 0 && plans_len > 1)
+                    || (max_p > 0 && (plans_len > max_p || plans_steps > max_s));
                 let any = self.graphs.len() > 1
                     || !self.plans.is_empty()
                     || plans_over
