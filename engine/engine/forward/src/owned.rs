@@ -112,8 +112,9 @@ fn stage_owned(
     let split_own = split
         .as_ref()
         .and_then(|sv| build_owned(&sv.graph, sv.min, true, max_unshard));
-    // Probe full KV capacity without initial dynamic-pool capping.
-    let probe_dev = device.clone().with_kept_alloc(None);
+    // Probe full KV capacity while keeping dynamic dedicated buffers.
+    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
+    let probe_dev = device.clone().with_kept_alloc(full_alloc);
     let stateful =
         v.graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk(&v.graph, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&v.graph, full, (slots, context), device);
@@ -168,15 +169,31 @@ fn stage_owned(
         delta,
         sizer::largest_full_weight(base, runner.plan(), &plan, ranks),
     );
-    let (mut high, mut need) = ([0u64; 5], 0u64);
+    let (mut high, mut kept_ov, mut need) = ([0u64; 5], 0u64, 0u64);
     let mut admit = |p: &Plan| {
         let pp = sizer::plan_parts(p);
         high = std::array::from_fn(|i| high[i].max(pp[i + 1]));
-        let Some(n) = sizer::stage_fits(runner, stats, high, reserve) else {
-            return false;
-        };
-        need = need.max(n);
-        true
+        kept_ov = kept_ov.max(sizer::kept_grow_overlap(runner.plan(), p));
+        match sizer::stage_fit_check(runner, stats, high, kept_ov, reserve) {
+            Ok(n) => {
+                need = need.max(n);
+                true
+            }
+            Err(r) => {
+                eprintln!(
+                    "tessera: stage_owned skipped: projected={} cap={} delta={} largest={} high={:?} kept_ov={} total={} live_avail={:?}",
+                    r.projected,
+                    r.cap,
+                    r.delta,
+                    r.largest,
+                    r.high,
+                    r.kept_ov,
+                    r.total,
+                    r.live_avail
+                );
+                false
+            }
+        }
     };
     if !admit(&plan) {
         return fb();
@@ -224,7 +241,11 @@ fn stage_owned(
             let host_need = need.saturating_sub(runner.held().total());
             Ok((owned_var, true, defer.then_some(plan), host_need))
         }
-        Err(tessera_run::Error::OverBudget { .. } | tessera_run::Error::Gpu(_)) => fb(),
+        Err(tessera_run::Error::OverBudget { planned, budget }) => {
+            eprintln!("tessera: stage_owned over_budget: planned={planned} budget={budget}");
+            fb()
+        }
+        Err(tessera_run::Error::Gpu(_)) => fb(),
         Err(e) => Err(e.into()),
     }
 }
