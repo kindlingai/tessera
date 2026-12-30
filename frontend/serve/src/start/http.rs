@@ -21,7 +21,9 @@ pub fn run(mut options: Options) -> Result<(), String> {
         host: options.host.clone(),
         port: options.port,
         port_file: options.port_file.take(),
-        max_connections: options.max_connections,
+        max_connections: options.effective_max_connections(),
+        max_connections_explicit: options.max_connections_explicit,
+        slots: options.slots,
         max_body: options.max_body,
         cors_origin: options.cors_origin.clone(),
         api_key: options.api_key.take(),
@@ -103,7 +105,7 @@ where
     let limits = http_limits(&probe);
     let key = probe.api_key.take();
     let progress = probe.progress.clone();
-    let max_connections = probe.max_connections;
+    let max_connections = probe.effective_max_connections();
     let drain = limits.drain.clone();
 
     tessera_http::Drain::catch_stop();
@@ -290,7 +292,9 @@ where
 
 impl Options {
     pub(crate) fn steers(&self) -> bool {
-        self.given.contains_key("--steering-profile") || self.given.contains_key("--steering-force")
+        self.given.contains_key("--steering-profile")
+            || self.given.contains_key("--steering-force")
+            || self.given.contains_key("--steering-mode")
     }
 
     fn steering_plan(&self, g: &Graph) -> Result<&tessera_engine::SteeringPlan, String> {
@@ -310,6 +314,9 @@ impl Options {
             .map(str::parse::<f64>)
             .transpose()
             .map_err(|_| "invalid --steering-force scale")?;
+        let mode = flag("--steering-mode")
+            .map(tessera_engine::kv::steering::Mode::parse)
+            .transpose()?;
         let (h, l) = tessera_engine::steer::dimensions(g).map_err(|e| e.to_string())?;
         let config = std::fs::File::open(self.model.join("config.json"))
             .ok()
@@ -323,7 +330,8 @@ impl Options {
                     .then(|| self.model.file_name()?.to_str())
                     .flatten()
             });
-        let plan = tessera_engine::SteeringPlan::load(paths, force, h, l, revision)?;
+        let plan =
+            tessera_engine::SteeringPlan::load_with_mode(paths, force, mode, h, l, revision)?;
         self.steering
             .set(plan)
             .map_err(|_| "concurrent profile load")?;
