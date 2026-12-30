@@ -27,16 +27,18 @@ impl DraftCore {
         {
             tessera_run::CacheTrim::None => {}
             tessera_run::CacheTrim::Partial => {
-                if self.plans.trim_to(
-                    tessera_run::PRESSURE_KEEP_PLANS,
-                    tessera_run::PRESSURE_KEEP_STEPS,
-                ) > 0
-                {
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(false);
+                if self.plans.trim_to(max_p, max_s) > 0 {
                     tessera_run::trim_heap();
                 }
             }
             tessera_run::CacheTrim::Full => {
-                self.plans.clear();
+                let (max_p, max_s) = tessera_run::lowered_trim_caps(true);
+                if max_p == 0 {
+                    self.plans.clear();
+                } else {
+                    self.plans.trim_to(max_p, max_s);
+                }
                 tessera_run::trim_heap();
             }
         }

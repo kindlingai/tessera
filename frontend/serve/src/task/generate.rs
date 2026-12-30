@@ -444,6 +444,7 @@ pub(super) fn check_lowering(
     warming.finish();
     engine.building(o.progress.root());
     if !checking && engine.integrated() {
+        let _ = (chunk >= 256 && selected(&chunk)).then(|| engine.warm_at(chunk, true, chunk));
         let _ = engine.trim_scratch();
     }
     Ok(())
