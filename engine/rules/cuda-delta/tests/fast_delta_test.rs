@@ -174,103 +174,104 @@ fn fast_delta_wy_knob() {
     assert!(matches!(cm.kernel.source(), Source::Fixed { entry, .. } if entry == c_ent));
     // Live CUDA parity across decode, verify, peek, and odd V.
     let lim = (1e-4, 0.999999);
-    for s in common::gpu_runs(Backend::Cuda).filter(common::visible) {
-        let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
-        cdev.knobs
-            .parse("cuda_delta_dec_fast:dec_max_rows=0")
-            .unwrap();
-        let d = [16usize, 16, 128, 128];
-        let gk = delta_graph(2, [16, 16, 128, 128], 1, DType::F32, false);
-        if !common::has_step(&low(&gk, 1, &cdev), "fast_delta_rows") {
-            continue;
-        }
-        let s8 = &[0, 0, 0, 0, 1, 1, 1, u32::MAX][..];
-        let p8 = &[1, 2, 3, 4, u32::MAX, 2, 3, 0][..];
-        let steps: &[(&[u32], &[u32], usize, u64)] = &[
-            (&[0], &[0], 1, 11),
-            (&[0], &[1], 1, 12),
-            (&[0, 1], &[2, 0], 2, 13),
-            (&[0, 0, 0, 1], &[3, 3, 0, 1], 4, 14),
-            (s8, p8, 7, 15),
-        ];
-        let mut bits0: Vec<Vec<u32>> = Vec::new();
-        for vs in [1usize, 2, 4, 5, 8, 16] {
-            let dv = with_knob(&cdev, &format!("v_split={vs}"));
-            let (mut st, p0) = (Store::default(), low(&gk, 1, &dv));
-            let _ = step_of(&p0, "fast_delta_rows");
-            let mut r = open(p0, &s).unwrap();
-            for (i, &(sl, po, val, sd)) in steps.iter().enumerate() {
-                let (x, _) = batch(d, sl, po, true, DType::F32, sd);
-                let w = want_of(&gk, &mut st, &common::head_rows(&x, val));
-                if i > 0 {
-                    r.replan(&low(&gk, sl.len() as u64, &dv)).unwrap();
-                }
-                let got = common::run_step(r.as_mut(), &x);
-                let n = val * d[0] * d[3];
-                chk(&got, &w, n, lim, &format!("vs{vs}_{i}"));
-                let b = common::bits(&got.floats().unwrap()[..n]);
-                if vs == 1 {
-                    bits0.push(b);
-                } else {
-                    assert_eq!(b, bits0[i]);
-                }
+    let Some(s) = common::gpu_runs(Backend::Cuda).filter(common::visible) else {
+        return;
+    };
+    let mut cdev = Device::guess(&s).with_compute(Compute::Bf16);
+    cdev.knobs
+        .parse("cuda_delta_dec_fast:dec_max_rows=0")
+        .unwrap();
+    let d = [16usize, 16, 128, 128];
+    let gk = delta_graph(2, [16, 16, 128, 128], 1, DType::F32, false);
+    if !common::has_step(&low(&gk, 1, &cdev), "fast_delta_rows") {
+        return;
+    }
+    let s8 = &[0, 0, 0, 0, 1, 1, 1, u32::MAX][..];
+    let p8 = &[1, 2, 3, 4, u32::MAX, 2, 3, 0][..];
+    let steps: &[(&[u32], &[u32], usize, u64)] = &[
+        (&[0], &[0], 1, 11),
+        (&[0], &[1], 1, 12),
+        (&[0, 1], &[2, 0], 2, 13),
+        (&[0, 0, 0, 1], &[3, 3, 0, 1], 4, 14),
+        (s8, p8, 7, 15),
+    ];
+    let mut bits0: Vec<Vec<u32>> = Vec::new();
+    for vs in [1usize, 2, 4, 5, 8, 16] {
+        let dv = with_knob(&cdev, &format!("v_split={vs}"));
+        let (mut st, p0) = (Store::default(), low(&gk, 1, &dv));
+        let _ = step_of(&p0, "fast_delta_rows");
+        let mut r = open(p0, &s).unwrap();
+        for (i, &(sl, po, val, sd)) in steps.iter().enumerate() {
+            let (x, _) = batch(d, sl, po, true, DType::F32, sd);
+            let w = want_of(&gk, &mut st, &common::head_rows(&x, val));
+            if i > 0 {
+                r.replan(&low(&gk, sl.len() as u64, &dv)).unwrap();
+            }
+            let got = common::run_step(r.as_mut(), &x);
+            let n = val * d[0] * d[3];
+            chk(&got, &w, n, lim, &format!("vs{vs}_{i}"));
+            let b = common::bits(&got.floats().unwrap()[..n]);
+            if vs == 1 {
+                bits0.push(b);
+            } else {
+                assert_eq!(b, bits0[i]);
             }
         }
-        let (mut st, mut r) = (Store::default(), open(low(&gk, 4, &cdev), &s).unwrap());
-        let (seed, _) = batch(d, &[0, 0, 1, 1], &[0, 1, 0, 1], true, DType::F32, 21);
-        let _ = want_of(&gk, &mut st, &seed);
-        let _ = common::run_step(r.as_mut(), &seed);
-        let (pk, _) = batch(d, &[0; 4], &[2, 3, 4, 5], true, DType::F32, 22);
-        let p_pk = lower(&gk, 0, &[(Rows, 4), (PEEK, 1)], &cdev).unwrap();
-        let cm = p_pk.commit();
-        r.replan(&p_pk).unwrap();
-        let pkv: Vec<_> = pk.iter().map(Tensor::view).collect();
-        r.feed(&pkv).unwrap();
-        let fwd = r.plan().forward();
-        r.submit(fwd).unwrap();
-        let got_pk = r.read(r.plan().outputs[0].slot).unwrap();
-        let want_pk = want_of(&gk, &mut st.clone(), &pk);
-        chk(&got_pk, &want_pk, got_pk.len(), lim, "peek");
-        let mut mk = pk.clone();
-        mk[5] = Tensor::u32(vec![4], vec![0, 0, u32::MAX, u32::MAX]);
-        let mkv: Vec<_> = mk.iter().map(Tensor::view).collect();
-        r.feed(&mkv).unwrap();
-        r.bind(COMMIT, 4);
-        r.submit(cm).unwrap();
-        let _ = want_of(&gk, &mut st, &common::head_rows(&pk, 2));
-        let (nxt, _) = batch(d, &[0, 1], &[4, 2], true, DType::F32, 23);
-        r.replan(&low(&gk, 2, &cdev)).unwrap();
-        let gn = common::run_step(r.as_mut(), &nxt);
-        chk(&gn, &want_of(&gk, &mut st, &nxt), gn.len(), lim, "masked");
-        let p_bf = common::live::bf16_io(Pins::all(BF16_FORM));
-        let (bi, br) = batch(d, &[0; 8], &[0, 1, 2, 3, 4, 5, 6, 7], true, DType::Bf16, 31);
-        let g_bf = delta_graph(1, [16, 16, 128, 128], 1, DType::Bf16, false);
-        let g_r = delta_graph(1, [16, 16, 128, 128], 1, DType::F32, false);
-        let wb = want_of(&g_r, &mut Store::default(), &br);
-        for sp in ["v_split=8", "v_split=4"] {
-            let db = with_knob(&cdev, sp).pinned(p_bf.clone());
-            let gb = common::run_step(open(low(&g_bf, 8, &db), &s).unwrap().as_mut(), &bi);
-            chk(&gb, &wb, wb.len(), (5e-3, 0.9995), sp);
-        }
-        for (du, vd) in [
-            ([4, 2, 64, 30], true),
-            ([4, 2, 127, 65], true),
-            ([4, 2, 64, 30], false),
-        ] {
-            let d64 = du.map(|v| v as u64);
-            let gn = if vd {
-                delta_graph(2, d64, 1, DType::F32, false)
-            } else {
-                ragged_delta(2, d64, 64)
-            };
-            let dv = with_knob(&cdev, if du[3] == 65 { "v_split=2" } else { "" });
-            let pn = low(&gn, 4, &dv);
-            assert_eq!(common::has_step(&pn, "fast_delta_rows"), vd);
-            let (ni, _) = batch(du, &[0, 0, 1, 1], &[0, 1, 0, 1], vd, DType::F32, 41);
-            let wn = want_of(&gn, &mut Store::default(), &ni);
-            let got = common::run_step(open(pn, &s).unwrap().as_mut(), &ni);
-            chk(&got, &wn, wn.len(), lim, "shape");
-        }
+    }
+    let (mut st, mut r) = (Store::default(), open(low(&gk, 4, &cdev), &s).unwrap());
+    let (seed, _) = batch(d, &[0, 0, 1, 1], &[0, 1, 0, 1], true, DType::F32, 21);
+    let _ = want_of(&gk, &mut st, &seed);
+    let _ = common::run_step(r.as_mut(), &seed);
+    let (pk, _) = batch(d, &[0; 4], &[2, 3, 4, 5], true, DType::F32, 22);
+    let p_pk = lower(&gk, 0, &[(Rows, 4), (PEEK, 1)], &cdev).unwrap();
+    let cm = p_pk.commit();
+    r.replan(&p_pk).unwrap();
+    let pkv: Vec<_> = pk.iter().map(Tensor::view).collect();
+    r.feed(&pkv).unwrap();
+    let fwd = r.plan().forward();
+    r.submit(fwd).unwrap();
+    let got_pk = r.read(r.plan().outputs[0].slot).unwrap();
+    let want_pk = want_of(&gk, &mut st.clone(), &pk);
+    chk(&got_pk, &want_pk, got_pk.len(), lim, "peek");
+    let mut mk = pk.clone();
+    mk[5] = Tensor::u32(vec![4], vec![0, 0, u32::MAX, u32::MAX]);
+    let mkv: Vec<_> = mk.iter().map(Tensor::view).collect();
+    r.feed(&mkv).unwrap();
+    r.bind(COMMIT, 4);
+    r.submit(cm).unwrap();
+    let _ = want_of(&gk, &mut st, &common::head_rows(&pk, 2));
+    let (nxt, _) = batch(d, &[0, 1], &[4, 2], true, DType::F32, 23);
+    r.replan(&low(&gk, 2, &cdev)).unwrap();
+    let gn = common::run_step(r.as_mut(), &nxt);
+    chk(&gn, &want_of(&gk, &mut st, &nxt), gn.len(), lim, "masked");
+    let p_bf = common::live::bf16_io(Pins::all(BF16_FORM));
+    let (bi, br) = batch(d, &[0; 8], &[0, 1, 2, 3, 4, 5, 6, 7], true, DType::Bf16, 31);
+    let g_bf = delta_graph(1, [16, 16, 128, 128], 1, DType::Bf16, false);
+    let g_r = delta_graph(1, [16, 16, 128, 128], 1, DType::F32, false);
+    let wb = want_of(&g_r, &mut Store::default(), &br);
+    for sp in ["v_split=8", "v_split=4"] {
+        let db = with_knob(&cdev, sp).pinned(p_bf.clone());
+        let gb = common::run_step(open(low(&g_bf, 8, &db), &s).unwrap().as_mut(), &bi);
+        chk(&gb, &wb, wb.len(), (5e-3, 0.9995), sp);
+    }
+    for (du, vd) in [
+        ([4, 2, 64, 30], true),
+        ([4, 2, 127, 65], true),
+        ([4, 2, 64, 30], false),
+    ] {
+        let d64 = du.map(|v| v as u64);
+        let gn = if vd {
+            delta_graph(2, d64, 1, DType::F32, false)
+        } else {
+            ragged_delta(2, d64, 64)
+        };
+        let dv = with_knob(&cdev, if du[3] == 65 { "v_split=2" } else { "" });
+        let pn = low(&gn, 4, &dv);
+        assert_eq!(common::has_step(&pn, "fast_delta_rows"), vd);
+        let (ni, _) = batch(du, &[0, 0, 1, 1], &[0, 1, 0, 1], vd, DType::F32, 41);
+        let wn = want_of(&gn, &mut Store::default(), &ni);
+        let got = common::run_step(open(pn, &s).unwrap().as_mut(), &ni);
+        chk(&got, &wn, wn.len(), lim, "shape");
     }
 }
 
@@ -342,78 +343,79 @@ fn fast_delta_wy_parity() {
     let p_bf = common::live::bf16_io(Pins::all(BF16_FORM));
     let lim = (5e-3, 0.9995);
     let low = |g: &Graph, n: usize, d: &Device| lower(g, 0, &[(Rows, n as u64)], d).unwrap();
-    for s in common::gpu_runs(Backend::Cuda).filter(common::visible) {
-        // Runs `p` once and checks it against the interpreter.
-        let par = |p: Plan, g: &Graph, x: &[Tensor], r: &[Tensor], lbl: &str| {
-            let w = want_of(g, &mut Store::default(), r);
-            let got = common::run_step(open(p, &s).unwrap().as_mut(), x);
-            chk(&got, &w, w.len(), lim, lbl);
-        };
-        let cdev = Device::guess(&s).with_compute(Compute::Bf16);
-        let d_bf = [16usize, 16, 128, 128];
-        let g_bf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::Bf16, false);
-        let g_rf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::F32, false);
-        let cdev_bf = cdev.clone().pinned(p_bf.clone());
-        if !common::has_step(&low(&g_bf, 65, &cdev_bf), "fast_delta_prep") {
-            continue;
-        }
-        // Tails 1, 9, 17, decode follow-up, BF16 rec_v_tile=16.
-        for (sd, n, knob) in [
-            (71u64, 65usize, ""),
-            (72, 73, ""),
-            (73, 81, ""),
-            (107, 73, "rec_v_tile=16"),
-        ] {
-            let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
-            let dv = with_knob(&cdev_bf, knob);
-            let p_plan = low(&g_bf, n, &dv);
-            let _ = step_of(&p_plan, "fast_delta_prep");
-            let (bi, br) = batch(d_bf, &sl, &po, true, DType::Bf16, sd);
-            let mut st = Store::default();
-            let wb = want_of(&g_rf, &mut st, &br);
-            let mut r_bf = open(p_plan.clone(), &s).unwrap();
-            let gb = common::run_step(r_bf.as_mut(), &bi);
-            chk(&gb, &wb, wb.len(), lim, &format!("wy_bf16_{n}_{knob}"));
-            if n == 73 {
-                r_bf.replan(&low(&g_bf, 1, &dv)).unwrap();
-                let (di, dr) = batch(d_bf, &[0], &[73], true, DType::Bf16, sd + 2);
-                let wd = want_of(&g_rf, &mut st, &dr);
-                let gd = common::run_step(r_bf.as_mut(), &di);
-                chk(&gd, &wd, wd.len(), lim, &format!("wy_bf16_dec_{knob}"));
-            }
-            if n == 81 {
-                let (mut ui, mut ur) = (bi, br);
-                hard_decay(&mut ui, &mut ur);
-                par(p_plan, &g_rf, &ui, &ur, "wy_bf16_underflow");
-            }
-        }
-        // F32 GQA odd widths, underflow, and odd rec_v_tile=16.
-        let (d_odd, n) = ([4usize, 2, 127, 65], 73usize);
-        let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
-        let g_odd = delta_graph(1, d_odd.map(|v| v as u64), 1, DType::F32, false);
-        let p_odd = low(&g_odd, n, &cdev);
-        let _ = step_of(&p_odd, "fast_delta_prep");
-        let (mut oi, _) = batch(d_odd, &sl, &po, true, DType::F32, 75);
-        par(p_odd.clone(), &g_odd, &oi, &oi, "wy_odd_73");
-        let (vi, _) = batch(d_odd, &sl, &po, true, DType::F32, 123);
-        let p_vo = low(&g_odd, n, &with_knob(&cdev, "rec_v_tile=16"));
-        par(p_vo, &g_odd, &vi, &vi, "wy_vt16_odd");
-        oi[3] = Tensor::f32(oi[3].shape.clone(), vec![-40.0f32; oi[3].len()]);
-        par(p_odd, &g_odd, &oi, &oi, "wy_underflow");
-        // Scalar decay through the WY path in F32 and BF16.
-        let gs = ragged_delta(2, [8, 4, 128, 128], 128);
-        let ps = low(&gs, n, &with_knob(&cdev, "scalar_wy=1"));
-        let _ = step_of(&ps, "fast_delta_prep");
-        let (si, _) = batch([8, 4, 128, 128], &sl, &po, false, DType::F32, 81);
-        par(ps, &gs, &si, &si, "wy_sc");
-        let gs_bf = delta_graph(2, [8, 4, 128, 128], 1, DType::Bf16, true);
-        let ps_bf = low(&gs_bf, n, &with_knob(&cdev_bf, "scalar_wy=1"));
-        let _ = step_of(&ps_bf, "fast_delta_prep");
-        let (mut sbi, mut sbr) = batch([8, 4, 128, 128], &sl, &po, false, DType::Bf16, 82);
-        par(ps_bf.clone(), &gs, &sbi, &sbr, "wy_sc_bf16");
-        hard_decay(&mut sbi, &mut sbr);
-        par(ps_bf, &gs, &sbi, &sbr, "wy_sc_bf16_underflow");
+    let Some(s) = common::gpu_runs(Backend::Cuda).filter(common::visible) else {
+        return;
+    };
+    // Runs `p` once and checks it against the interpreter.
+    let par = |p: Plan, g: &Graph, x: &[Tensor], r: &[Tensor], lbl: &str| {
+        let w = want_of(g, &mut Store::default(), r);
+        let got = common::run_step(open(p, &s).unwrap().as_mut(), x);
+        chk(&got, &w, w.len(), lim, lbl);
+    };
+    let cdev = Device::guess(&s).with_compute(Compute::Bf16);
+    let d_bf = [16usize, 16, 128, 128];
+    let g_bf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::Bf16, false);
+    let g_rf = delta_graph(1, d_bf.map(|v| v as u64), 1, DType::F32, false);
+    let cdev_bf = cdev.clone().pinned(p_bf.clone());
+    if !common::has_step(&low(&g_bf, 65, &cdev_bf), "fast_delta_prep") {
+        return;
     }
+    // Tails 1, 9, 17, decode follow-up, BF16 rec_v_tile=16.
+    for (sd, n, knob) in [
+        (71u64, 65usize, ""),
+        (72, 73, ""),
+        (73, 81, ""),
+        (107, 73, "rec_v_tile=16"),
+    ] {
+        let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
+        let dv = with_knob(&cdev_bf, knob);
+        let p_plan = low(&g_bf, n, &dv);
+        let _ = step_of(&p_plan, "fast_delta_prep");
+        let (bi, br) = batch(d_bf, &sl, &po, true, DType::Bf16, sd);
+        let mut st = Store::default();
+        let wb = want_of(&g_rf, &mut st, &br);
+        let mut r_bf = open(p_plan.clone(), &s).unwrap();
+        let gb = common::run_step(r_bf.as_mut(), &bi);
+        chk(&gb, &wb, wb.len(), lim, &format!("wy_bf16_{n}_{knob}"));
+        if n == 73 {
+            r_bf.replan(&low(&g_bf, 1, &dv)).unwrap();
+            let (di, dr) = batch(d_bf, &[0], &[73], true, DType::Bf16, sd + 2);
+            let wd = want_of(&g_rf, &mut st, &dr);
+            let gd = common::run_step(r_bf.as_mut(), &di);
+            chk(&gd, &wd, wd.len(), lim, &format!("wy_bf16_dec_{knob}"));
+        }
+        if n == 81 {
+            let (mut ui, mut ur) = (bi, br);
+            hard_decay(&mut ui, &mut ur);
+            par(p_plan, &g_rf, &ui, &ur, "wy_bf16_underflow");
+        }
+    }
+    // F32 GQA odd widths, underflow, and odd rec_v_tile=16.
+    let (d_odd, n) = ([4usize, 2, 127, 65], 73usize);
+    let (sl, po): (Vec<u32>, Vec<u32>) = (vec![0; n], (0..n as u32).collect());
+    let g_odd = delta_graph(1, d_odd.map(|v| v as u64), 1, DType::F32, false);
+    let p_odd = low(&g_odd, n, &cdev);
+    let _ = step_of(&p_odd, "fast_delta_prep");
+    let (mut oi, _) = batch(d_odd, &sl, &po, true, DType::F32, 75);
+    par(p_odd.clone(), &g_odd, &oi, &oi, "wy_odd_73");
+    let (vi, _) = batch(d_odd, &sl, &po, true, DType::F32, 123);
+    let p_vo = low(&g_odd, n, &with_knob(&cdev, "rec_v_tile=16"));
+    par(p_vo, &g_odd, &vi, &vi, "wy_vt16_odd");
+    oi[3] = Tensor::f32(oi[3].shape.clone(), vec![-40.0f32; oi[3].len()]);
+    par(p_odd, &g_odd, &oi, &oi, "wy_underflow");
+    // Scalar decay through the WY path in F32 and BF16.
+    let gs = ragged_delta(2, [8, 4, 128, 128], 128);
+    let ps = low(&gs, n, &with_knob(&cdev, "scalar_wy=1"));
+    let _ = step_of(&ps, "fast_delta_prep");
+    let (si, _) = batch([8, 4, 128, 128], &sl, &po, false, DType::F32, 81);
+    par(ps, &gs, &si, &si, "wy_sc");
+    let gs_bf = delta_graph(2, [8, 4, 128, 128], 1, DType::Bf16, true);
+    let ps_bf = low(&gs_bf, n, &with_knob(&cdev_bf, "scalar_wy=1"));
+    let _ = step_of(&ps_bf, "fast_delta_prep");
+    let (mut sbi, mut sbr) = batch([8, 4, 128, 128], &sl, &po, false, DType::Bf16, 82);
+    par(ps_bf.clone(), &gs, &sbi, &sbr, "wy_sc_bf16");
+    hard_decay(&mut sbi, &mut sbr);
+    par(ps_bf, &gs, &sbi, &sbr, "wy_sc_bf16_underflow");
 }
 
 #[test]
