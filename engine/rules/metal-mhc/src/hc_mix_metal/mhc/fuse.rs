@@ -13,9 +13,6 @@ use tessera_lower::{
     plan_target,
 };
 
-pub(super) const FUSE_SRC: &str = include_str!("mhc_fuse.metal");
-const FUSE_M4_SRC: &str = concat!("// tessera:metal4\n", include_str!("mhc_fuse.metal"));
-
 const POST_PRE_SMEM: usize = 224;
 const PRP_SPLIT_SMEM: usize = 4_864;
 const PRP_NAX_BF_SMEM: usize = 6_210;
@@ -135,7 +132,7 @@ impl GateCfg {
     emits = self.emits_at(0, form),
     emits_at = self.emits_at(output, form),
     needs = Needs::metal(pre_norm_threads(self.rows, self.dim), POST_PRE_SMEM),
-    source = Source::metal(FUSE_SRC, "mhcm_post_pre"),
+    source = crate::mhc_fuse::source("mhcm_post_pre"),
     launches = MhcPostPre::launches,
     load = MhcPostPre::load,
     load_key = load_key((self.rows, self.dim, self.mask, self.emit_hyper, self.gate.key())),
@@ -280,8 +277,11 @@ impl MhcPostRmsPre {
     }
 
     fn source(&self) -> Source {
-        let text = if self.use_nax { FUSE_M4_SRC } else { FUSE_SRC };
-        Source::metal(text, self.name())
+        if self.use_nax {
+            crate::mhc_fuse::m4_source(self.name())
+        } else {
+            crate::mhc_fuse::source(self.name())
+        }
     }
 
     fn smem(&self) -> usize {

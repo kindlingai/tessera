@@ -3,8 +3,7 @@
 mod fuse;
 mod sites;
 
-use super::{DI_THREADS, LACKS, PORT, THREADS, base, m4_source, why};
-use fuse::FUSE_SRC;
+use super::{DI_THREADS, PORT, THREADS, base, m4_source};
 use sites::{
     bit_form, match_post_mix, match_pre_mix, match_pre_norm, match_rms_proj, match_scale_bias,
     match_sinkhorn, pack_bf16,
@@ -203,7 +202,7 @@ impl MetalMhc {
         match self.op {
             MhcOp::RmsProj { nax: true, .. } => m4_source(self.tune, self.name()),
             MhcOp::RmsProj { nax: false, .. } => PORT.source(self.tune, self.name()),
-            _ => Source::metal(FUSE_SRC, self.name()),
+            _ => crate::mhc_fuse::source(self.name()),
         }
     }
 
@@ -717,7 +716,7 @@ fn propose_scale_bias(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     Some(vec![Draft::new(k, [proj, scale, base], rows * 24)])
 }
 
-fn propose_mhc(tree: &Tree, at: T) -> Option<Vec<Draft>> {
+pub(crate) fn propose_mhc(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let mut out = Vec::new();
     if let Some(d) = fuse::propose_fuse_all(tree, at) {
         out.push(d);
@@ -736,5 +735,3 @@ fn propose_mhc(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .or_else(|| propose_post_mix(tree, at))
         .or_else(|| propose_scale_bias(tree, at))
 }
-
-tessera_lower::rule!("metal_mhc", propose_mhc, why = why, lacks = LACKS);
