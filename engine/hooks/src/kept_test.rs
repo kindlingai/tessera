@@ -329,6 +329,37 @@ fn dynamic_kv_backends() {
 }
 
 #[test]
+fn kv_bounds_align() {
+    use crate::lanes::{INITIAL_DYNAMIC_KV_ROWS as I, dynamic_kv_bounds as b};
+    use tessera_codegen::kept::PAGED16;
+    use tessera_engine_settings::Settings;
+    use tessera_lower::{Device, Recipe, kept::Layout};
+    let (p, s, ip) = (PAGED16.page().unwrap(), Settings::default(), I / 16);
+    assert_eq!(p, 16);
+    let mk = |r, f: &[&str]| {
+        let mut shape = tessera_lower::Knobs::default();
+        f.iter().for_each(|x| shape.parse(x).unwrap());
+        let mut rec = Recipe::default();
+        (rec.kept, rec.kept_rows, rec.shape) = (&PAGED16, Some(r), shape);
+        rec
+    };
+    let mut d = Device::default();
+    let f = &["kv:initial_rows=1025"][..];
+    for (be, r, fl, sl, w) in [
+        ("metal", I, &[][..], 2, (None, ip, ip)),
+        ("metal", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+        ("metal", 65 * p, f, 2, (None, 65, 65)),
+        ("metal", 128 * p, f, 4, (Some(65 * p), 65, 128)),
+        ("cuda", I * 2, &[], 4, (Some(I), ip, ip * 2)),
+    ] {
+        d.platform.backend = be.into();
+        assert_eq!(b(&mk(r, fl), sl, p, &d, &s), w);
+    }
+    d.kept_alloc_rows = Some(p + 1);
+    assert_eq!(b(&mk(p * 2, &[]), 2, p, &d, &s), (Some(p * 2), 2, 2));
+}
+
+#[test]
 fn steering_cache() {
     let mk = |s: f32| {
         let mut ns = tessera_kv::SteerNamespace([1; 70]);
