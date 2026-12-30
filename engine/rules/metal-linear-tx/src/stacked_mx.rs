@@ -12,6 +12,7 @@ use tessera_lower::{
 };
 use tessera_metal_linear::{
     METAL4_SRC, MX8_SRC, MX8_TENSOR_SRC, cast_draft, dequant_draft, reduce_mode_draft,
+    stacked_i8_active,
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
@@ -28,7 +29,7 @@ fn st_mx_tx_src() -> &'static str {
 
 fn st_mx_src() -> &'static str {
     static TEXT: OnceLock<&'static str> = OnceLock::new();
-    leak_source(&TEXT, &[MX8_SRC, STACKED_MX_METAL])
+    leak_source(&TEXT, &[MX8_SRC, MX8_TENSOR_SRC, STACKED_MX_METAL])
 }
 
 tessera_lower::knob_table! {
@@ -279,13 +280,8 @@ fn mx_load(k: &MetalStackedMx, _: usize) -> Option<Load> {
         load.trip.fresh = 1.0;
     }
     if k.tensor {
-        let flops = (2 * e.tile_m * e.tile_n * k_step / e.threads) as f64;
-        // Narrow mixed F32 tiles run below native BF16 rate.
-        load.trip.tensor_flops = if !mx_bf && k.x_form.name() == "f32" && e.tile_n < 256 {
-            1.44 * flops
-        } else {
-            flops
-        };
+        let slow_f32 = !mx_bf && k.x_form.name() == "f32" && e.tile_n < 256;
+        load.trip.tensor_flops = e.tensor_flops(k_step, slow_f32);
     } else if e.tile {
         let tk = if mx_mma { k_step } else { 32 };
         load.trip.tile_flops = (2 * e.tile_m * e.tile_n * tk / e.threads) as f64;
@@ -343,6 +339,18 @@ fn st_cast_launches(c: &StackedCastPad, step: &Step) -> Vec<Launch> {
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let s = match_stacked(tree, at)?;
     let (batches, rows, n, k) = (s.batches, s.rows, s.n, s.k);
+    let dims = [batches, rows, n, k, s.b_rows, s.b_first, s.b_width];
+    let forms = [s.x_form, s.leaf_form, s.out_form];
+    if stacked_i8_active(
+        tree,
+        s.mm_t,
+        dims,
+        s.swapped,
+        (s.x_stride, s.o_stride),
+        forms,
+    ) {
+        return None;
+    }
     let tune = StackedMxTune::at(&tree.knobs, plan_target(tree, rows));
     let x_is_f32 = s.x_form.name() == F32_FORM.name();
     let x_is_bf16 = s.x_form.name() == BF16_FORM.name();

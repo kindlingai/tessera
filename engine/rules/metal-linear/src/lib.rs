@@ -21,9 +21,8 @@ pub const MX8_TENSOR_SRC: &str = include_str!("mx8_tensor.metal");
 
 pub use block_metal::reduce_mode_draft;
 pub use mm_metal::dequant_draft;
-pub use stacked_metal::{Entry as StackedEntry, peel_input};
+pub use stacked_metal::{Entry as StackedEntry, StackedRaw, match_stacked_raw, stacked_i8_active};
 pub use tensor_mm_metal::cast_draft;
-pub use tessera_linear::blocks;
 
 /// Whether `chip` is an Apple Silicon Metal 4 (`g17+`) GPU.
 pub(crate) fn is_g17_plus(chip: &str) -> bool {

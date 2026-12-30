@@ -4,11 +4,10 @@ mod stacked_i8;
 mod stacked_mx;
 
 use std::sync::OnceLock;
-use tessera_graph::{Op, View};
 use tessera_lower::form::{Load as Stored, plain, writable};
-use tessera_lower::{T, Term, Tree};
+use tessera_lower::{T, Tree};
 pub(crate) use tessera_metal_linear::StackedEntry;
-use tessera_metal_linear::blocks;
+use tessera_metal_linear::{StackedRaw, match_stacked_raw};
 
 pub(crate) fn act_fmt(form: &dyn Stored) -> Option<usize> {
     tessera_lower::form::metal_code(form, false)
@@ -58,47 +57,23 @@ pub(crate) struct StackedSite {
 
 /// Matches a stacked matmul with optional output swap permute.
 pub(crate) fn match_stacked(tree: &Tree, at: T) -> Option<StackedSite> {
-    let outer = tree.node(at);
-    let (mm_t, node, out_swap) = match &outer.term {
-        Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2] => {
-            let inner = outer.args[0];
-            if tree.root(inner) || tree.node(inner).term != Term::Op(Op::Matmul) {
-                return None;
-            }
-            (inner, tree.node(inner), true)
-        }
-        Term::Op(Op::Matmul) => (at, outer, false),
-        _ => return None,
-    };
-    let (x, w) = (node.args[0], node.args[1]);
-    let b = blocks(tree, w)?;
-    let (&[batches, n, k], xs) = (&tree.node(w).shape[..], &tree.node(x).shape[..]) else {
-        return None;
-    };
-    if xs.len() != 3 || xs[0] != batches || xs[2] != k || [batches, xs[1], n, k].contains(&0) {
-        return None;
-    }
-    let rows = xs[1];
-    let (x, x_stride) = tessera_metal_linear::peel_input(tree, x, batches, rows, k);
-    let o_stride = if out_swap {
-        [n, batches * n]
-    } else {
-        [rows * n, n]
-    };
+    let ([mm_t, x, b_leaf], dims, swapped, (x_stride, o_stride)): StackedRaw =
+        match_stacked_raw(tree, at)?;
+    let [batches, rows, n, k, b_rows, b_first, b_width] = dims;
     let x_form = plain(tree.node(x).form);
-    let leaf_form = tree.node(b.leaf).form;
-    let out_form = writable(outer.form);
+    let leaf_form = tree.node(b_leaf).form;
+    let out_form = writable(tree.node(at).form);
     let mx = leaf_form.name() == "mxfp8";
     let w_form = if mx { leaf_form } else { plain(leaf_form) };
     let (x_fmt, out_fmt) = (act_fmt(x_form)?, act_fmt(out_form)?);
     Some(StackedSite {
         mm_t,
         x,
-        b_leaf: b.leaf,
-        b_rows: b.rows,
-        b_first: b.first,
-        b_width: b.width,
-        swapped: b.swapped,
+        b_leaf,
+        b_rows,
+        b_first,
+        b_width,
+        swapped,
         batches,
         rows,
         n,
