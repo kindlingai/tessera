@@ -544,8 +544,7 @@ impl Needs {
             && (self.dynamic_shared == 0 || self.dynamic_shared <= max_dyn)
             && self.group_threads <= limits.group_threads
             && (!self.compiler || limits.compiler)
-            && !Backend::named(&platform.backend)
-                .is_some_and(|b| self.lacks.contains(&b) || !(self.compiler || b.generated()))
+            && !Backend::named(&platform.backend).is_some_and(|b| self.lacks.contains(&b))
             && (!self.tile || platform.tile().is_some())
             && (!self.fp16_tile || platform.fp16_tile().is_some())
             && (!self.bf16_tile || platform.bf16_tile().is_some())
@@ -561,9 +560,6 @@ impl Needs {
             && self.lacks.contains(&b)
         {
             return Some(format!("backend {} not supported", platform.backend));
-        }
-        if !self.compiler && Backend::named(&platform.backend).is_some_and(|b| !b.generated()) {
-            return Some(format!("{} needs hand-written text", platform.backend));
         }
         if self.compiler && !limits.compiler {
             return Some("requires kernel compiler".into());
@@ -634,6 +630,27 @@ impl KernelRef {
             entry: OnceLock::new(),
             identity: OnceLock::new(),
         }))
+    }
+
+    /// Whether it launches generated text that `platform` cannot compile.
+    fn uncompiled(&self, platform: &LowerPlatform) -> bool {
+        Backend::named(&platform.backend).is_some_and(|b| !b.generated())
+            && !self.needs().compiler
+            && !self.crosses()
+            && self.runs_on() == ZoneKind::Gpu
+    }
+
+    /// Whether `platform` can run this kernel.
+    pub fn fits(&self, platform: &LowerPlatform) -> bool {
+        self.needs().fits(platform) && !self.uncompiled(platform)
+    }
+
+    /// Why `platform` cannot run this kernel, if it cannot.
+    pub fn mismatch(&self, platform: &LowerPlatform) -> Option<String> {
+        if self.uncompiled(platform) {
+            return Some(format!("{} needs hand-written text", platform.backend));
+        }
+        self.needs().mismatch(platform)
     }
 
     /// Cached `(entry, source_hash, is_generated)` for this kernel.
