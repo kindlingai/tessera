@@ -76,7 +76,7 @@ static inline void dsp_copy_state(
         for (ulong i = tid; i < st_elems; i += DSP_THREADS) {
             state_out[sb + i] = state_in[sb + i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
     }
 }
 
