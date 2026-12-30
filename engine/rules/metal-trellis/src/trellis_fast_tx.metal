@@ -299,15 +299,26 @@ TM_PICKTX_PIPE_SET(mul1f16, k6, 12u, TM_BOOK_MUL1_F16)
 TM_PICKTX_PIPE_SET(q7x, k1, 4u, TM_BOOK_Q7X)
 TM_PICKTX_PIPE_SET(q7x, k1p25, 5u, TM_BOOK_Q7X)
 
-// Decodes two k4 pmul1x-f16 tiles into stride-WS half scratch.
-template <uint WS = 32u>
-static inline void tm_k4_sg_dec2(
-    uint raw0, uint raw1, TmWordMap wm, threadgroup half *dst, uint wrt0) {
+// Decodes one or two k4 tiles into stride-WS scratch.
+template <uint WS = 32u, bool COOP = false>
+static inline void tm_k4_sg_dec(
+    uint raw0, uint raw1, TmWordMap wm, threadgroup half *dst, uint wrt) {
     half4 wa, wb;
     tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw0, wm, wa, wb);
-    tm_tx_put<half, WS>(dst + wrt0, wa, wb);
-    tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw1, wm, wa, wb);
-    tm_tx_put<half, WS>(dst + 16u + wrt0, wa, wb);
+    tm_tx_put<half, WS>(dst + wrt, wa, wb);
+    if constexpr (!COOP) {
+        tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw1, wm, wa, wb);
+        tm_tx_put<half, WS>(dst + 16u + wrt, wa, wb);
+    } else {
+        (void)raw1;
+    }
+}
+
+// Synchronizes threadgroup or simdgroup scratch between decode chunks.
+template <bool COOP>
+static inline void tm_k4_sg_sync() {
+    if constexpr (COOP) threadgroup_barrier(mem_flags::mem_threadgroup);
+    else simdgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 // Emits split-K partials or rotated full output from scratch.
@@ -372,49 +383,63 @@ static inline void tm_k4_sg_run_chunk(
     }
 }
 
-// Double-buffered single-simdgroup k4 K-loop with 4-tile prefetch and stride WS.
-template <uint H1, uint H2, uint WS, typename Op1, typename Acc1, typename Op2, typename Acc2>
+// Double-buffered single-SG or cooperative k4 K-loop with stride WS.
+template <uint H1, uint H2, uint WS, bool COOP,
+          typename Op1, typename Acc1, typename Op2, typename Acc2>
 static inline void tm_k4_sg_loop_ex(
-    device const half *xt, TmWalk walk, uint k, uint simd, uint cg, uint lane,
-    threadgroup half *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2) {
+    device const half *xt, TmWalk walk, uint k, uint ws_idx, uint cg, uint lane,
+    threadgroup half *ws, thread Op1 &op1, thread Acc1 &acc1, thread Op2 &op2, thread Acc2 &acc2,
+    uint sg_p = 0u) {
     if (walk.blocks == 0u) return;
     using TbS = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
     TmWordMap wm = tm_word_map<8u, TM_BOOK_PMUL1X_F16>(lane);
-    uint wrt0 = (lane >> 2u) * WS + ((lane & 3u) << 1u);
-    threadgroup half *ws0 = ws + simd * (2u * 16u * WS);
+    uint wrt = (lane >> 2u) * WS + ((lane & 3u) << 1u) + (COOP ? (sg_p << 4u) : 0u);
+    threadgroup half *ws0 = ws + ws_idx * (2u * 16u * WS);
     threadgroup half *ws1 = ws0 + (16u * WS);
     auto tb_e = extents<int32_t, 32, 16>();
     TbS tb0(ws0, tb_e, array<int32_t, 2>({1, int(WS)}));
     TbS tb1(ws1, tb_e, array<int32_t, 2>({1, int(WS)}));
-    device const uint *tp = (device const uint *)walk.at + cg * 32u + lane;
+    device const uint *tp =
+        (device const uint *)walk.at + cg * 32u + (COOP ? (sg_p * 256u) : 0u) + lane;
     ulong wstride = walk.stride >> 2u;
     device const half *xp = xt + (ulong(walk.first) << 7u);
-    uint r0w = tp[0u], r1w = tp[256u], r2w = tp[512u], r3w = tp[768u];
-    tm_k4_sg_dec2<WS>(r0w, r1w, wm, ws0, wrt0);
-    r0w = tp[1024u]; r1w = tp[1280u];
-    simdgroup_barrier(mem_flags::mem_threadgroup);
+    uint r0w = tp[0u], r1w = 0u, r2w = tp[512u], r3w = 0u;
+    if constexpr (!COOP) { r1w = tp[256u]; r3w = tp[768u]; }
+    tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+    r0w = tp[1024u];
+    if constexpr (!COOP) r1w = tp[1280u];
+    tm_k4_sg_sync<COOP>();
     for (uint b = 0u; b < walk.blocks; b++) {
         bool has_nxt = (b + 1u) < walk.blocks;
         tm_k4_sg_run_chunk<H1, H2>(xp, k, tb0, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2<WS>(r2w, r3w, wm, ws1, wrt0);
-        r2w = tp[1536u]; r3w = tp[1792u];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r2w, r3w, wm, ws1, wrt);
+        r2w = tp[1536u];
+        if constexpr (!COOP) r3w = tp[1792u];
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 32u, k, tb1, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2<WS>(r0w, r1w, wm, ws0, wrt0);
-        if (has_nxt) { tp += wstride; r0w = tp[0u]; r1w = tp[256u]; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+        if (has_nxt) {
+            tp += wstride;
+            r0w = tp[0u];
+            if constexpr (!COOP) r1w = tp[256u];
+        }
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 64u, k, tb0, op1, acc1, op2, acc2);
-        tm_k4_sg_dec2<WS>(r2w, r3w, wm, ws1, wrt0);
-        if (has_nxt) { r2w = tp[512u]; r3w = tp[768u]; }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        tm_k4_sg_dec<WS, COOP>(r2w, r3w, wm, ws1, wrt);
+        if (has_nxt) {
+            r2w = tp[512u];
+            if constexpr (!COOP) r3w = tp[768u];
+        }
+        tm_k4_sg_sync<COOP>();
 
         tm_k4_sg_run_chunk<H1, H2>(xp + 96u, k, tb1, op1, acc1, op2, acc2);
         if (has_nxt) {
-            tm_k4_sg_dec2<WS>(r0w, r1w, wm, ws0, wrt0);
-            r0w = tp[1024u]; r1w = tp[1280u];
-            simdgroup_barrier(mem_flags::mem_threadgroup);
+            tm_k4_sg_dec<WS, COOP>(r0w, r1w, wm, ws0, wrt);
+            r0w = tp[1024u];
+            if constexpr (!COOP) r1w = tp[1280u];
+            tm_k4_sg_sync<COOP>();
         }
         xp += 128u;
     }
@@ -483,7 +508,7 @@ static inline void tm_densetx_sg_k4_body(
     TM_K4_SG_ACC(H1, op1, acc1);
     if constexpr (H2 > 0u) {
         TM_K4_SG_ACC(H2, op2, acc2);
-        tm_k4_sg_loop_ex<H1, H2, WS>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op2, acc2);
+        tm_k4_sg_loop_ex<H1, H2, WS, false>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op2, acc2);
         if constexpr (SUB_BN) {
             tm_densetx_sg_emit_sub<H1, FORCE_SK>(
                 acc1, out, m, n, turned, ob, p, ks, r0, nr, 0u, cg, lane, priv);
@@ -507,7 +532,7 @@ static inline void tm_densetx_sg_k4_body(
             }
         }
     } else {
-        tm_k4_sg_loop_ex<H1, 0u, WS>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op1, acc1);
+        tm_k4_sg_loop_ex<H1, 0u, WS, false>(xt, walk, k, simd, cg, lane, ws, op1, acc1, op1, acc1);
         if constexpr (SUB_BN) {
             tm_densetx_sg_emit_sub<H1, FORCE_SK>(
                 acc1, out, m, n, turned, ob, p, ks, r0, nr, 0u, cg, lane, priv);
@@ -639,13 +664,6 @@ TM_DENSETX_GU_SG_K4(tm_densetx32_gu_sg_pmul1xf16_k4, 32u)
 TM_DENSETX_GU_SG_K4(tm_densetx48_gu_sg_pmul1xf16_k4, 48u)
 TM_DENSETX_GU_SG_K4(tm_densetx64_gu_sg_pmul1xf16_k4, 64u)
 
-// Decodes one k4 pmul1x-f16 tile into stride-40 half scratch.
-static inline void tm_k4_sg_dec1(uint raw, TmWordMap wm, threadgroup half *dst, uint wrt) {
-    half4 wa, wb;
-    tm_decode_tile<8u, TM_BOOK_PMUL1X_F16>(raw, wm, wa, wb);
-    tm_tx_put<half, 40u>(dst + wrt, wa, wb);
-}
-
 // Cooperative two-SG dense k4 matmul (split-K or row-half).
 template <uint BM, uint BN, bool FORCE_SK>
 static inline void tm_densetx_sg_k4_coop(
@@ -654,7 +672,6 @@ static inline void tm_densetx_sg_k4_coop(
     uint ob, uint p, uint r0, uint nr, uint sg_off, uint tid,
     threadgroup half *ws) {
     constexpr uint H = (BM <= 8u) ? 8u : (BM >> 1u), NSG_N = BN >> 4u;
-    using Tb = tensor<threadgroup half, extents<int32_t, 32, 16>, tensor_inline>;
     uint simd = tid >> 5u, lane = tid & 31u;
     uint sg_p = (NSG_N == 2u) ? (simd >> 1u) : simd;
     uint sg_n = (NSG_N == 2u) ? (simd & 1u) : 0u;
@@ -666,7 +683,7 @@ static inline void tm_densetx_sg_k4_coop(
         uint mid = (walk.blocks + 1u) >> 1u;
         uint b0 = (sg_p == 0u) ? 0u : mid, b1 = (sg_p == 0u) ? mid : walk.blocks;
         TmWalk sub = {b1 - b0, walk.first + b0, walk.stride, walk.at + ulong(b0) * walk.stride};
-        tm_k4_sg_loop_ex<8u, 0u, 40u>(xt, sub, k, simd, cg, lane, ws, op, acc, op, acc);
+        tm_k4_sg_loop_ex<8u, 0u, 40u, false>(xt, sub, k, simd, cg, lane, ws, op, acc, op, acc);
         threadgroup float *priv = (threadgroup float *)(ws + simd * (2u * 16u * 40u));
         simdgroup_barrier(mem_flags::mem_threadgroup);
         TgF to(priv, extents<int32_t, 16, 8>(), array<int32_t, 2>({1, 16}));
@@ -691,47 +708,8 @@ static inline void tm_densetx_sg_k4_coop(
         }
         return;
     }
-    if (walk.blocks > 0u) {
-        TmWordMap wm = tm_word_map<8u, TM_BOOK_PMUL1X_F16>(lane);
-        uint wrt = (lane >> 2u) * 40u + ((lane & 3u) << 1u) + (sg_p << 4u);
-        threadgroup half *ws0 = ws + sg_n * (2u * 16u * 40u);
-        threadgroup half *ws1 = ws0 + (16u * 40u);
-        auto tb_e = extents<int32_t, 32, 16>();
-        Tb tb0(ws0, tb_e, array<int32_t, 2>({1, 40}));
-        Tb tb1(ws1, tb_e, array<int32_t, 2>({1, 40}));
-        device const uint *tp = (device const uint *)walk.at + cg * 32u + sg_p * 256u + lane;
-        ulong wstride = walk.stride >> 2u;
-        device const half *xp = xt + (sg_p ? ulong(H) * k : 0ull) + (ulong(walk.first) << 7u);
-        uint rw0 = tp[0u], rw1 = tp[512u];
-        tm_k4_sg_dec1(rw0, wm, ws0, wrt);
-        rw0 = tp[1024u];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint b = 0u; b < walk.blocks; b++) {
-            bool has_nxt = (b + 1u) < walk.blocks;
-            tm_k4_sg_run_chunk<H, 0u>(xp, k, tb0, op, acc, op, acc);
-            tm_k4_sg_dec1(rw1, wm, ws1, wrt);
-            rw1 = tp[1536u];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            tm_k4_sg_run_chunk<H, 0u>(xp + 32u, k, tb1, op, acc, op, acc);
-            tm_k4_sg_dec1(rw0, wm, ws0, wrt);
-            if (has_nxt) { tp += wstride; rw0 = tp[0u]; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            tm_k4_sg_run_chunk<H, 0u>(xp + 64u, k, tb0, op, acc, op, acc);
-            tm_k4_sg_dec1(rw1, wm, ws1, wrt);
-            if (has_nxt) { rw1 = tp[512u]; }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            tm_k4_sg_run_chunk<H, 0u>(xp + 96u, k, tb1, op, acc, op, acc);
-            if (has_nxt) {
-                tm_k4_sg_dec1(rw0, wm, ws0, wrt);
-                rw0 = tp[1024u];
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-            xp += 128u;
-        }
-    }
+    tm_k4_sg_loop_ex<H, 0u, 40u, true>(
+        xt + (sg_p ? ulong(H) * k : 0ull), walk, k, sg_n, cg, lane, ws, op, acc, op, acc, sg_p);
     threadgroup float *priv = (threadgroup float *)(ws + sg_n * (2u * 16u * 40u));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg_p == 0u) {
