@@ -3,6 +3,7 @@ use crate::tiny_test::{
     CountTransport, MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, settings,
 };
 use crate::{lanes::LaneSync, paged::Pager};
+use std::sync::Arc;
 use tessera_engine_settings::Memory;
 use tessera_gpukit::device::{Device, DeviceBuffer, OVERLAP_LANE};
 use tessera_lower::kernels::{AllGather, Batches, Map, Ring, place};
@@ -34,7 +35,8 @@ pub(crate) fn ar_step(r: Slot, w: Slot) -> Step {
     Step::new(all_reduce(4), "cross", vec![r], w)
 }
 pub(crate) fn mk_rk(dev: Runner<TinyDevice>, sum: MockSum) -> Rank<CountTransport> {
-    crate::tiny_test::rank_over(dev, Some(Box::new(sum))).0
+    let rk = Rank::with_runner(Box::new(dev), CountTransport(Arc::default())).unwrap();
+    rk.with_grid(Some(Box::new(sum))).unwrap()
 }
 pub(crate) fn wplan(n: usize) -> Plan {
     let f = named("trellis_k4_mul1").unwrap();
