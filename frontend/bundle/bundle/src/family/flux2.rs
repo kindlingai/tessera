@@ -18,9 +18,12 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let root = cut.root();
     let [seqs, text] = cut.sized(512);
-    let sizes = [seqs, text, cut.at(Rows, 1024), 0];
-    let graph = graph(&root, sizes, [false, false], &Overrides::default())?;
-    Ok(Part::new(graph, move |g| weights(&root, g)))
+    let rows = cut.at(Rows, 1024);
+    let path = root.join("transformer/config.json");
+    let cfg = Overrides::default().read("transformer/config.json", Some(&path), |k| {
+        Config::read(k, seqs, text, rows)
+    })?;
+    Ok(Part::new(program(&cfg), move |g| weights(&root, g)))
 }
 
 tessera_bundle_core::arch!(
@@ -39,13 +42,19 @@ pub struct Transformer {
 /// `dir/transformer`, sized by `sizes`, with `[biased, share_cond]` flags.
 pub fn transformer(
     dir: &Path,
-    sizes: [u64; 4],
-    flags: [bool; 2],
+    [seqs, text, rows, cond]: [u64; 4],
+    [biased, share_cond]: [bool; 2],
     overrides: &Overrides,
     loras: &[LoraSpec],
     manifest: Option<&str>,
 ) -> Result<Transformer> {
-    let graph = graph(dir, sizes, flags, overrides)?;
+    let path = dir.join("transformer/config.json");
+    let cfg = overrides.read("transformer/config.json", Some(&path), |k| {
+        Config::read(k, seqs, text, rows)
+            .with_cond(cond)
+            .with_bias(biased)
+            .with_shared_cond(share_cond)
+    })?;
     let base = tessera_bundle_core::offer(&dir.join("transformer"), manifest)?;
     let offer: Box<dyn Offer> = if loras.is_empty() {
         base
@@ -53,29 +62,12 @@ pub fn transformer(
         Box::new(LoraOffer::open(base, loras)?)
     };
     let rules = repo("flux2").unwrap_or_default();
-    let (graph, weights, pins) = streamed(graph, offer, 0, rules)?;
+    let (graph, weights, pins) = streamed(program(&cfg), offer, 0, rules)?;
     Ok(Transformer {
         graph,
         weights,
         pins,
     })
-}
-
-/// The transformer `dir/transformer/config.json` describes.
-pub fn graph(
-    dir: &Path,
-    [seqs, text, rows, cond]: [u64; 4],
-    [biased, share_cond]: [bool; 2],
-    overrides: &Overrides,
-) -> Result<Graph> {
-    const FILE: &str = "transformer/config.json";
-    let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
-        Config::read(k, seqs, text, rows)
-            .with_cond(cond)
-            .with_bias(biased)
-            .with_shared_cond(share_cond)
-    })?;
-    Ok(program(&config))
 }
 
 /// The weights `graph` reads from `dir/transformer`, and their forms.
