@@ -710,11 +710,11 @@ where
         self.gr_max_part(op).is_some()
     }
 
-    fn launch_slice_send(
+    /// Launches one split gather-rows or reduce-scatter phase.
+    fn launch_slice(
         &mut self,
         op: SliceOp,
-        max_part: u32,
-        is_gr: bool,
+        (max_part, is_gr, send): (u32, bool, bool),
         (lanes, grid): (u32, u32),
     ) -> Result<bool, Error> {
         let Some(sp) = self.split.as_ref() else {
@@ -722,18 +722,33 @@ where
         };
         let len =
             u32::try_from(op.len).map_err(|_| Error::Plan("arx split slice too long".into()))?;
-        let mut args = self.send_args();
-        args.u64(op.from);
-        if is_gr {
-            args.u32(len).u32(max_part).u32(lanes);
+        let mut args = if send {
+            self.send_args()
         } else {
-            args.u64(op.to)
-                .u32(len)
-                .u32(max_part)
-                .u32(self.mem.rank)
-                .u32(self.mem.ranks);
+            self.base_args()
+        };
+        args.u64(op.from);
+        match (send, is_gr) {
+            (true, true) => {
+                args.u32(len).u32(max_part).u32(lanes);
+            }
+            (true, false) => {
+                args.u64(op.to)
+                    .u32(len)
+                    .u32(max_part)
+                    .u32(self.mem.rank)
+                    .u32(self.mem.ranks);
+            }
+            (false, _) => {
+                args.u64(op.to).u32(len);
+                if is_gr {
+                    args.u32(len);
+                }
+                args.u32(max_part);
+                self.finish_args_with(&mut args, lanes);
+            }
         }
-        let wired = self.slice_wired(sp, is_gr, max_part, true);
+        let wired = self.slice_wired(sp, is_gr, max_part, send);
         self.launch_wired(wired, op.bf16, op.wire, grid, &mut args)
     }
 
@@ -779,30 +794,7 @@ where
             return Ok(false);
         };
         let cfg = self.gr_launch_cfg(op, max_part);
-        self.launch_slice_send(op, max_part, true, cfg)
-    }
-
-    fn launch_slice_wait(
-        &mut self,
-        op: SliceOp,
-        max_part: u32,
-        is_gr: bool,
-        (lanes, grid): (u32, u32),
-    ) -> Result<bool, Error> {
-        let Some(sp) = self.split.as_ref() else {
-            return Ok(false);
-        };
-        let len =
-            u32::try_from(op.len).map_err(|_| Error::Plan("arx split slice too long".into()))?;
-        let mut args = self.base_args();
-        args.u64(op.from).u64(op.to).u32(len);
-        if is_gr {
-            args.u32(len);
-        }
-        args.u32(max_part);
-        self.finish_args_with(&mut args, lanes);
-        let wired = self.slice_wired(sp, is_gr, max_part, false);
-        self.launch_wired(wired, op.bf16, op.wire, grid, &mut args)
+        self.launch_slice(op, (max_part, true, true), cfg)
     }
 
     pub(super) fn launch_gr_wait(&mut self, op: SliceOp) -> Result<bool, Error> {
@@ -810,7 +802,7 @@ where
             return Ok(false);
         };
         let cfg = self.gr_launch_cfg(op, max_part);
-        self.launch_slice_wait(op, max_part, true, cfg)
+        self.launch_slice(op, (max_part, true, false), cfg)
     }
 
     fn rs_max_part(&self, op: SliceOp) -> Option<u32> {
@@ -847,7 +839,7 @@ where
             return Ok(false);
         };
         let cfg = (self.mem.lanes, self.rs_grid(op, max_part));
-        self.launch_slice_send(op, max_part, false, cfg)
+        self.launch_slice(op, (max_part, false, true), cfg)
     }
 
     pub(super) fn launch_rs_wait(&mut self, op: SliceOp) -> Result<bool, Error> {
@@ -855,7 +847,7 @@ where
             return Ok(false);
         };
         let cfg = (self.mem.lanes, self.rs_grid(op, max_part));
-        self.launch_slice_wait(op, max_part, false, cfg)
+        self.launch_slice(op, (max_part, false, false), cfg)
     }
 
     fn ag_cfg(&self, op: GatherOp<'_>) -> Option<SplitAgCfg> {
