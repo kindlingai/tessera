@@ -23,7 +23,8 @@ fn add(g: &mut Graph, op: Op, args: Vec<NodeId>, shape: Vec<DimExpr>) -> NodeId 
     id
 }
 
-fn rope_graph(
+/// Builds a partial-RoPE tail graph for lowering and parity tests.
+pub fn rope_graph(
     heads: Option<u64>,
     nope: u64,
     rope: u64,
@@ -224,7 +225,8 @@ fn rope_tail_forms() -> [(Option<u64>, u64, u64, Option<u64>); 4] {
     ]
 }
 
-fn build_inputs(
+/// Builds `(x, cos, sin)` inputs for `rope_graph`.
+pub fn build_inputs(
     rng: &mut Noise,
     heads: Option<u64>,
     (nope, rope, sl): (u64, u64, Option<u64>),
