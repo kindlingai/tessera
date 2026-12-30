@@ -773,8 +773,9 @@ impl SpecLen {
         };
         let lp = self.eff(lp);
         let b = Self::bucket(lp);
-        let cal_prior = (self.prior * self.pos_decay.powi(self.obs_steps.min(64) as i32)).max(1.0);
-        if self.block_draft && self.conf_prior {
+        if self.block_size > 0 && self.conf_prior {
+            let cal_prior =
+                (self.prior * self.pos_decay.powi(self.obs_steps.min(64) as i32)).max(1.0);
             let p_lo = (lp as f64).exp().clamp(0.05, 0.995);
             let pos = ((j - 1) % self.block_span()) + 1;
             let prior = if pos >= 2 {
@@ -797,12 +798,13 @@ impl SpecLen {
             k += self.bk[i][b];
         }
         let prior_rate = if self.conf_prior {
-            (lp as f64).exp().clamp(0.05, 0.995)
+            let p = (lp as f64).exp().clamp(0.05, 0.995);
+            p.min((r + 0.25).min(1.0))
         } else {
             r
         };
-        let pool = (k + cal_prior * prior_rate) / (n + cal_prior);
-        (self.bk[j][b] + cal_prior * pool) / (self.bn[j][b] + cal_prior)
+        let pool = (k + self.prior * prior_rate) / (n + self.prior);
+        (self.bk[j][b] + self.prior * pool) / (self.bn[j][b] + self.prior)
     }
 
     /// Expected committed tokens `E(k)` and tokens per ms.
