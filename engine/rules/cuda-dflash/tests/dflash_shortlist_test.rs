@@ -192,8 +192,8 @@ fn dflash_shortlist_suite() {
     let i4 = named("int4_g32").unwrap();
     let i4p = |a| Pins::default().activations(a).pin("w1", a).pin("w2", i4);
     for a in [BF16_FORM, F32_FORM] {
-        let pg = lo(&gg, &cdev("sm_121", i4p(a)));
-        assert!(pg.steps.len() == 1 && pg.steps[0].kernel.name() == ALL[0]);
+        let p = lo(&gg, &cdev("sm_121", i4p(a)));
+        assert!(p.steps.len() == 1 && p.steps[0].kernel.name() == ALL[0]);
     }
     let (w1, w2, bt) = (f(&[512, 32]), f(&[512, 32]), iv(&[8], 512));
     let mut bv: Vec<f32> = f(&[8, 64]).floats().unwrap().to_vec();
@@ -230,12 +230,13 @@ fn dflash_shortlist_suite() {
             let mut d = gd(Device::guess(cfg), a).pinned(i4p(a));
             let pg = lo(&gg, &d);
             d.knobs.parse("dspark_shortlist:enabled=0").unwrap();
-            let pr = lo(&gg, &d);
+            let (pr, ri) = (lo(&gg, &d), |p, x: &[IT]| {
+                run_plan(p, &ws, x, cfg).indices().unwrap()
+            });
             xg[3] = IT::u32(vec![2, 8], vec![0; 16]);
-            let run_i = |p, x: &[IT]| run_plan(p, &ws, x, cfg).indices().unwrap();
-            assert_eq!(run_i(pg.clone(), &xg), run_i(pr, &xg));
+            assert_eq!(ri(pg.clone(), &xg), ri(pr, &xg));
             xg[3] = IT::u32(vec![2, 8], gp.clone());
-            assert!(run_i(pg, &xg).iter().all(|&id| id < 512));
+            assert!(ri(pg, &xg).iter().all(|&id| id < 512));
         }
     }
 }

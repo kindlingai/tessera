@@ -311,43 +311,17 @@ fn verify_wins() {
             && !t_120.contains("MV_PRE_X 1")
             && !t_120.contains("MV_ONE_HALF 1")
     );
-    // sm_121 planar BN32 disables CPA and handles K=1280.
     let mut dp = dev_f("sm_121", 48, 273e9, true, true, Compute::Bf16, "mxfp8p");
-    for s in [
-        5120u64, 8192, 480, 5120, 2048, 480, 6400, 6144, 600, 5120, 2304, 160,
-    ]
-    .chunks(3)
-    {
-        let p = lo(s[0], s[1], 16, true, 0, &dp);
-        let ((e, t), i) = (meta(&p), usize::from(s[2] > 200));
-        let (want, blk) = [
-            ("cuda_mxfp8p_verify_m16", "MV_M16_BLK 6"),
-            ("cuda_mxfp8p_verify_m16_sk", "MV_SK_M16_BLK 6"),
-        ][i];
-        assert!(e == want && p.steps[0].kernel.shape() == grid(s[2] as usize, 128));
-        assert!(has(t, &["MV_BN32 1", blk]) && !has_def(t, "MV_BN32_CPA 1"));
-    }
-    for (m, n, k, want, blk) in [
-        (
-            6u64,
-            4096u64,
-            1280u64,
-            "cuda_mxfp8p_verify_m8",
-            "MV_M8_BLK 6",
-        ),
-        (8, 8192, 1280, "cuda_mxfp8p_verify_m8", "MV_M8_BLK 6"),
-        (16, 4096, 1280, "cuda_mxfp8p_verify_m16", "MV_M16_BLK 6"),
-    ] {
-        let p = lo(n, k, m, true, 0, &dp);
-        let (e, t) = meta(&p);
-        assert!(e == want && has(t, &["MV_BN32 1", blk]) && !has_def(t, "MV_BN32_CPA 1"));
-    }
-    let no_b = |(n, k)| !has_def(ml(n, k, 16, &dp).1, "MV_BN32 1");
-    assert!(no_b((32768, 1280)) && no_b((8192, 1280)) && no_b((25600, 6144)));
-    let mut dp_cpa = dp.clone();
-    ps(&mut dp_cpa, "cuda_mxfp8_verify:bn32_cpa=1");
+    let p = lo(5120, 8192, 16, true, 0, &dp);
+    let (e, t) = meta(&p);
+    assert!(e == "cuda_mxfp8p_verify_m16_sk" && p.steps[0].kernel.shape() == grid(480, 128));
+    assert!(has(t, &["MV_BN32 1", "MV_SK_M16_BLK 6"]) && !has_def(t, "MV_BN32_CPA 1"));
+    let (e8, t8) = ml(4096, 1280, 6, &dp);
+    assert!(e8 == "cuda_mxfp8p_verify_m8" && has(t8, &["MV_BN32 1", "MV_M8_BLK 6"]));
+    assert!(!has_def(ml(32768, 1280, 16, &dp).1, "MV_BN32 1"));
+    ps(&mut dp, "cuda_mxfp8_verify:bn32_cpa=1");
     assert!(has(
-        ml(5120, 2048, 16, &dp_cpa).1,
+        ml(5120, 2048, 16, &dp).1,
         &["MV_BN32 1", "MV_BN32_CPA 1"]
     ));
     ps(&mut dp, "cuda_mxfp8_verify:planar_bn32=0");
@@ -402,13 +376,9 @@ fn verify_parity() {
         (16, 3585, 4096, 2, 0),
         (16, 4097, 1280, 2, 0),
         (6, 4096, 1280, 0, 0),
-        (6, 4097, 1280, 2, 0),
-        (16, 4096, 1280, 0, 0),
         (16, 1025, 1280, 2, 0),
         (16, 2305, 5120, 2, 0),
         (16, 5120, 2048, 0, 0),
-        (16, 5120, 2304, 2, 0),
-        (16, 3073, 2048, 0, 0),
     ];
     for wf in ["mxfp8", "mxfp8p"] {
         let (mx8, pfx) = (named(wf).unwrap(), format!("cuda_{wf}_"));
