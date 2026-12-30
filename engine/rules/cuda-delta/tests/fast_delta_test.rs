@@ -23,7 +23,7 @@ fn delta_graph(seqs: u64, d: [u64; 4], sc: u64, dt: DType, scalar_decay: bool) -
         g.entries[0].inputs[3].ty.shape.0.push(HeadDim.into());
         g.nodes[3].ty.shape.0.push(HeadDim.into());
     }
-    let g = common::retyped(g, dt, DType::F32);
+    let g = common::retyped(g, dt, dt);
     if sc == 1 {
         g
     } else {
