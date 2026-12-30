@@ -56,6 +56,8 @@ const LACKS: &[Backend] = Backend::Metal.others();
 const SOURCE: &str = concat!(
     include_str!("../dense.metal"),
     "\n",
+    include_str!("../cast_bf16.metal"),
+    "\n",
     include_str!("tensor_mm_metal.metal")
 );
 
