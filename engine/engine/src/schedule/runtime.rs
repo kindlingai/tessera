@@ -245,8 +245,8 @@ impl Engine {
     /// Checks unified host memory periodically and evicts caches across ranks.
     pub(crate) fn trim_pressure(&mut self) -> Result<(), Error> {
         use tessera_run::{
-            CacheTrim, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS, lowered_trim_caps,
-            lowered_unified_floor,
+            CacheTrim, LARGE_UNIFIED_RAM, PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS,
+            lowered_trim_caps, lowered_unified_floor,
         };
         self.pressure_steps = self.pressure_steps.wrapping_add(1);
         let (n, steps) = (self.plans.len(), self.plans.total_steps());
@@ -255,8 +255,15 @@ impl Engine {
             return Ok(());
         }
         let full = trim == CacheTrim::Full;
-        let unified = self.runner.platform().integrated;
-        let trimmed = if unified {
+        let platform = self.runner.platform();
+        let unified = platform.integrated;
+        let cap_ram = if self.runner.base().device_memory {
+            platform.memory
+        } else {
+            self.runner.base().budget.unwrap_or(platform.memory)
+        };
+        let large_unified = unified && cap_ram >= LARGE_UNIFIED_RAM;
+        let trimmed = if large_unified {
             let (max_p, max_s) = lowered_trim_caps(full);
             if max_p == 0 {
                 self.plans.clear();
@@ -282,7 +289,7 @@ impl Engine {
         };
         if full {
             self.plans.set_unified(unified);
-            if unified {
+            if large_unified {
                 self.plans.set_max_steps(lowered_unified_floor());
             }
         }

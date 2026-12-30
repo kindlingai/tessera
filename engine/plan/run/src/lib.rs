@@ -69,7 +69,7 @@ pub const PRESSURE_KEEP_LOWERED_STEPS: usize = 786_432;
 pub const PRESSURE_FULL_LOWERED_PLANS: usize = 256;
 pub const PRESSURE_FULL_LOWERED_STEPS: usize = 524_288;
 /// Unified RAM threshold for expanded lowered-plan retention (64 GiB).
-const LARGE_UNIFIED_RAM: u64 = 64 << 30;
+pub const LARGE_UNIFIED_RAM: u64 = 64 << 30;
 /// Headroom below which lowered plans wipe completely (256 MiB).
 pub const PRESSURE_WIPE_FLOOR: u64 = 256 << 20;
 
