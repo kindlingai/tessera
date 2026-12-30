@@ -19,14 +19,21 @@ fn weight_fmt(form: &dyn Stored) -> Option<usize> {
     tessera_lower::form::metal_code(form, true)
 }
 
+/// Metal stacked kernel entry and tile shape.
 #[derive(Clone, Copy)]
-struct Entry {
-    name: &'static str,
-    threads: usize,
-    smem: usize,
-    tile_m: usize,
-    tile_n: usize,
-    tile: bool,
+pub struct Entry {
+    /// Metal kernel function name.
+    pub name: &'static str,
+    /// Threadgroup thread count.
+    pub threads: usize,
+    /// Threadgroup memory bytes.
+    pub smem: usize,
+    /// Tile row count.
+    pub tile_m: usize,
+    /// Tile column count.
+    pub tile_n: usize,
+    /// Whether simdgroup matrix tiles are needed.
+    pub tile: bool,
 }
 
 macro_rules! st_row {
@@ -171,7 +178,13 @@ fn metal_load(k: &MetalStacked, _: usize) -> Option<Load> {
         ..Load::default()
     };
     if k.tensor {
-        load.trip.tensor_flops = (2 * e.tile_m * e.tile_n * 64 / e.threads) as f64;
+        let flops = (2 * e.tile_m * e.tile_n * 64 / e.threads) as f64;
+        // Narrow mixed F32 tiles run below native BF16 rate.
+        load.trip.tensor_flops = if k.x_form.name() == "f32" {
+            1.44 * flops
+        } else {
+            flops
+        };
     }
     Some(load)
 }
@@ -192,7 +205,7 @@ fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
 }
 
 /// Peels input swap permute and optional leading last-axis slice.
-fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
+pub fn peel_input(tree: &Tree, x: T, batches: usize, rows: usize, k: usize) -> (T, [usize; 2]) {
     let is_swap = |t: T| matches!(&tree.node(t).term, Term::Op(Op::View(View::Permute(p))) if p[..] == [1, 0, 2]);
     if !is_swap(x) || tree.root(x) || act_fmt(tree.node(tree.node(x).args[0]).form).is_none() {
         return (x, [rows * k, k]);
