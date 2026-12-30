@@ -112,8 +112,9 @@ fn stage_owned(
     let split_own = split
         .as_ref()
         .and_then(|sv| build_owned(&sv.graph, sv.min, true, max_unshard));
-    // Probe full KV capacity without initial dynamic-pool capping.
-    let probe_dev = device.clone().with_kept_alloc(None);
+    // Probe full KV capacity while keeping dynamic dedicated buffers.
+    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
+    let probe_dev = device.clone().with_kept_alloc(full_alloc);
     let stateful =
         v.graph.nodes.iter().any(|n| n.op.recurrent()) || ring_chunk(&v.graph, &device.knobs) > 0;
     let ((prefill, verify), reserve) = probe_shapes(&v.graph, full, (slots, context), device);

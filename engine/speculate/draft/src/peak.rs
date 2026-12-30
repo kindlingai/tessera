@@ -68,7 +68,8 @@ pub(crate) fn probe_draft_peak(
     };
     let solo = bucket(prefill.clamp(block.min(row_cap), row_cap));
     let batch = bucket(slots.saturating_mul(block.saturating_add(1)).min(row_cap));
-    let dev = device.clone().with_kept_alloc(None);
+    let full_alloc = device.kept_alloc_rows.map(|_| usize::MAX / 2);
+    let dev = device.clone().with_kept_alloc(full_alloc);
     let combined = solo.max(batch);
     let jobs = slots.max(1);
     let mut rows_list = vec![block.min(row_cap).max(1), solo, batch, combined];

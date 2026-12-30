@@ -525,14 +525,22 @@ pub(crate) fn stage_fits_at(
         u64::saturating_sub
     };
     let [fk, ft, fn_, fc, fp] = full;
-    let gk = if fk > bk {
-        fk.saturating_add(kept_overlap.min(fk)).saturating_sub(bk)
-    } else {
-        0
-    };
+    let unified = platform.integrated || platform.backend == "host";
+    let disjoint = unified && !runner.plan().zoned() && !runner.plan().kept_pool_caps.is_empty();
     let (gt, gn) = (grow(ft, bt), grow(fn_, bn));
-    let (gc, gp) = (sgrow(fc, bc), sgrow(fp, bp));
-    let need_extra = [net_extra, gk, gt, gn, gc, gp]
+    let scratch_grow = sgrow(fc, bc).saturating_add(sgrow(fp, bp));
+    let kv_scratch = if fk > bk {
+        let ov = kept_overlap.min(fk);
+        let base_kv = fk.saturating_sub(bk);
+        if disjoint {
+            base_kv.saturating_add(ov.max(scratch_grow))
+        } else {
+            base_kv.saturating_add(ov).saturating_add(scratch_grow)
+        }
+    } else {
+        scratch_grow
+    };
+    let need_extra = [net_extra, kv_scratch, gt, gn]
         .into_iter()
         .fold(0u64, u64::saturating_add);
     let peak = base.reserve.max(knob_reserve);
