@@ -42,15 +42,16 @@ static inline auto tmm_dyn(device const T *p, uint cols, uint rows, uint stride)
         array<int32_t, 2>({1, int(stride)}));
 }
 
-kernel void tmm_cast_bf16(
-    device const float *x [[buffer(0)]],
-    device bfloat *y [[buffer(1)]],
-    constant uint &total [[buffer(2)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]) {
-    ulong lim = ulong(total);
+template <bool Pad>
+static inline void tmm_cast_bf16_impl(
+    device const float *x,
+    device bfloat *y,
+    ulong val,
+    ulong lim,
+    uint tgid,
+    uint tid) {
     ulong base = ulong(tgid) * ulong(TMM_CAST_GROUP_ELEMS);
-    if (base + ulong(TMM_CAST_GROUP_ELEMS) <= lim) {
+    if (base + ulong(TMM_CAST_GROUP_ELEMS) <= val) {
         #pragma unroll
         for (uint p = 0u; p < TMM_CAST_PASSES; ++p) {
             ulong i = base + ulong(p * TMM_CAST_THREADS + tid) * 4ul;
@@ -61,14 +62,31 @@ kernel void tmm_cast_bf16(
     #pragma unroll
     for (uint p = 0u; p < TMM_CAST_PASSES; ++p) {
         ulong i = base + ulong(p * TMM_CAST_THREADS + tid) * 4ul;
-        if (i + 4ul <= lim) {
+        if (i + 4ul <= val) {
             *(device bfloat4 *)(y + i) = bfloat4(*(device const float4 *)(x + i));
+        } else if (Pad && i + 4ul <= lim) {
+            bfloat4 v = bfloat4(0.0bf);
+            if (i < val) v.x = bfloat(x[i]);
+            if (i + 1ul < val) v.y = bfloat(x[i + 1ul]);
+            if (i + 2ul < val) v.z = bfloat(x[i + 2ul]);
+            if (i + 3ul < val) v.w = bfloat(x[i + 3ul]);
+            *(device bfloat4 *)(y + i) = v;
         } else if (i < lim) {
             for (ulong j = i; j < lim; ++j) {
-                y[j] = bfloat(x[j]);
+                y[j] = (!Pad || j < val) ? bfloat(x[j]) : 0.0bf;
             }
         }
     }
+}
+
+kernel void tmm_cast_bf16(
+    device const float *x [[buffer(0)]],
+    device bfloat *y [[buffer(1)]],
+    constant uint &total [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+    ulong lim = ulong(total);
+    tmm_cast_bf16_impl<false>(x, y, lim, lim, tgid, tid);
 }
 
 kernel void tmm_cast_bf16_pad(
@@ -78,27 +96,7 @@ kernel void tmm_cast_bf16_pad(
     constant uint &total [[buffer(3)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]) {
-    ulong lim = ulong(total);
-    ulong val = ulong(valid);
-    ulong base = ulong(tgid) * ulong(TMM_CAST_GROUP_ELEMS);
-    #pragma unroll
-    for (uint p = 0u; p < TMM_CAST_PASSES; ++p) {
-        ulong i = base + ulong(p * TMM_CAST_THREADS + tid) * 4ul;
-        if (i + 4ul <= val) {
-            *(device bfloat4 *)(y + i) = bfloat4(*(device const float4 *)(x + i));
-        } else if (i + 4ul <= lim) {
-            bfloat4 v = bfloat4(0.0bf);
-            if (i < val) v.x = bfloat(x[i]);
-            if (i + 1ul < val) v.y = bfloat(x[i + 1ul]);
-            if (i + 2ul < val) v.z = bfloat(x[i + 2ul]);
-            if (i + 3ul < val) v.w = bfloat(x[i + 3ul]);
-            *(device bfloat4 *)(y + i) = v;
-        } else if (i < lim) {
-            for (ulong j = i; j < lim; ++j) {
-                y[j] = (j < val) ? bfloat(x[j]) : 0.0bf;
-            }
-        }
-    }
+    tmm_cast_bf16_impl<true>(x, y, ulong(valid), ulong(total), tgid, tid);
 }
 
 template <uint P, typename Acc>
