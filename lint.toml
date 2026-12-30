@@ -150,7 +150,7 @@ crate_test_limits = [
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/serve/", max = 22, reason = "Measured 22. Target 15." },
     { path = "frontend/settings/", max = 19, reason = "Measured 19. Target 15." },
-    { path = "frontend/tasks/", max = 17, reason = "Measured 17. Target 15." },
+    { path = "frontend/tasks/", max = 16, reason = "Measured 16. Target 15." },
     { path = "frontend/tern/", max = 11, reason = "Frozen at measured 11. Target 15." },
     { path = "frontend/tokenize/", max = 22, reason = "Measured 22. Target 15." },
     { path = "tools/calibrate/", max = 14, reason = "Frozen at measured 14. Target 15." },
