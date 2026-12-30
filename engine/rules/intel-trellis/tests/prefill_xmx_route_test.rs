@@ -50,7 +50,7 @@ fn route_launch_shape() {
     tu::check_route_launch(&plan);
 }
 
-/// Short rows and half-widths two passes miss keep the plain path.
+/// Short rows and missed half-widths keep the plain path.
 #[test]
 fn dense_unturned_rows() {
     for (form, rows, want) in [
