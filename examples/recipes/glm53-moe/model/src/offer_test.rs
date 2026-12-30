@@ -140,9 +140,18 @@ fn offer_row_bounds() {
     assert!(offer(&site(0, 256, 512, 256)).is_none());
     assert!(offer(&site(2049, 256, 512, 256)).is_none());
     assert!(offer(&site(2049, 32, 512, 256)).is_none());
-    assert_eq!(fc1_down(&offer(&site(512, 256, 512, 256)).unwrap()[1]), 8 + 316);
-    assert_eq!(fc1_down(&offer(&site(2048, 256, 512, 256)).unwrap()[1]), 32 + 508);
-    assert_eq!(fc1_down(&offer(&site(512, 32, 512, 256)).unwrap()[1]), 8 + 47);
+    assert_eq!(
+        fc1_down(&offer(&site(512, 256, 512, 256)).unwrap()[1]),
+        8 + 316
+    );
+    assert_eq!(
+        fc1_down(&offer(&site(2048, 256, 512, 256)).unwrap()[1]),
+        32 + 508
+    );
+    assert_eq!(
+        fc1_down(&offer(&site(512, 32, 512, 256)).unwrap()[1]),
+        8 + 47
+    );
 }
 
 #[test]
@@ -284,7 +293,11 @@ fn moe_extended_knobs() {
     }
     let fc2_got = offer(&force_fc2).unwrap();
     assert_eq!(fc2_got[2].kernel, FC2);
-    assert!(has_def(fc2_got.last().unwrap(), "FINISH_MAX_THREADS", "288"));
+    assert!(has_def(
+        fc2_got.last().unwrap(),
+        "FINISH_MAX_THREADS",
+        "288"
+    ));
     let mut pf_fin = site(64, 256, 512, 256);
     if let Site::Region { knobs, .. } = &mut pf_fin {
         knobs.push(("glm53_moe:finish_min_blocks".into(), 4));
