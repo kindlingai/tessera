@@ -196,8 +196,11 @@ fn pick_entry(k: &MetalStackedMx) -> StackedEntry {
         self.o_stride[0], self.o_stride[1], usize::from(self.tensor) + 1, self.splits,
     ],
     work = self.batches * self.rows * self.n * self.k,
-    needs = mx_needs(self), accepts = mx_accepts, emits = mx_emits,
-    source = mx_source(self), launches = mx_launches, load = mx_load,
+    needs = pick_entry(self).needs(self.tensor),
+    accepts = mx_accepts,
+    emits = form.name() == self.out_form.name(),
+    source = Source::metal(if self.tensor { st_mx_tx_src() } else { st_mx_src() }, pick_entry(self).name),
+    launches = mx_launches, load = mx_load,
     load_key = tessera_lower::load_key((
         self.batches, self.rows, self.n, self.k, self.x_stride, self.o_stride,
         (self.swapped, self.tensor, self.raw_x_bf16, self.raw_bf16, self.tx_tile_mode, self.tx_short_max_rows, self.splits, self.mx_tx_pipe, self.mx_tx_bm32, self.mx_direct_mode),
@@ -232,37 +235,12 @@ struct MetalStackedMx {
     out_form: &'static dyn Stored,
 }
 
-fn mx_needs(k: &MetalStackedMx) -> Needs {
-    let e = pick_entry(k);
-    Needs {
-        tile: e.tile,
-        msl_bfloat: k.tensor,
-        tensor_ops: k.tensor,
-        ..Needs::metal(e.threads, e.smem)
-    }
-}
-
 fn mx_accepts(k: &MetalStackedMx, input: usize, form: &dyn Stored) -> bool {
     match input {
         0 => (k.raw_x_bf16 && form.name() == "f32") || form.name() == k.x_form.name(),
         1 => (k.raw_bf16 && form.name() == "f32") || form.name() == k.w_form.name(),
         _ => false,
     }
-}
-
-fn mx_emits(k: &MetalStackedMx, form: &dyn Stored) -> bool {
-    form.name() == k.out_form.name()
-}
-
-fn mx_source(k: &MetalStackedMx) -> Source {
-    Source::metal(
-        if k.tensor {
-            st_mx_tx_src()
-        } else {
-            st_mx_src()
-        },
-        pick_entry(k).name,
-    )
 }
 
 fn mx_load(k: &MetalStackedMx, _: usize) -> Option<Load> {
@@ -316,19 +294,9 @@ fn mx_load(k: &MetalStackedMx, _: usize) -> Option<Load> {
 }
 
 fn mx_launches(k: &MetalStackedMx, step: &Step) -> Vec<Launch> {
-    let e = pick_entry(k);
+    let dims = [k.batches, k.rows, k.n, k.k, k.block, k.first, k.step];
     let flags = k.x_fmt | (k.out_fmt << 2);
-    let mut args = vec![step.read(0), step.read(1), step.out()];
-    args.extend([k.batches, k.rows, k.n, k.k, k.block, k.first, k.step, flags].map(Arg::count));
-    args.extend(k.x_stride.into_iter().chain(k.o_stride).map(Arg::count));
-    let shape = Shape::grid(
-        (
-            k.n.div_ceil(e.tile_n),
-            k.batches * k.rows.div_ceil(e.tile_m) * k.splits,
-        ),
-        e.threads,
-    );
-    vec![Launch { args, shape }]
+    vec![pick_entry(k).launch(step, dims, flags, (k.x_stride, k.o_stride), k.splits)]
 }
 
 /// Casts strided F32 stacked activations to padded contiguous BF16.

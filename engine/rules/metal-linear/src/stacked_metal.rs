@@ -36,6 +36,41 @@ pub struct Entry {
     pub tile: bool,
 }
 
+impl Entry {
+    /// Device needs for a Metal stacked kernel entry.
+    pub fn needs(self, tensor: bool) -> Needs {
+        Needs {
+            tile: self.tile,
+            msl_bfloat: tensor,
+            tensor_ops: tensor,
+            ..Needs::metal(self.threads, self.smem)
+        }
+    }
+
+    /// Builds a launch for a Metal stacked matmul step.
+    pub fn launch(
+        self,
+        step: &Step,
+        dims: [usize; 7],
+        flags: usize,
+        strides: ([usize; 2], [usize; 2]),
+        splits: usize,
+    ) -> Launch {
+        let [batches, rows, n, k, block, first, stride_step] = dims;
+        let mut args = vec![step.read(0), step.read(1), step.out()];
+        args.extend([batches, rows, n, k, block, first, stride_step, flags].map(Arg::count));
+        args.extend(strides.0.into_iter().chain(strides.1).map(Arg::count));
+        let grid = (
+            n.div_ceil(self.tile_n),
+            batches * rows.div_ceil(self.tile_m) * splits,
+        );
+        Launch {
+            args,
+            shape: Shape::grid(grid, self.threads),
+        }
+    }
+}
+
 macro_rules! st_row {
     ($p:literal) => {
         names!([$p] "_f32" "_bf16" "_f16" "_fp8")
@@ -122,13 +157,7 @@ struct MetalStacked {
 }
 
 fn metal_needs(k: &MetalStacked) -> Needs {
-    let e = pick_entry(k);
-    Needs {
-        tile: e.tile,
-        msl_bfloat: k.tensor,
-        tensor_ops: k.tensor,
-        ..Needs::metal(e.threads, e.smem)
-    }
+    pick_entry(k).needs(k.tensor)
 }
 
 fn metal_accepts(k: &MetalStacked, input: usize, form: &dyn Stored) -> bool {
@@ -190,18 +219,10 @@ fn metal_load(k: &MetalStacked, _: usize) -> Option<Load> {
 }
 
 fn metal_launches(k: &MetalStacked, step: &Step) -> Vec<Launch> {
-    let e = pick_entry(k);
-    let r_tiles = k.rows.div_ceil(e.tile_m);
-    let n_tiles = k.n.div_ceil(e.tile_n);
-    let x_fmt = act_fmt(k.x_form).expect("verified x_form");
-    let o_fmt = act_fmt(k.out_form).expect("verified out_form");
-    let flags = x_fmt | (o_fmt << 2);
-    let mut args = vec![step.read(0), step.read(1), step.out()];
-    args.extend([k.batches, k.rows, k.n, k.k].map(Arg::count));
-    args.extend([k.block, k.first, k.step, flags].map(Arg::count));
-    args.extend(k.x_stride.into_iter().chain(k.o_stride).map(Arg::count));
-    let shape = Shape::grid((n_tiles, k.batches * r_tiles), e.threads);
-    vec![Launch { args, shape }]
+    let flags = act_fmt(k.x_form).expect("verified x_form")
+        | (act_fmt(k.out_form).expect("verified out_form") << 2);
+    let dims = [k.batches, k.rows, k.n, k.k, k.block, k.first, k.step];
+    vec![pick_entry(k).launch(step, dims, flags, (k.x_stride, k.o_stride), 1)]
 }
 
 /// Peels input swap permute and optional leading last-axis slice.
