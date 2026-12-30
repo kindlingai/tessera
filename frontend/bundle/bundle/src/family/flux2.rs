@@ -19,7 +19,7 @@ fn part(_: &Arch, cut: &Cut) -> Result<Part> {
     let root = cut.root();
     let [seqs, text] = cut.sized(512);
     let sizes = [seqs, text, cut.at(Rows, 1024), 0];
-    let graph = graph(&root, sizes, &Overrides::default())?;
+    let graph = graph(&root, sizes, [false, false], &Overrides::default())?;
     Ok(Part::new(graph, move |g| weights(&root, g)))
 }
 
@@ -36,15 +36,16 @@ pub struct Transformer {
     pub pins: Pins,
 }
 
-/// `dir/transformer`, sized by `sizes`, with optional LoRA adapters.
+/// `dir/transformer`, sized by `sizes`, with `[biased, share_cond]` flags.
 pub fn transformer(
     dir: &Path,
     sizes: [u64; 4],
+    flags: [bool; 2],
     overrides: &Overrides,
     loras: &[LoraSpec],
     manifest: Option<&str>,
 ) -> Result<Transformer> {
-    let graph = graph(dir, sizes, overrides)?;
+    let graph = graph(dir, sizes, flags, overrides)?;
     let base = tessera_bundle_core::offer(&dir.join("transformer"), manifest)?;
     let offer: Box<dyn Offer> = if loras.is_empty() {
         base
@@ -64,11 +65,15 @@ pub fn transformer(
 pub fn graph(
     dir: &Path,
     [seqs, text, rows, cond]: [u64; 4],
+    [biased, share_cond]: [bool; 2],
     overrides: &Overrides,
 ) -> Result<Graph> {
     const FILE: &str = "transformer/config.json";
     let config = overrides.read(FILE, Some(&dir.join(FILE)), |k| {
-        Config::read(k, seqs, text, rows).with_cond(cond)
+        Config::read(k, seqs, text, rows)
+            .with_cond(cond)
+            .with_bias(biased)
+            .with_shared_cond(share_cond)
     })?;
     Ok(program(&config))
 }
