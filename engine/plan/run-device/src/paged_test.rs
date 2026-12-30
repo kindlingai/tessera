@@ -1,7 +1,6 @@
 use crate::device::{Runner, device_buf};
 use crate::tiny_test::{
-    CountTransport, MockState, MockSum, TinyDevice, finish_grid, graphed, loaded, lock_ctx,
-    make_plan, settings,
+    CountTransport, MockState, MockSum, TinyDevice, graphed, loaded, lock_ctx, make_plan, settings,
 };
 use crate::{lanes::LaneSync, paged::Pager};
 use tessera_engine_settings::Memory;
@@ -425,7 +424,7 @@ fn pager_rank_drain_faults() {
         ctx.state().drop_q = true;
         r.submit(0..2).unwrap();
         assert!(eq(ctx, p0, 128, 1));
-        let _ = (mode == 3).then(|| r.set_resident_grid(0, Some(finish_grid(ctx))));
+        let _ = (mode == 3).then(|| r.set_resident_grid(0, Some(crate::tiny_test::finishing(ctx))));
         let dst = if mode == 2 { ctx.alloc(16).unwrap() } else { 0 };
         let peer_p = make_plan(vec![64], vec![step(vec![], Slot::floats(0, 4))]);
         let mut peer = (mode == 4).then(|| Dev::new(peer_p, &settings(None)).unwrap());

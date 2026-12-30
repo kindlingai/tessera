@@ -707,7 +707,7 @@ pub(crate) struct NoopGrid {
     pub(crate) finish: Option<&'static TinyDevice>,
 }
 /// A grid that finishes `ctx` on each launch.
-pub(crate) fn finish_grid(ctx: &'static TinyDevice) -> Box<NoopGrid> {
+pub(crate) fn finishing(ctx: &'static TinyDevice) -> Box<NoopGrid> {
     Box::new(NoopGrid {
         finish: Some(ctx),
         ..NoopGrid::default()
