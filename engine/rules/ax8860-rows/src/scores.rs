@@ -1,8 +1,8 @@
 //! Products of each row with its listed table rows.
 
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
-use tessera_lower::sites::Matmul;
 use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_sites::Matmul;
 
 static KERNEL: Axk = Axk::new(include_str!("scores.axk"));
 /// Bytes that a unit reads in one cycle.

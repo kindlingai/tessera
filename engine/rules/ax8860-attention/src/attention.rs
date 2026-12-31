@@ -2,11 +2,12 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Mask;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites::Attend};
+use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_sites::Attend;
 
 static KERNEL: Axk = Axk::including(
     include_str!("attention.axk"),
-    &[("ids.axk", include_str!("ids.axk"))],
+    &[("ids.axk", tessera_ax8860_axk::IDS_AXK)],
 );
 /// Keys of one product.
 const PRODUCT_KEYS: usize = 128;
