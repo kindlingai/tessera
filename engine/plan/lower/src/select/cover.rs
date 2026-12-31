@@ -320,6 +320,86 @@ impl<'a> Cover<'a> {
         solved.as_ref().map(|c| c.cost)
     }
 
+    /// Default transport collective choice for `stage`, competing with rules.
+    fn default_collective(
+        &mut self,
+        t: T,
+        zone: u32,
+        stage: &Stage,
+    ) -> Option<(&'static str, Choice)> {
+        let n = self.tree.node(t);
+        let len = self.tree.elements(t);
+        let src = n.args[0];
+        let bf16 = self.tree.node(src).form.name() == "bf16" && n.form.name() == "bf16";
+        let row_start = |rows| {
+            let w: usize = n.shape[1..].iter().product();
+            self.tree.parts.rows(rows, self.tree.rank as usize).0 * w
+        };
+        let (rule, draft) = match stage {
+            Stage::AllReduce => {
+                let sum = AllReduce {
+                    len,
+                    wire: self.tree.wire(t)?,
+                    bf16,
+                };
+                (AllReduce::NAME, Draft::new(sum, [src], len))
+            }
+            Stage::AllGather => {
+                let cols = n.shape.last().copied().unwrap_or(1).max(1);
+                let rows = len / cols;
+                let widths = self.tree.gather_widths(src, t, cols);
+                let wire = match n.form.name() {
+                    "f32" => self.tree.wire(t).unwrap_or(tessera_graph::DType::F32),
+                    "bf16" => self.tree.wire(t).unwrap_or(tessera_graph::DType::Bf16),
+                    "f16" => tessera_graph::DType::Bf16,
+                    _ => tessera_graph::DType::F32,
+                };
+                let gather = AllGather {
+                    len,
+                    rows,
+                    wire,
+                    bf16,
+                    widths,
+                };
+                (AllGather::NAME, Draft::new(gather, [src], len))
+            }
+            Stage::ReduceScatter => {
+                let (wire, total) = (self.tree.wire(t)?, self.tree.elements(src));
+                let start = row_start(self.tree.node(src).shape[0]);
+                let rs = ReduceScatter {
+                    start,
+                    total,
+                    wire,
+                    bf16,
+                };
+                (ReduceScatter::NAME, Draft::new(rs, [src], len))
+            }
+            Stage::GatherRows => {
+                let wire = if n.form.name() == "u32" {
+                    tessera_graph::DType::F32
+                } else {
+                    self.tree.wire(t)?
+                };
+                let start = row_start(n.shape[0]);
+                let gr = GatherRows {
+                    len,
+                    start,
+                    wire,
+                    bf16,
+                };
+                (GatherRows::NAME, Draft::new(gr, [src], len))
+            }
+            _ => unreachable!(),
+        };
+        let crossing = draft.kernel.crossing().expect("a collective crosses ranks");
+        let stored = |len| n.form.bytes(len);
+        let moved = self.device.crossing(&*draft.kernel, crossing, stored)?.0;
+        let drafts = vec![draft];
+        let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
+        let cost = moved + cast + self.need(src, zone)?;
+        Some((rule, Choice::new(rule, drafts, cost)))
+    }
+
     /// Asks every rule, and keeps the cheapest proposal.
     fn choose(&mut self, t: T, zone: u32) -> Option<Choice> {
         let n = self.tree.node(t);
@@ -335,82 +415,7 @@ impl<'a> Cover<'a> {
         if append.is_some() && zone != EDGE {
             return None;
         }
-        if let Some(stage) = collective_stage(&n.term) {
-            let len = self.tree.elements(t);
-            let src = n.args[0];
-            let bf16 = self.tree.node(src).form.name() == "bf16" && n.form.name() == "bf16";
-            let row_start = |rows| {
-                let w: usize = n.shape[1..].iter().product();
-                self.tree.parts.rows(rows, self.tree.rank as usize).0 * w
-            };
-            let (rule, draft) = match stage {
-                Stage::AllReduce => {
-                    let sum = AllReduce {
-                        len,
-                        wire: self.tree.wire(t)?,
-                        bf16,
-                    };
-                    (AllReduce::NAME, Draft::new(sum, [src], len))
-                }
-                Stage::AllGather => {
-                    let cols = n.shape.last().copied().unwrap_or(1).max(1);
-                    let rows = len / cols;
-                    let widths = self.tree.gather_widths(src, t, cols);
-                    let wire = match n.form.name() {
-                        "f32" => self.tree.wire(t).unwrap_or(tessera_graph::DType::F32),
-                        "bf16" => self.tree.wire(t).unwrap_or(tessera_graph::DType::Bf16),
-                        "f16" => tessera_graph::DType::Bf16,
-                        _ => tessera_graph::DType::F32,
-                    };
-                    let gather = AllGather {
-                        len,
-                        rows,
-                        wire,
-                        bf16,
-                        widths,
-                    };
-                    (AllGather::NAME, Draft::new(gather, [src], len))
-                }
-                Stage::ReduceScatter => {
-                    let (wire, total) = (self.tree.wire(t)?, self.tree.elements(src));
-                    let start = row_start(self.tree.node(src).shape[0]);
-                    let rs = ReduceScatter {
-                        start,
-                        total,
-                        wire,
-                        bf16,
-                    };
-                    (ReduceScatter::NAME, Draft::new(rs, [src], len))
-                }
-                Stage::GatherRows => {
-                    let wire = if n.form.name() == "u32" {
-                        tessera_graph::DType::F32
-                    } else {
-                        self.tree.wire(t)?
-                    };
-                    let start = row_start(n.shape[0]);
-                    let gr = GatherRows {
-                        len,
-                        start,
-                        wire,
-                        bf16,
-                    };
-                    (GatherRows::NAME, Draft::new(gr, [src], len))
-                }
-                _ => unreachable!(),
-            };
-            let crossing = draft.kernel.crossing().expect("a collective crosses ranks");
-            let stored = |len| n.form.bytes(len);
-            let moved = self.device.crossing(&*draft.kernel, crossing, stored)?.0;
-            let drafts = vec![draft];
-            let cast = self.widening(zone, &drafts) + self.narrowing(zone, t, &drafts);
-            let cost = moved + cast + self.need(src, zone)?;
-            let offered = vec![rule];
-            return Some(Choice {
-                offered,
-                ..Choice::new(rule, drafts, cost)
-            });
-        }
+        let collective = collective_stage(&n.term).cloned();
         let kind = self.device.cluster.kind(zone as usize);
         let (favor, pick, barred) = self.scope(t);
         let device = self.device;
@@ -440,6 +445,13 @@ impl<'a> Cover<'a> {
                     let cost = below + self.device.seconds_in(zone, &scatter, len, false);
                     offered.push("append");
                     best = Some(Choice::new("append", Vec::new(), cost));
+                }
+            }
+            if let Some(ref stage) = collective {
+                proposed = true;
+                if let Some((rule, choice)) = self.default_collective(t, zone, stage) {
+                    offered.push(rule);
+                    best = Some(choice);
                 }
             }
             for ri in 0..rules_len {

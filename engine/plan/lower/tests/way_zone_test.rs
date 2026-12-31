@@ -676,3 +676,18 @@ fn swa_ring_reuse() {
         }
     }
 }
+#[test]
+fn collective_rules_compete() {
+    let mut g = stage_chain(vec![Dim::bounded(Rows, 8)], &[Stage::AllReduce]);
+    g.nodes[1].numerics = Some(Default::default());
+    let (g, d) = (g.wired(DType::F32), Device::guess(&Default::default()));
+    let d = d.on(gb10_platform()).zoned(Cluster::mesh(2, ZoneKind::Gpu));
+    let run = |r| lower(&g, 0, &[(Rows, 4)], &d.clone().ranked(vec![0, 1]).adding(r)).unwrap();
+    fn p(t: &Tree, a: T, s: bool) -> Option<Vec<Draft>> {
+        let (n, &x, e) = (t.node(a), t.node(a).args.first()?, t.elements(a));
+        (n.term == Term::Stage(Stage::AllReduce)).then(|| vec![Draft::new(FixedGpu(s), [x], e)])
+    }
+    assert_eq!(run(mk_rule("n", |_, _| None)).steps[0].rule, "all_reduce");
+    assert_eq!(run(mk_rule("f", |t, a| p(t, a, false))).steps[0].rule, "f");
+    assert!(run(mk_rule("s", |t, a| p(t, a, true))).steps[0].rule == "all_reduce");
+}
