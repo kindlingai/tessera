@@ -678,3 +678,12 @@ fn pad_cut_mtp_parity() {
 fn yoco_spec_parity() {
     tessera_speculate_cases::testing::mtp_reuse::yoco_spec_parity();
 }
+
+#[test]
+fn mtp_packed_suite() {
+    use tessera_speculate_cases::testing::mtp_packed;
+    mtp_packed::paged_staggered();
+    mtp_packed::tp_packed_sync();
+    mtp_packed::packed_reuse_handoff();
+    mtp_packed::packed_decode_interleave();
+}
