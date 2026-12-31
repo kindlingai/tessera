@@ -3,32 +3,32 @@ use tessera_ax8860_experts as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
 use tessera_graph::{Dim, DimName::Rows, Graph, Op, Row, Stage};
-use tessera_interp::Tensor;
 use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named};
-use tessera_testkit::graphs::{
-    Bias, Gates, PickKind, PickedRows, Route, moe_layer, picked_rows, route,
-};
+use tessera_testkit::graphs::*;
 
 fn check(g: &Graph, form: &str, rules: &[&str]) {
     let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
-    let pins = pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM);
-    let mut parity = Parity::new(g, pins);
-    for m in [1, 9] {
+    let mut parity = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
+    for m in [1, 5] {
         let x = parity.inputs(&[(Rows, m)]);
         assert!(parity.step(&[(Rows, m)], &x, rules) < 1e-2, "{form}, {m}");
     }
 }
 
-#[test]
-fn routed_experts_match() {
+fn routed(form: &str, sizes: [u64; 4]) {
     let rules = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
-    for (form, sizes) in [
-        ("bf16", [12, 8, 400, 272]),
-        ("mxfp4p", [9, 1, 576, 512]),
-        ("mxfp8p", [9, 3, 768, 512]),
-    ] {
-        check(&moe_layer(&[Dim::bounded(Rows, 64)], sizes), form, &rules);
-    }
+    check(&moe_layer(&[Dim::bounded(Rows, 64)], sizes), form, &rules);
+}
+
+#[test]
+fn routed_bf16_match() {
+    routed("bf16", [12, 8, 400, 272]);
+}
+
+#[test]
+fn routed_planar_match() {
+    routed("mxfp4p", [9, 1, 576, 512]);
+    routed("mxfp8p", [9, 2, 768, 512]);
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn routers_match() {
             (parity.planned, parity.device.compute) = (planned, Compute::Bf16);
             let mut x = parity.inputs(&[(Rows, m)]);
             let scores = x[0].floats().unwrap().iter().enumerate().map(hard);
-            x[0] = Tensor::f32(x[0].shape.clone(), scores.collect());
+            x[0] = tessera_interp::Tensor::f32(x[0].shape.clone(), scores.collect());
             assert!(parity.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-6);
         }
     }

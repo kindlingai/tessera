@@ -2681,6 +2681,7 @@ dependencies = [
  "tessera-interp",
  "tessera-kernels",
  "tessera-lower",
+ "tessera-sites",
  "tessera-testkit",
 ]
 

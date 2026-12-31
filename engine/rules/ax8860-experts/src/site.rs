@@ -1,8 +1,8 @@
 //! The picked products that one kernel computes.
 
 use tessera_graph::{Act, Op, Stage};
-use tessera_lower::sites::Matmul;
 use tessera_lower::{T, Term, Tree};
+use tessera_sites::Matmul;
 
 /// A stored set of matrices and its used rows.
 #[derive(Clone, Copy, Debug)]
