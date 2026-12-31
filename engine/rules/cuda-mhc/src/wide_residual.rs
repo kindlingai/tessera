@@ -34,7 +34,7 @@ knob_table! {
 }
 
 fn cuda_cache_floats(threads: usize, cache_slots: usize, vec: usize) -> usize {
-    if cache_slots <= 1 {
+    if cache_slots <= 1 || (vec == 4 && cache_slots == 2) {
         0
     } else {
         cache_slots * vec * threads
@@ -192,6 +192,22 @@ impl WideSpec {
         )
     }
 
+    fn use_vec8(&self) -> bool {
+        if !self.dim.is_multiple_of(8) {
+            return false;
+        }
+        let b = |bit| wr_bit(self.bf16, bit);
+        match self.kind {
+            WideKind::Read => b(0) && b(2),
+            WideKind::ReadNorm(_) => b(0) && b(3),
+            WideKind::Write(_) => b(0) && b(1) && b(4),
+            WideKind::WriteReadNorm(_, _, emit) => b(0) && b(1) && b(6) && (!emit || b(7)),
+            WideKind::WriteReadNorm2(_, _, _, emit) => {
+                b(0) && b(1) && b(8) && b(9) && (!emit || b(10))
+            }
+        }
+    }
+
     const IN_COUNT: [usize; 5] = [2, 3, 4, 6, 8];
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
@@ -276,58 +292,32 @@ impl WideSpec {
     }
 
     fn load(&self) -> Option<Load> {
-        let rd_s = wr_bytes(self.bf16, 0, self.rows * self.streams * self.dim);
+        let (rows, dim) = (self.rows, self.dim);
+        let (rd, rs) = (rows * dim, rows * self.streams * dim);
+        let b = |bit, n| wr_bytes(self.bf16, bit, n);
+        let vec_blocks = (dim / self.vec).div_ceil(self.threads).max(1);
+        let rd_s = b(0, rs);
         let (reads, written, blocks) = match self.kind {
-            WideKind::Read => (
-                rd_s,
-                wr_bytes(self.bf16, 2, self.rows * self.dim),
-                (self.dim / self.vec).div_ceil(self.threads).max(1) * self.rows,
-            ),
-            WideKind::ReadNorm(_) => (
-                rd_s + wr_bytes(self.bf16, 2, self.dim),
-                wr_bytes(self.bf16, 3, self.rows * self.dim),
-                self.rows,
-            ),
-            WideKind::Write(_) => (
-                rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim),
-                wr_bytes(self.bf16, 4, self.rows * self.streams * self.dim),
-                (self.dim / self.vec).div_ceil(self.threads).max(1) * self.rows,
-            ),
+            WideKind::Read => (rd_s, b(2, rd), vec_blocks * rows),
+            WideKind::ReadNorm(_) => (rd_s + b(2, dim), b(3, rd), rows),
+            WideKind::Write(_) => (rd_s + b(1, rd), b(4, rs), vec_blocks * rows),
             WideKind::WriteReadNorm(_, _, emit) => {
-                let wr_s = if emit {
-                    wr_bytes(self.bf16, 7, self.rows * self.streams * self.dim)
-                } else {
-                    0.0
-                };
-                (
-                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 5, self.dim),
-                    wr_bytes(self.bf16, 6, self.rows * self.dim) + wr_s,
-                    self.rows,
-                )
+                let wr_s = if emit { b(7, rs) } else { 0.0 };
+                (rd_s + b(1, rd) + b(5, dim), b(6, rd) + wr_s, rows)
             }
             WideKind::WriteReadNorm2(_, _, _, emit) => {
-                let wr_s = if emit {
-                    wr_bytes(self.bf16, 10, self.rows * self.streams * self.dim)
-                } else {
-                    0.0
-                };
+                let wr_s = if emit { b(10, rs) } else { 0.0 };
                 (
-                    rd_s + wr_bytes(self.bf16, 1, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 5, self.dim)
-                        + wr_bytes(self.bf16, 7, self.dim),
-                    wr_bytes(self.bf16, 8, self.rows * self.dim)
-                        + wr_bytes(self.bf16, 9, self.rows * self.dim)
-                        + wr_s,
-                    self.rows,
+                    rd_s + b(1, rd) + b(5, dim) + b(7, dim),
+                    b(8, rd) + b(9, rd) + wr_s,
+                    rows,
                 )
             }
         };
-        let trips = ((self.dim / self.vec).div_ceil(self.threads).max(1)) as f64;
         Some(Load {
             threads: blocks * self.threads,
             group: self.threads,
-            trips,
+            trips: vec_blocks as f64,
             trip: Ops {
                 float: (self.streams * 8) as f64,
                 loads: (self.streams + 1) as f64,
@@ -876,21 +866,23 @@ fn cuda_cfg(
 ) -> (base::Tune, usize, usize, usize, u8) {
     let target = plan_target(tree, spec.rows);
     let tune = port.tune(&tree.knobs, &target);
-    let vec = if spec.dim.is_multiple_of(8) { 8 } else { 4 };
+    let vec = if spec.use_vec8() { 8 } else { 4 };
     let d_vec = spec.dim / vec;
-    let user_t = tree.knobs.lookup_at("wide_residual", "threads", &target);
-    let user_wt = tree
-        .knobs
-        .lookup_at("wide_residual", "wide_threads", &target);
-    let user_s = tree
-        .knobs
-        .lookup_at("wide_residual", "cache_slots", &target);
-    let user_st = tree.knobs.lookup_at("wide_residual", "stream", &target);
+    let knob = |k| tree.knobs.lookup_at("wide_residual", k, &target);
+    let (user_t, user_wt, user_s, user_st) = (
+        knob("threads"),
+        knob("wide_threads"),
+        knob("cache_slots"),
+        knob("stream"),
+    );
     let base_t = tune.threads();
     let threads = match (user_t, user_wt) {
         (Some(t), _) => t,
         (None, Some(wt)) if d_vec > base_t => wt.max(base_t),
         (None, None) if d_vec > base_t && d_vec <= 768 => d_vec.next_multiple_of(32),
+        (None, None) if vec == 4 && d_vec > base_t && d_vec <= 1536 => {
+            d_vec.div_ceil(2).next_multiple_of(32).max(base_t)
+        }
         (None, None) if d_vec > base_t * CACHE_SLOTS => {
             CudaTune::at(&tree.knobs, target).wide_threads().max(base_t)
         }

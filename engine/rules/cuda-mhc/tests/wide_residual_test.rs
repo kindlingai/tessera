@@ -7,7 +7,7 @@ use tessera_interp::{Tensor, run};
 use tessera_kernels as _;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load};
 use tessera_lower::module::bare_bounds;
-use tessera_lower::{Arg, Backend, Device, Pins, Settings, knob_faults, lower};
+use tessera_lower::{Arg, Backend, Device, Pins, Settings, Site, knob_faults, lower};
 use tessera_rule_cases::testing::cuda::{cuda_settings, step_text};
 use tessera_rule_cases::testing::{fixed_src, gpu_runs, names, tuned};
 use tessera_run::open;
@@ -197,19 +197,36 @@ fn wide_residual_plans() {
         (256, 12_288, Write, &dev, 2, [512, 0, 1, 64, 0]),
         (1, 5632, Dual(true), &s2, 4, [704, 1, 2, 0, 304]),
         (512, 3072, Fused(true), &dev, 3, [384, 1, 1, 144, 0]),
-        (3, 5636, Fused(true), &dev, 3, [512, 3, 0, 24_736, 0]),
+        (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0]),
     ] {
         let g = wide_graph(r, 3, d, m);
         keys.push(check_cuda(&g, dv, CUDA_KS[ki], cfg));
         assert!(ki != 4 || !planned_kernels(&g, dv).contains(&CUDA_KS[1]));
     }
-    let p4 = lower(&wide_graph(3, 3, 5636, Fused(true)), 0, &[], &dev).expect("lower");
-    let st4 = p4
-        .steps
-        .iter()
-        .find(|s| s.kernel.name() == CUDA_KS[3])
-        .unwrap();
-    assert!(step_text(st4).contains("#define WR_VEC 4\n"));
+    let f32 = dev.clone().pinned(full_pins(F32_FORM));
+    let mix = dev
+        .clone()
+        .pinned(full_pins(BF16_FORM).site(Site::Residual, F32_FORM));
+    for (r, d, m, dv, ki, cfg, v4) in [
+        (8192, 3072, Fused(true), &f32, 3, [768, 1, 1, 192, 0], true),
+        (8192, 3072, Dual(true), &f32, 4, [768, 1, 1, 0, 320], true),
+        (4096, 5632, Fused(true), &f32, 3, [704, 2, 1, 184, 0], true),
+        (4096, 5632, Dual(true), &f32, 4, [704, 2, 1, 0, 304], true),
+        (4, 8192, Fused(true), &f32, 3, [512, 4, 0, 32_928, 0], true),
+        (512, 3072, Fused(true), &mix, 3, [768, 1, 1, 192, 0], true),
+        (512, 3072, Fused(false), &mix, 3, [384, 1, 1, 144, 0], false),
+        (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0], true),
+    ] {
+        let g = wide_graph(r, 3, d, m);
+        check_cuda(&g, dv, CUDA_KS[ki], cfg);
+        let plan = lower(&g, 0, &[], dv).expect("lower");
+        let st = plan
+            .steps
+            .iter()
+            .find(|s| s.kernel.name() == CUDA_KS[ki])
+            .unwrap();
+        assert_eq!(step_text(st).contains("#define WR_VEC 4\n"), v4);
+    }
     assert!(keys[1] != keys[6] && keys[16] != keys[17] && keys[10] != keys[22]);
     // sm_75 falls back when dual dynamic SMEM exceeds 64 KiB.
     let t4_8k = planned_kernels(&wide_graph(4, 3, 8192, Dual(true)), &t4);
