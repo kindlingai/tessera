@@ -110,7 +110,7 @@ pub(crate) fn admit_shadow(
     settings: &Settings,
 ) {
     if device.pins.prefill_shadow.is_off()
-        || tessera_run::sizer::counting()
+        || tessera_run::sizer::counting_full_pool()
         || tessera_run::check::active()
     {
         return;
@@ -123,21 +123,20 @@ pub(crate) fn admit_shadow(
     let unified = runner.platform().integrated;
     let base = runner.base();
     let used = base
-        .held
-        .total()
-        .saturating_add(base.beside)
-        .saturating_add(base.stage)
-        .saturating_add(base.peer_charge());
+        .live_bytes(0)
+        .saturating_add(base.peer_charge().max(base.live));
     let ok_budget = usize::try_from(need).is_ok_and(|n| {
         tessera_run::held::check_repack_alloc(used, n, base.budget(), unified).is_ok()
     });
     let ok_free = unified || tessera_run::sizer::free(settings).is_none_or(|f| need <= f);
     if !ok_budget || !ok_free {
-        eprintln!(
-            "warning: disabling --prefill-shadow {} ({:.2} GiB): low memory",
-            device.pins.prefill_shadow.name(),
-            need as f64 / (1u64 << 30) as f64,
-        );
+        if !tessera_run::sizer::counting() {
+            eprintln!(
+                "warning: disabling --prefill-shadow {} ({:.2} GiB): low memory",
+                device.pins.prefill_shadow.name(),
+                need as f64 / (1u64 << 30) as f64,
+            );
+        }
         device.pins.prefill_shadow = tessera_lower::form::PrefillShadow::Off;
     }
 }
