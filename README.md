@@ -219,6 +219,7 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-attention">ax8860-attention/</a></td><td>tessera-ax8860-attention</td><td>AX8860P rules for kept rows, rotary positions and attention</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-delta">ax8860-delta/</a></td><td>tessera-ax8860-delta</td><td>AX8860P rules for causal depthwise conv and gated delta</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-experts">ax8860-experts/</a></td><td>tessera-ax8860-experts</td><td>AX8860P lowering rules for routed experts</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/ax8860-rows">ax8860-rows/</a></td><td>tessera-ax8860-rows</td><td>AX8860P row norm, elementwise, gather and argmax rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
@@ -282,6 +283,8 @@ for offline analysis.
 <tr><td>&emsp;&emsp;<a href="engine/rules/rocm-kernels">rocm-kernels/</a></td><td>tessera-rocm-kernels</td><td>ROCm kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rows">rows/</a></td><td>tessera-rows</td><td>Portable row norm, softmax, sum, mean and L2 clip rules</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
+<tr><td>&emsp;&emsp;<a href="engine/rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/sites">sites/</a></td><td>tessera-sites</td><td>Patterns that lowering rules match at tree nodes</td></tr>
 <tr><td>&emsp;&emsp;<a href="engine/rules/tree-attn">tree-attn/</a></td><td>tessera-tree-attn</td><td>Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules</td></tr>
