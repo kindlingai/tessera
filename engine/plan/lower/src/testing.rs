@@ -1,5 +1,6 @@
 //! Graph and mock rule helpers for lowering tests.
 
+use crate as tessera_lower;
 use crate::rule::ProposeFn;
 use crate::{ByBackend, Draft, Kernel, Needs, Plan, Rule, Source, Step, T, Term, Tree};
 use tessera_graph::DimName::Rows;

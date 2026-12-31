@@ -3403,6 +3403,7 @@ dependencies = [
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
