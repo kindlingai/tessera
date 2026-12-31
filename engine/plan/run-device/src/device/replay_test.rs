@@ -650,6 +650,70 @@ fn mx4_kn_cache_dirty() {
     r.trim_caches().unwrap();
     assert_eq!(r.mx4_kn.bytes(), 0);
 }
+
+#[test]
+fn mx4_kn_reuse() {
+    let (_guard, ctx) = lock_ctx();
+    let form = tessera_lower::form::named("mxfp4").unwrap();
+    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
+    let w0 = Slot {
+        buffer: 1,
+        offset: 512,
+        len: 4 * 768 * 1024,
+        form,
+        dims,
+        shape,
+    };
+    let wb = w0.bytes();
+    let mk = |idx: usize| {
+        let w = Slot {
+            offset: 512 + idx * wb,
+            ..w0
+        };
+        let step = step_of(
+            0,
+            KernelRef::new(OneLaunch("kn")),
+            vec![w, w],
+            Slot::floats(2, 768),
+        );
+        Plan {
+            id: Plan::fresh(),
+            steps: vec![step],
+            buffers: vec![64, 512 + 3 * wb, 768 * 4],
+            zones: vec![0; 3],
+            ..Default::default()
+        }
+    };
+    let (pa, pb, pc) = (mk(0), mk(1), mk(2));
+    let mut r = Runner::<TinyDevice>::new(pa.clone(), &Settings::default()).unwrap();
+    r.launching(crate::tiny_test::graphed(true));
+    let snap = || {
+        let s = ctx.state();
+        (s.captures, s.replays)
+    };
+    let base = r.base.held.total() + r.base.stage;
+    r.base.budget = Some(base + 2 * wb as u64);
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), snap()), (wb as u64, (1, 1)));
+    r.replan(&pb).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!(
+        (r.mx4_kn.bytes(), r.graphs.len(), snap()),
+        (2 * wb as u64, 2, (2, 2))
+    );
+    // Returning to plan A keeps repacks and replays its graph.
+    r.replan(&pa).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!((r.mx4_kn.bytes(), snap()), (2 * wb as u64, (2, 3)));
+    // Tight budget trims idle repacks and clears stale graphs.
+    r.base.budget = Some(base + wb as u64);
+    r.replan(&pc).unwrap();
+    r.submit(0..1).unwrap();
+    assert_eq!(
+        (r.mx4_kn.bytes(), r.graphs.len(), snap()),
+        (wb as u64, 1, (3, 4))
+    );
+}
 /// Plan with `experts` pageable experts and extra scratch.
 fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {
     let len = 2 * experts as usize * stride;

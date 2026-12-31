@@ -72,7 +72,9 @@ impl Engine {
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
             || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
             || stateful_tail;
-        let period_b = !prefill && period > 1 && rows == period;
+        let spec_cap = self.knob_reader()("warm", "per_slot_cap").unwrap_or(32);
+        let period_b = !prefill
+            && ((period > 1 && rows == period) || (self.taps.is_some() && rows <= spec_cap));
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
     }
