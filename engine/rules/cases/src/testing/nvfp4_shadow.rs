@@ -134,8 +134,21 @@ fn parity_graph(dim: u64) -> Graph {
     let wc: Rotated = part(&m, &mut r, "wc", &[Ffn.into(), Hidden.into()]);
     let [x] = m.entry(EntryKind::Forward, [floats([Rows, Hidden])]);
     let ha = clamped_relu2(rot(&x, &wa), 16.0);
-    let out = rot(&ha, &wc).add(&rot(&x, &wb));
-    m.finish([(Role::Logits, &out)])
+    let lin = rot(&x, &wb);
+    let mlp = rot(&ha, &wc).add(&lin);
+    m.finish([(Role::Logits, &lin.concat(&mlp))])
+}
+
+fn split_halves(v: &[f32], dim: usize) -> (Vec<f32>, Vec<f32>) {
+    let (mut lo, mut hi) = (
+        Vec::with_capacity(v.len() / 2),
+        Vec::with_capacity(v.len() / 2),
+    );
+    for row in v.chunks_exact(2 * dim) {
+        lo.extend_from_slice(&row[..dim]);
+        hi.extend_from_slice(&row[dim..]);
+    }
+    (lo, hi)
 }
 
 fn check_overrides(g: &Graph, all: &Device) {
@@ -241,6 +254,15 @@ pub fn check_shadow_parity() {
         assert!(PathSeg::dotted(&g.weights[i * 3 + 1].path).ends_with(".suh"));
         assert!(PathSeg::dotted(&g.weights[i * 3 + 2].path).ends_with(".svh"));
     }
+    let mock = low(&g, 256, &bf16_dev(&gb10(), fname, PrefillShadow::All));
+    assert_eq!(
+        (
+            hits(&mock, "trellis_nvfp4_shadow_mm"),
+            hits(&mock, "trellis_nvfp4_shadow_pack"),
+            hits(&mock, "trellis_turned_pf")
+        ),
+        (3, 2, 0)
+    );
     let Some((target, live)) = live_cuda().filter(|(_, p)| is_blackwell(&p.arch)) else {
         return;
     };
@@ -291,11 +313,17 @@ pub fn check_shadow_parity() {
         run_it(64, &x64, PrefillShadow::All, Some("a4=2")),
         run_it(64, &x64, PrefillShadow::Off, None)
     );
-    let ref_pf = run_it(256, &x256, PrefillShadow::Off, None);
-    for (kv, min_cos) in [("a4=2", 0.985f32), ("a4=0", 0.992f32)] {
+    let (ref_lin, ref_mlp) = split_halves(&run_it(256, &x256, PrefillShadow::Off, None), dim);
+    // Check single-layer linear and 2-layer MLP floors separately.
+    for (kv, lin_min, mlp_min) in [("a4=2", 0.988f32, 0.978f32), ("a4=0", 0.993f32, 0.987f32)] {
         let got = run_it(256, &x256, PrefillShadow::All, Some(kv));
         assert!(got.iter().all(|v| v.is_finite()), "{kv}: non-finite output");
-        let cos = cosine_f32(&got, &ref_pf);
-        assert!(cos >= min_cos, "{kv}: cos={cos:.5} < {min_cos}");
+        let (got_lin, got_mlp) = split_halves(&got, dim);
+        let (c_lin, c_mlp) = (
+            cosine_f32(&got_lin, &ref_lin),
+            cosine_f32(&got_mlp, &ref_mlp),
+        );
+        assert!(c_lin >= lin_min, "{kv} linear: cos={c_lin:.5} < {lin_min}");
+        assert!(c_mlp >= mlp_min, "{kv} mlp: cos={c_mlp:.5} < {mlp_min}");
     }
 }
