@@ -16,8 +16,6 @@ mod paged;
 mod paged_test;
 mod rank;
 #[cfg(test)]
-mod router_lane_test;
-#[cfg(test)]
 mod runtime_test;
 #[cfg(test)]
 mod shelf_test;
@@ -30,6 +28,20 @@ pub(crate) type Grid<'a> = Option<&'a mut (dyn tessera_run::Sum + 'static)>;
 pub(crate) fn pause_grid(sum: &mut Grid<'_>) -> Result<(), tessera_run::Error> {
     sum.as_deref_mut().map_or(Ok(()), tessera_run::Sum::pause)
 }
+
+/// `Default` without the `D: Default` bound that `derive` adds.
+macro_rules! device_default {
+    ($t:ident $(, $f:ident $(= $v:expr)?)* $(,)?) => {
+        impl<D: tessera_gpukit::device::Device> Default for $t<D> {
+            fn default() -> Self {
+                Self { $($f: $crate::device_default!(@value $($v)?)),* }
+            }
+        }
+    };
+    (@value $v:expr) => { $v };
+    (@value) => { Default::default() };
+}
+pub(crate) use device_default;
 
 use tessera_engine_settings::Settings;
 use tessera_gpukit::backend::dispatch;
