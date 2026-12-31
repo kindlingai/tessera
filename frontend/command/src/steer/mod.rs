@@ -244,4 +244,6 @@ mod math;
 mod probe;
 
 #[cfg(test)]
+mod math_test;
+#[cfg(test)]
 mod steer_test;

@@ -244,7 +244,7 @@ pub fn capture(g: &mut Graph) -> Result<(usize, Sums), VerifyError> {
     Ok((entry, Sums::new(hidden, layers, indices)))
 }
 
-/// Captures decoder writers while preserving the original logits output at index 0.
+/// Captures decoder writers and keeps logits at output 0.
 pub fn capture_with_logits(
     g: &mut Graph,
 ) -> Result<(usize, usize, usize, Vec<usize>, bool), VerifyError> {

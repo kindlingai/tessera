@@ -22,7 +22,7 @@ impl Stream {
     }
 }
 
-/// Cached per-token, per-layer activations with separate attn and ffn writers.
+/// Cached per-token activations with separate attn and ffn writers.
 pub(crate) struct CachedRun {
     pub id: u64,
     pub tokens: Vec<u32>,
@@ -87,14 +87,12 @@ pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
 }
 
 pub(crate) fn l2_diff(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| {
-            let d = f64::from(x) - f64::from(y);
-            d * d
-        })
-        .sum::<f64>()
-        .sqrt()
+    let mut sum = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = f64::from(x) - f64::from(y);
+        sum += d * d;
+    }
+    sum.sqrt()
 }
 
 pub(crate) fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
@@ -240,7 +238,7 @@ pub(crate) fn cross_layer(
         .collect()
 }
 
-/// Vector algebra on two fitted sets: orthogonalize, blend, or cosine overlap.
+/// Orthogonalize, blend, or compare two fitted sets.
 pub(crate) fn algebra(
     op: &str,
     a: &CachedFit,

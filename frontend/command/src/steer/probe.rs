@@ -21,7 +21,7 @@ use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Sink, Task};
 use tessera_tokenize::hf::Hf;
 
-/// Serve live per-token, per-layer activation probes and steering diffs.
+/// Serve live activation probes and steering diffs.
 #[derive(Task)]
 #[task(name = "steer-probe", kind = "generate")]
 pub(crate) struct SteerProbe {
@@ -34,7 +34,7 @@ pub(crate) struct SteerProbe {
     /// Maximum sequence length per probe.
     #[arg(value = "<tokens>")]
     pub max_len: Option<usize>,
-    /// Weight overlay to apply before capture. Repeats.
+    /// Weight overlay to apply. Repeats.
     #[arg(value = "<spec>")]
     pub overlay: Vec<String>,
     /// Extra model or multi-rank flags.

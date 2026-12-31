@@ -799,7 +799,7 @@ impl Ranks {
         self.open_step_control(graph, context, at).map(|(r, _)| r)
     }
 
-    /// Joins peers and opens a `StepRunner`, returning the control transport if multi-rank.
+    /// Opens a `StepRunner` and returns any control transport.
     pub fn open_step_control(
         &self,
         graph: Graph,
