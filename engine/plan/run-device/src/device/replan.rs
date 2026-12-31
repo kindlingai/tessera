@@ -665,7 +665,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                         && !(self.graphs.is_empty()
                             && self.evicted.is_empty()
                             && self.retired.is_empty()
-                            && self.mx4_kn.entries.is_empty()
+                            && self.mx4_kn.is_empty()
                             && self.base.held.scratch_bytes() == 0)) =>
             {
                 // Free scratch or stash before retrying bind.
@@ -716,7 +716,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         if let Some(limit) = avail {
             let over = |r: &Self| r.base.held.total() + extra + reserve(r) > limit;
-            if !self.mx4_kn.entries.is_empty() && over(self) {
+            if !self.mx4_kn.is_empty() && over(self) {
                 self.invalidate_mx4_kn(None, &mut sum)?;
             }
             if (self.stash.alloc_bytes() + self.tap_stage.alloc_bytes() + self.snap_vram() > 0)

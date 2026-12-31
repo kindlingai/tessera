@@ -111,8 +111,8 @@ impl<D: Device> Drop for Runner<D> {
             || self.ledger.is_some()
             || self.stamps.is_some()
             || self.pager.is_some()
-            || !self.mx4_kn.entries.is_empty()
-            || self.mx4_kn.kernel.is_some()
+            || !self.mx4_kn.is_empty()
+            || self.mx4_kn.has_kernels()
             || self.kv.stage.is_some()
             || self.snaps.has_device_bufs()
             || self.tap_stage.alloc_bytes() > 0
@@ -710,7 +710,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(());
         }
         crate::pause_grid(&mut sum)?;
-        if !self.retired.is_empty() && !self.mx4_kn.entries.is_empty() {
+        if !self.retired.is_empty() && !self.mx4_kn.is_empty() {
             let mut kn = Vec::new();
             for b in &self.retired {
                 let db = device_buf::<D>(b);

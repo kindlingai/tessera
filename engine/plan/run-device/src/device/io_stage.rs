@@ -460,7 +460,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             "copy_from past slot"
         );
         let at = self.buffer(dst).device_ptr() + (dst.at(0) + dst_byte_off) as u64;
-        self.invalidate_mx4_kn(Some((at, bytes)), &mut sum)?;
+        self.invalidate_slot(dst, dst_byte_off, bytes, &mut sum)?;
         self.base.held.mark_slot_written(dst);
         self.ctx.copy_d2d(at, src_addr, bytes)?;
         if bytes > 0 && at != src_addr {

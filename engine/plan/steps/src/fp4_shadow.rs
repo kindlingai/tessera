@@ -16,6 +16,20 @@ pub const SHADOW_NV4_PACK: &str = "tessera_fp4_shadow_nv4_pack";
 pub const SHADOW_THREADS: u32 = 256;
 pub const SHADOW_SMEM: u32 = 128 * 128 * 4;
 
+/// Cache key identifying one unpacked FP4 shadow allocation.
+pub type ShadowKey = (ShadowFormat, [u64; 4], usize, [u32; 6]);
+
+fn slot_offset(slot: Slot, skip: usize) -> usize {
+    slot.at(skip).saturating_sub(slot.start())
+}
+
+/// Whether any non-empty shadow source span overlaps `[base, base + len)`.
+pub fn any_overlap(spans: &[(u64, usize); 4], base: u64, len: usize) -> bool {
+    spans
+        .iter()
+        .any(|&(s, b)| b > 0 && crate::mx4_kn::spans_overlap(s, b, base, len))
+}
+
 /// Validated geometry and metadata for one FP4 shadow buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShadowReq {
@@ -44,6 +58,67 @@ impl ShadowReq {
             | (self.sv_mode << 3)
             | (side << 5)
             | (u32::from(self.sign_bf16) << 7)
+    }
+
+    /// Cache key for this shadow requirement given slot device pointers.
+    pub fn key(&self, ptr: &impl Fn(Slot) -> u64) -> ShadowKey {
+        let sc = |o: Option<Slot>, f, d| o.map_or(0, |s| ptr(s) + slot_offset(s, f * d) as u64);
+        let ptrs = [
+            ptr(self.spec.weight),
+            sc(self.spec.su, self.spec.su_first, self.k as usize),
+            sc(self.spec.sv, self.spec.sv_first, self.n as usize),
+            self.spec.signs.map_or(0, ptr),
+        ];
+        let dims = [self.count, self.n, self.k, self.k4, self.book, self.flags()];
+        (self.spec.format, ptrs, self.out_bytes, dims)
+    }
+
+    /// Device pointer and remaining byte span for each source slot.
+    pub fn spans(
+        &self,
+        ptr: &impl Fn(Slot) -> u64,
+        span: &impl Fn(Slot) -> usize,
+    ) -> [(u64, usize); 4] {
+        let one = |opt: Option<Slot>| opt.map_or((0, 0), |s| (ptr(s), span(s)));
+        [
+            one(Some(self.spec.weight)),
+            one(self.spec.su),
+            one(self.spec.sv),
+            one(self.spec.signs),
+        ]
+    }
+
+    /// Validates that each referenced source slot has sufficient bytes.
+    pub fn check_spans(&self, span_of: &impl Fn(Slot) -> usize) -> Result<(), &'static str> {
+        if span_of(self.spec.weight) < 16 {
+            return Err("fp4 shadow weight buffer too small");
+        }
+        let sc = [
+            (
+                self.spec.su,
+                self.spec.su_first,
+                self.k,
+                "fp4 shadow su buffer too small",
+            ),
+            (
+                self.spec.sv,
+                self.spec.sv_first,
+                self.n,
+                "fp4 shadow sv buffer too small",
+            ),
+        ];
+        for (slot, first, dim, msg) in sc {
+            if let Some(s) = slot
+                && span_of(s).saturating_sub(slot_offset(s, first * dim as usize))
+                    < s.form.bytes(self.count as usize * dim as usize)
+            {
+                return Err(msg);
+            }
+        }
+        if self.spec.signs.is_some_and(|sg| span_of(sg) < sg.bytes()) {
+            return Err("fp4 shadow signs buffer too small");
+        }
+        Ok(())
     }
 
     /// Global NVFP4 tensor scale head from raw `max_abs`.
