@@ -3671,6 +3671,7 @@ name = "tessera-engine-forward"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tessera-engine-comm",
  "tessera-engine-hooks",
  "tessera-engine-settings",
  "tessera-graph",

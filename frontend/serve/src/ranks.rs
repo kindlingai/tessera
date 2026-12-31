@@ -165,6 +165,46 @@ pub struct Ranks {
 }
 
 impl Ranks {
+    /// Consumes rank flags from `flags`, returning any other arguments.
+    pub fn parse_flags(&mut self, flags: &[String]) -> Result<Vec<String>, String> {
+        let mut rest = Vec::new();
+        let mut i = 0;
+        while i < flags.len() {
+            let f = flags[i].as_str();
+            if matches!(
+                f,
+                "--rank"
+                    | "--peers"
+                    | "--parts"
+                    | "--sums"
+                    | "--sum-wire"
+                    | "--moe"
+                    | "--verbs"
+                    | "--verbs-pair"
+                    | "--tclass"
+                    | "--ring"
+                    | "--mentat"
+                    | "--group"
+                    | "--ranks"
+                    | "--head"
+                    | "--mentat-shape"
+                    | "--peer-port"
+                    | "--join-timeout"
+            ) {
+                let val = flags
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{f} requires a value"))?;
+                self.flag(f, val)
+                    .ok_or_else(|| format!("invalid {f} {val:?}"))?;
+                i += 2;
+            } else {
+                rest.push(flags[i].clone());
+                i += 1;
+            }
+        }
+        Ok(rest)
+    }
+
     /// Takes `flag value`. `None` if either is bad.
     pub(crate) fn flag(&mut self, flag: &str, value: &str) -> Option<()> {
         match flag {
@@ -741,6 +781,39 @@ impl Ranks {
                     steps.map(|g| e.persist(g)).transpose()?;
                     Ok(e)
                 })
+            }
+        };
+        opened.map_err(|e| e.to_string())
+    }
+
+    /// Joins peers (if configured) and opens a single- or multi-rank `StepRunner`.
+    pub fn open_step_runner(
+        &self,
+        graph: Graph,
+        context: usize,
+        (recipe, settings): (&Recipe, &Settings),
+    ) -> Result<tessera_engine::StepRunner, String> {
+        let links = self.join(settings, &recipe.shape, &Progress::default())?;
+        let opened = match links {
+            None => tessera_engine::StepRunner::open(graph, context, recipe, settings),
+            Some(([sums, _control], grids, link)) => {
+                let gpu = settings.gpu().is_some();
+                let sums_grid = match grids {
+                    Grids::Sums(s) => Some(s),
+                    Grids::None | Grids::Steps(_) => None,
+                };
+                let place = Place::mesh(self.count(), self.parts.clone(), gpu)
+                    .with_link(link.latency, link.rate, link.tag)
+                    .with_grid(sums_grid)
+                    .with_moe(self.moe)
+                    .with_wire(self.sum_wire);
+                tessera_engine::StepRunner::open_ranked(
+                    graph,
+                    context,
+                    (recipe, settings),
+                    place,
+                    sums,
+                )
             }
         };
         opened.map_err(|e| e.to_string())
