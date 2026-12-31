@@ -29,8 +29,10 @@ fn vision_and_multimodal() {
     };
     assert!(parse(r#"{"dim":3072}"#, 0).is_none());
     let nano = parse(NANO_JSON, 0).unwrap();
-    let g = vision_program::<Linear>(&nano);
-    let fg = vision_program::<Linear>(&parse(&NANO_JSON.replace("3072", "5632"), 1024).unwrap());
+    let (g, fg) = (
+        vision_program::<Linear>(&nano),
+        vision_program::<Linear>(&parse(&NANO_JSON.replace("3072", "5632"), 1024).unwrap()),
+    );
     assert!(verify(&g).is_ok() && verify(&fg).is_ok());
     assert_eq!(
         (nano.max_merged, g.weights.len(), fg.weights.len()),
@@ -47,18 +49,9 @@ fn vision_and_multimodal() {
     let vg = vision_program::<Linear>(&VisionConfig::small());
     let p = Platform::preset("cuda", "sm_121").unwrap();
     let dev = Device::default().on(p).pinned(Pins::all(BF16_FORM));
-    assert!(
-        !lower(&vg, 0, &[(MERGED, 4)], &Device::default())
-            .unwrap()
-            .steps
-            .is_empty()
-    );
-    assert!(
-        !lower(&vg, 0, &[(MERGED, 4)], &dev)
-            .unwrap()
-            .steps
-            .is_empty()
-    );
+    for d in [&Device::default(), &dev] {
+        assert!(!lower(&vg, 0, &[(MERGED, 4)], d).unwrap().steps.is_empty());
+    }
 
     let mut vc = Config::mistral5_small();
     (vc.multimodal, vc.tree_verify, vc.stack.ffn) = (true, true, 512);
