@@ -29,6 +29,7 @@ fn vision_and_multimodal() {
     };
     assert!(parse(r#"{"dim":3072}"#, 0).is_none());
     let nano = parse(NANO_JSON, 0).unwrap();
+    let fvec = |t: &T| t.floats().unwrap().to_vec();
     let (g, fg) = (
         vision_program::<Linear>(&nano),
         vision_program::<Linear>(&parse(&NANO_JSON.replace("3072", "5632"), 1024).unwrap()),
@@ -68,7 +69,7 @@ fn vision_and_multimodal() {
         T::u32(vec![1, 4], tk.clone()),
         T::u32(vec![1, 4], ps.clone()),
     ];
-    let t_out = run(&ft, &dw, 0, &t0).unwrap()[0].floats().unwrap().to_vec();
+    let t_out = fvec(&run(&ft, &dw, 0, &t0).unwrap()[0]);
     let pass = [
         t0[0].clone(),
         t0[1].clone(),
@@ -93,10 +94,7 @@ fn vision_and_multimodal() {
         T::f32(vec![1, 4, hid], vd.clone()),
         T::f32(vec![1, 4, 1], vm.clone()),
     ];
-    let f_out = run(&fv, &dw, 0, &fin).unwrap()[0]
-        .floats()
-        .unwrap()
-        .to_vec();
+    let f_out = fvec(&run(&fv, &dw, 0, &fin).unwrap()[0]);
     let (mut s0, mut s1) = (Store::default(), Store::default());
     let s_in = [
         T::u32(vec![4], tk.clone()),
@@ -105,10 +103,7 @@ fn vision_and_multimodal() {
         T::f32(vec![4, hid], vd),
         T::f32(vec![4, 1], vm),
     ];
-    let s_out = run_kept(&sv, &dw, &mut s0, 0, &s_in).unwrap()[1]
-        .floats()
-        .unwrap()
-        .to_vec();
+    let s_out = fvec(&run_kept(&sv, &dw, &mut s0, 0, &s_in).unwrap()[1]);
     let emb = dw[0].floats().unwrap();
     let ple: Vec<f32> = tk
         .iter()
@@ -123,10 +118,7 @@ fn vision_and_multimodal() {
         s_in[3].clone(),
         s_in[4].clone(),
     ];
-    let h_out = run_kept(&sp, &dw[1..], &mut s1, 0, &h_in).unwrap()[1]
-        .floats()
-        .unwrap()
-        .to_vec();
+    let h_out = fvec(&run_kept(&sp, &dw[1..], &mut s1, 0, &h_in).unwrap()[1]);
     assert!(max_abs_diff(&t_out, &f_out) > 1e-3 && max_abs_diff(&f_out, &s_out) < 1e-4);
     assert_eq!(max_abs_diff(&s_out, &h_out), 0.0);
     let sh = shard_mode(&fv, &Parts::even(2), &|_, _, _, _| true, MoeShard::Tp).unwrap();

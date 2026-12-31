@@ -164,24 +164,14 @@ impl VisionConfig {
         self.hidden / self.heads
     }
 
-    /// Spatial patches folded into one merged token (`merge_size^2`).
-    pub fn merge_area(&self) -> u64 {
-        self.merge_size * self.merge_size
-    }
-
     /// Default merged token cap for a square `max_image_size` image.
     pub fn default_max_merged(&self) -> u64 {
         let side = (self.max_image_size / (self.patch_size * self.merge_size).max(1)).max(1);
         side * side
     }
 
-    /// Maximum unmerged patch tokens per launch.
-    pub fn max_tokens(&self) -> u64 {
-        self.max_merged * self.merge_area()
-    }
-
     fn dims(&self) -> Vec<Dim> {
-        let (area, hd) = (self.merge_area(), self.head_dim());
+        let (area, hd) = (self.merge_size * self.merge_size, self.head_dim());
         assert!(self.hidden.is_multiple_of(self.heads) && hd.is_multiple_of(4));
         vec![
             Dim::bounded(MERGED, self.max_merged),

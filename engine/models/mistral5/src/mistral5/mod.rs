@@ -552,24 +552,6 @@ impl Pass<'_> {
     }
 }
 
-/// Forward pass: tokens and positions `[Seqs, Context]` to logits.
-pub fn forward<R: Routed>(
-    m: &Model,
-    c: &Config,
-    w: &Mistral5<R>,
-    tokens: &Tensor,
-    positions: &Tensor,
-) -> Tensor {
-    let pass = Pass {
-        m,
-        c,
-        positions,
-        step: None,
-        tree: None,
-    };
-    pass.logits_taps(w, tokens, None, None, &[]).0
-}
-
 /// Whole-sequence forward graph.
 pub fn program<R: Routed>(c: &Config) -> Graph {
     let m = Model::new(c.dims());
