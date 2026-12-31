@@ -437,12 +437,13 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
         if jobs.len() == 1 && fixed_slots == 0 {
             let (job, (mut drafts, lp)) = jobs.iter().zip(raw).next().unwrap();
             let item = &mut self.active[job.active_idx];
-            let k = item.spec.choose_for(
-                item.d.skip.state.step(SkipEvent::Throttle(false)),
-                lp.as_deref(),
-                drafts.len().min(job.avail),
-                drafts.len(),
-            );
+            let avail = drafts.len().min(job.avail);
+            let neg = item.spec.allow_zero() && item.spec.choose(lp.as_deref(), avail, 0) == 0;
+            let act = item.d.skip.state.step(SkipEvent::Throttle(false));
+            item.d.skip.state.step(SkipEvent::NegEv(neg));
+            let k = item
+                .spec
+                .choose_for(act, lp.as_deref(), avail, drafts.len());
             drafts.truncate(k);
             (item.seq.drafts, item.d.last_lp) = (drafts, lp);
             return;
@@ -460,12 +461,16 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             (fixed_rows, fixed_slots, fixed_exp),
             &items,
         );
+        let all_zero = ks.iter().all(|&k| k == 0);
         for ((job, (mut drafts, lp)), mut k) in jobs.iter().zip(raw).zip(ks) {
             let item = &mut self.active[job.active_idx];
             if item.d.skip.state.action() == DraftAction::Probe && k == 0 {
                 k = item.spec.probe_floor(drafts.len().min(job.avail));
             }
-            item.d.skip.state.step(SkipEvent::Throttle(k == 0));
+            item.d
+                .skip
+                .state
+                .step(SkipEvent::Throttle(k == 0 && !all_zero));
             drafts.truncate(k);
             (item.seq.drafts, item.d.last_lp) = (drafts, lp);
         }
