@@ -50,7 +50,7 @@ pub(crate) struct Mx4KnCache<D: Device> {
     pub(crate) entries: HashMap<Key, Option<DeviceBuffer<D>>>,
     shadows: HashMap<ShadowKey, ShadowEntry<D>>,
     reqs: Vec<Mx4KnReq>,
-    shadow_reqs: Vec<ShadowReq>,
+    pub(crate) shadow_reqs: Vec<ShadowReq>,
     pub(crate) mx4_gen: u64,
 }
 

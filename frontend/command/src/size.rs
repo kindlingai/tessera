@@ -604,7 +604,7 @@ fn boot(
         .map(|b| b - lows.device.load(Ordering::Relaxed).min(b));
     let host = before.0 - lows.host.load(Ordering::Relaxed).min(before.0);
     let calibrated = calibrate(dry, integrated, device, host + attic);
-    Ok(json!({
+    let mut out = json!({
         "phases": steps,
         "load_seconds": loaded,
         "first_step_seconds": step,
@@ -616,7 +616,11 @@ fn boot(
         "kv": dry.kept,
         "runtime_overhead_bytes": calibrated.map(|c| c.0),
         "calibrated_device_bytes": calibrated.map(|c| c.1),
-    }))
+    });
+    if dry.shadow > 0 {
+        out["shadow"] = dry.shadow.into();
+    }
+    Ok(out)
 }
 
 /// The kind of model step that ran, or its error.

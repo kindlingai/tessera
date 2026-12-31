@@ -841,6 +841,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             None => self.base.adopt(plan),
         }
         (self.raw_buffers, self.dirty) = (raw_bufs.to_vec(), false);
+        if self.base.held.weights_loaded()
+            && self.pager.is_none()
+            && !self.mx4_kn.shadow_reqs.is_empty()
+        {
+            self.ensure_mx4_kn(None)?;
+        }
         tessera_run::Run::note_cold_event(self);
         if let Some(t0) = compile_start {
             let d = format_args!("plan={} steps={}", plan.id, plan.steps.len());
