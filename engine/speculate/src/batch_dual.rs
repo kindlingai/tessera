@@ -199,7 +199,7 @@ impl<'a> BatchMtp<'a> {
 
     pub(crate) fn can_reuse(&self) -> bool {
         self.reuse
-            && (!self.core.target.stateful() || self.draft.dual.is_none())
+            && (!self.core.target.stateful() || self.core.target.exact_tail_reusable())
             && (self.core.target.lanes().is_none() || self.draft.drafter.lanes().is_some())
     }
 
@@ -208,6 +208,7 @@ impl<'a> BatchMtp<'a> {
         self.can_reuse() && self.core.target.stateful()
     }
 
+    /// Stateful targets keep C>=2 on shared MTP (`commit_rows`).
     pub(crate) fn can_batch_dflash(&self) -> bool {
         let peer = self.draft.dual.as_ref();
         !self.core.target.stateful() && peer.is_some_and(|p| p.dflash.slots() > 1)
@@ -344,9 +345,17 @@ impl<'a> BatchMtp<'a> {
         let committed_res = self.core.target.commit(v.keep_n);
         sync_adopt(self.core.target, committed_res)?;
         self.finish_dual_live(0, &v, &taps)?;
-        let (accepted, committed, fin) = (v.accepted, v.committed, v.fin);
-        let commit = committed.len();
+        let (accepted, fin) = (v.accepted, v.fin);
+        let commit = v.committed.len();
         if fin {
+            if self.exact()
+                && self.active[0].seq.live.is_none()
+                && let Err(e) = self.queue_solo_mtp(&v, &taps)
+            {
+                let s = self.active.remove(0);
+                self.drop_prefill_slot(s.seq.slot);
+                return Err(e);
+            }
             let flush_info = match &self.active[0].d.mode {
                 SeqMode::Solo(solo)
                     if self.core.kept.is_some() || self.active[0].seq.live.is_some() =>
@@ -385,11 +394,15 @@ impl<'a> BatchMtp<'a> {
             Mtp::retire(self, s);
             return Ok(());
         }
-        let Slot { seq, d: mtp, .. } = &mut self.active[0];
-        if seq.room(self.core.max_ctx) == 0 {
-            seq.drafts.clear();
+        if self.active[0].seq.room(self.core.max_ctx) == 0 {
+            if self.exact() || self.active[0].seq.live.is_some() {
+                self.queue_solo_mtp(&v, &taps)?;
+            }
+            self.active[0].seq.drafts.clear();
             return Ok(());
         }
+        let committed = v.committed;
+        let Slot { seq, d: mtp, .. } = &mut self.active[0];
         let (dk, da) = if k > 0 {
             seq.suffix.observe(k, accepted)
         } else {
