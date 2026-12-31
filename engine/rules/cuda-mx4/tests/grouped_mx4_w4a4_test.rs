@@ -222,6 +222,28 @@ fn r2_moe(rows: u64, dims: [u64; 4], cap: f32) -> Graph {
     attach_down_mix(g, dims)
 }
 
+type R2Case = ([usize; 3], u32, [bool; 2], f32, u32, [&'static str; 2]);
+
+#[rustfmt::skip]
+const R2_CASES: &[R2Case] = &[
+    ([96, 768, 512], 128, [false, true], 16.0, 1, ["ds41_mx4_r24_bn256_q4", "ds41_mx4_dm4_256_sq_bf16"]),
+    ([96, 768, 512], 64, [false, false], 16.0, 1, ["ds41_mx4_r24_bn256_q4", "ds41_mx4_dm4_256_sq_f32"]),
+    ([96, 768, 512], 128, [true, true], 16.0, 1, ["ds41_mx4_r24_bn256p_q4", "ds41_mx4_dm4_256p_sq_bf16"]),
+    ([96, 384, 192], 64, [true, true], 0.0, 1, ["ds41_mx4_r24_bn192p_q4", "ds41_mx4_dm4_128p_sq_bf16"]),
+    ([96, 768, 512], 128, [false, true], 16.0, 2, ["ds41_mx4_r24_bn256_q8", "ds41_mx4_dm256_sq_bf16"]),
+    ([96, 768, 512], 64, [false, true], 16.0, 3, ["ds41_mx4_r2w256_m64_q4", "ds41_mx4_dm4_256_sq_bf16"]),
+    ([96, 768, 512], 128, [false, false], 16.0, 3, ["ds41_mx4_r2w256_m128_q4", "ds41_mx4_dm4_256_sq_f32"]),
+];
+
+#[rustfmt::skip]
+fn r2_knobs(w4: u32, bm: u32) -> Vec<String> {
+    let mut ks = vec![format!("cuda_grouped_mx4:w4a4={w4}"), format!("cuda_grouped_mx4:bm={bm}")];
+    if w4 == 2 {
+        ks.extend(["cuda_grouped_mx4:dmix_res=0", "cuda_grouped_mx4:w4a8_wide=0", "cuda_grouped_mx4:dmix_bn256=2"].map(str::to_string));
+    }
+    ks
+}
+
 #[test]
 #[rustfmt::skip]
 fn w4a4_relu2_lowering() {
@@ -255,7 +277,17 @@ fn w4a4_relu2_lowering() {
     assert!(has_entry(&p3_128, "ds41_mx4_quant_bf16") && has_entry(&p3_128, "ds41_mx4_r2w256_m128_q4") && has_entry(&p3_128, "ds41_mx4_dm4_256_sq_bf16"));
     let p3_64 = lower(&g_lat, 0, &[(Rows, 2048)], &d3).unwrap();
     assert!(has_entry(&p3_64, "ds41_mx4_r2w256_m64_q4") && has_entry(&p3_64, "ds41_mx4_dm4_256_sq_bf16"));
-    // Tile variants (BN192, BN128) and planar K=768 (`mxfp4p`).
+    // Check parity cases across sm_120/sm_121, tiles, and fallback.
+    for chip in ["sm_120", "sm_121"] {
+        for &([r, h, ffn], bm, [planar, bf16], cap, w4, [up, dn]) in R2_CASES {
+            let form = if planar { mx4p } else { mx4 };
+            let ks = r2_knobs(w4, bm);
+            let kr: Vec<&str> = ks.iter().map(String::as_str).collect();
+            let dev = mx4::with_knobs(mx_dev(chip, form, Compute::Bf16).pinned(mx4::io_pins(form, bf16)), &kr);
+            let p = lower(&r2_moe(r as u64, [8, 6, h as u64, ffn as u64], cap), 0, &[(Rows, r as u64)], &dev).unwrap();
+            assert!(has_entry(&p, up) && has_entry(&p, dn), "{chip} missing {up}/{dn}");
+        }
+    }
     let d1_pl = mx4::with_knobs(mx_dev("sm_120", mx4p, Compute::Bf16).pinned(mx4::io_pins(mx4p, true)), &["cuda_grouped_mx4:w4a4=1"]);
     for (dev, dims, up, dn) in [
         (&d1, [8u64, 6, 768, 576], "ds41_mx4_r24_bn192_q4", "ds41_mx4_dm4_256_sq_bf16"),
@@ -266,7 +298,6 @@ fn w4a4_relu2_lowering() {
         let p = lower(&r2_moe(128, dims, 16.0), 0, &[(Rows, 128)], dev).unwrap();
         assert!(has_entry(&p, up) && has_entry(&p, dn), "missing {up}/{dn}");
     }
-    // `w4a4=3` on SwiGLU falls back cleanly to W4A8.
     let p_sw3 = lower(&mx4::moe_down_graph(128, [8, 6, 512, 576], 10.0), 0, &[(Rows, 128)], &d3).unwrap();
     assert!(!has_entry(&p_sw3, "ds41_mx4_r2w256_m64_q4") && !has_entry(&p_sw3, "ds41_mx4_gu4_bn96_q4"));
 }
@@ -324,21 +355,12 @@ fn w4a4_relu2_parity() {
     let (mx4, mx4p) = (named("mxfp4").unwrap(), named("mxfp4p").unwrap());
     mx4::with_cuda(|cp, run_p| {
         let mut rng = Noise(0xF4A4_2E10);
-        for (r, h, ffn, bm, planar, bf16, cap, w4, ent_u, ent_d) in [
-            (96usize, 768usize, 512usize, 128u32, false, true, 16.0f32, 1u32, "ds41_mx4_r24_bn256_q4", "ds41_mx4_dm4_256_sq_bf16"),
-            (96, 768, 512, 64, false, false, 16.0, 1, "ds41_mx4_r24_bn256_q4", "ds41_mx4_dm4_256_sq_f32"),
-            (96, 768, 512, 128, true, true, 16.0, 1, "ds41_mx4_r24_bn256p_q4", "ds41_mx4_dm4_256p_sq_bf16"),
-            (96, 384, 192, 64, true, true, 0.0, 1, "ds41_mx4_r24_bn192p_q4", "ds41_mx4_dm4_128p_sq_bf16"),
-            (96, 768, 512, 128, false, true, 16.0, 2, "ds41_mx4_r24_bn256_q8", "ds41_mx4_dm256_sq_bf16"),
-            (96, 768, 512, 64, false, true, 16.0, 3, "ds41_mx4_r2w256_m64_q4", "ds41_mx4_dm4_256_sq_bf16"),
-            (96, 768, 512, 128, false, false, 16.0, 3, "ds41_mx4_r2w256_m128_q4", "ds41_mx4_dm4_256_sq_f32"),
-        ] {
+        for &([r, h, ffn], bm, [planar, bf16], cap, w4, [ent_u, ent_d]) in R2_CASES {
             let g = r2_moe(r as u64, [8, 6, h as u64, ffn as u64], cap);
             let form = if planar { mx4p } else { mx4 };
-            let kw = format!("cuda_grouped_mx4:w4a4={w4}");
-            let kb = format!("cuda_grouped_mx4:bm={bm}");
-            let ks: Vec<&str> = if w4 == 2 { vec![kw.as_str(), kb.as_str(), "cuda_grouped_mx4:w4a8_wide=0", "cuda_grouped_mx4:dmix_bn256=2"] } else { vec![kw.as_str(), kb.as_str()] };
-            let plan = lower(&g, 0, &[(Rows, r as u64)], &mx4::mx4_dev(&cp, mx4::io_pins(form, bf16), &ks)).unwrap();
+            let ks = r2_knobs(w4, bm);
+            let kr: Vec<&str> = ks.iter().map(String::as_str).collect();
+            let plan = lower(&g, 0, &[(Rows, r as u64)], &mx4::mx4_dev(&cp, mx4::io_pins(form, bf16), &kr)).unwrap();
             assert!(has_entry(&plan, ent_u) && has_entry(&plan, ent_d), "missing {ent_u}/{ent_d}");
             let ws = [[8, ffn, h], [8, h, ffn]].map(|s| pack_wt(mx4, s.into(), &mut rng));
             let mut x: Vec<f32> = (0..r * h).map(|_| rng.draw() * 0.5).collect();
