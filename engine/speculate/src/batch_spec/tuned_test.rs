@@ -105,6 +105,7 @@ fn served_spec_knobs() {
         assert!(core.residual_verify);
     });
     assert!(super::tuned::is_live_spec("chain_max_batch"));
+    assert!(super::tuned::is_live_spec("batch_zero_skip"));
 }
 
 #[test]

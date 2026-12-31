@@ -65,6 +65,7 @@ pub struct DFlash<'a> {
     pub(crate) block: usize,
     overlap: bool,
     overlapped: bool,
+    batch_zero_skip: bool,
     chain_cfg: [usize; 3],
     chain_max_batch: usize,
     pub(crate) wide_conf: usize,
@@ -76,6 +77,7 @@ pub struct DFlash<'a> {
 impl DFlash<'_> {
     fn tune(&mut self, k: impl Fn(&str) -> Option<usize>) {
         self.overlap = k("dflash_overlap").unwrap_or(1) != 0;
+        self.batch_zero_skip = k("batch_zero_skip").unwrap_or(1) != 0;
         self.chain_cfg = [
             k("draft_chain").unwrap_or(1).clamp(1, 3),
             k("chain_conf").unwrap_or(50).min(100),
@@ -461,7 +463,7 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             (fixed_rows, fixed_slots, fixed_exp),
             &items,
         );
-        let all_zero = ks.iter().all(|&k| k == 0);
+        let all_zero = self.draft.batch_zero_skip && ks.iter().all(|&k| k == 0);
         for ((job, (mut drafts, lp)), mut k) in jobs.iter().zip(raw).zip(ks) {
             let item = &mut self.active[job.active_idx];
             if item.d.skip.state.action() == DraftAction::Probe && k == 0 {
@@ -608,6 +610,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             block,
             overlap: true,
             overlapped: false,
+            batch_zero_skip: true,
             chain_cfg: [1, 50, 0],
             chain_max_batch: 0,
             wide_conf: DEFAULT_WIDE_CONF,
