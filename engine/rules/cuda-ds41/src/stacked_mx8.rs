@@ -515,13 +515,13 @@ fn build_kern(
     }
 }
 
-fn da_in_draft(tree: &Tree, m: &Smx8Match, tune: &Smx8Tune) -> Option<Draft> {
+fn da_in_drafts(tree: &Tree, m: &Smx8Match, tune: &Smx8Tune) -> Option<Vec<Draft>> {
     let w = &m.ws;
     if tune.x_mx8() == 0 || !m.x_peeled || w.x_stride != [w.k, w.batches * w.k] {
         return None;
     }
     let src = strip_unshared_reshapes(tree, w.x)?;
-    crate::attend::da_mx8_draft(tree, src, w.rows, w.batches.checked_mul(w.k)?)
+    crate::attend::da_mx8_drafts(tree, src, w.rows, w.batches.checked_mul(w.k)?)
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -559,18 +559,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     .map(|v| v as u32);
     let len = w.batches * w.rows * w.n;
     if tc_tile == 128 {
-        let mut da = da_in_draft(tree, &m, &tune);
+        let mut da = da_in_drafts(tree, &m, &tune);
         if m.planar
             && let Some(ws) = ws128_stacked_drafts(tree, w, false, &mut da)
         {
             return Some(ws);
         }
-        if let Some(da) = da {
+        if let Some(mut drafts) = da {
+            let src = drafts.len().checked_sub(1)?;
             let kern = build_kern(&m, 128, 1, min_blocks, false, true);
-            return Some(vec![
-                da,
-                Draft::new(kern, [Read::Draft(0), Read::Node(w.leaf)], len),
-            ]);
+            drafts.push(Draft::new(
+                kern,
+                [Read::Draft(src), Read::Node(w.leaf)],
+                len,
+            ));
+            return Some(drafts);
         }
     }
     let nchunks = w.k / 512;
@@ -627,23 +630,26 @@ fn prep_drafts(tree: &Tree, x: T, rows: usize, k_out: usize) -> Option<Vec<Draft
     }
     let min_blk = tune.tc128_min_blocks().map(|v| v as u32);
     let out_len = pre_len(rows, k_out);
-    let mut da = da_in_draft(tree, &m, &tune);
+    let mut da = da_in_drafts(tree, &m, &tune);
     if m.planar
         && let Some(ws) = ws128_stacked_drafts(tree, w, true, &mut da)
     {
         return Some(ws);
     }
-    if let Some(da) = da {
+    if let Some(mut drafts) = da {
+        let src = drafts.len().checked_sub(1)?;
         let tile = if m.planar && w.n.is_multiple_of(256) {
             256
         } else {
             128
         };
         let kern = build_kern(&m, tile, 1, min_blk, true, true);
-        return Some(vec![
-            da,
-            Draft::new(kern, [Read::Draft(0), Read::Node(w.leaf)], out_len),
-        ]);
+        drafts.push(Draft::new(
+            kern,
+            [Read::Draft(src), Read::Node(w.leaf)],
+            out_len,
+        ));
+        return Some(drafts);
     }
     let kern = build_kern(&m, 128, 1, min_blk, true, false);
     Some(vec![Draft::new(

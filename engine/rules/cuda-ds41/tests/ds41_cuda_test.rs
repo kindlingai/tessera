@@ -493,27 +493,27 @@ fn da_hg64_parity() {
     let cases: &[(&Graph, &[&str], &str, [usize; 3])] = &[
         (&g64r, &["hg64=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
         (&g64r, &["hg64=1", "splits=1"], "tessera_ds41_da_mx8n64", [0, 71 * 1024, 256]),
-        (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [2, 71 * 1024, 256]),
+        (&g64r, &["hg64=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64", [0, 71 * 1024, 256]),
         (&g64r, &["hg64=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
         (&g64r, &["splits=1"], "tessera_ds41_da_mx8n64_w16", [0, 92 * 1024, 512]),
-        (&g64r, &["hg64=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [2, 92 * 1024, 512]),
+        (&g64r, &["hg64=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n64_w16", [0, 92 * 1024, 512]),
         (&g64r, &["hg64=0", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg64=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg64=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g32r, &["hg32=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n32", [2, 48 * 1024, 256]),
         (&g32r, &["hg32=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32", [0, 48 * 1024, 256]),
-        (&g32r, &["hg32=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32", [2, 48 * 1024, 256]),
+        (&g32r, &["hg32=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32", [0, 48 * 1024, 256]),
         (&g32r, &["hg32=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n32_w16", [2, 80 * 1024, 512]),
         (&g32r, &["hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [0, 80 * 1024, 512]),
-        (&g32r, &["hg32=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [2, 80 * 1024, 512]),
+        (&g32r, &["hg32=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [0, 80 * 1024, 512]),
         (&g32r, &["hg64=2", "hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n32_w16", [0, 80 * 1024, 512]),
         (&g16r, &["hg32=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n", [2, 0, 256]),
         (&g16r, &["hg16=1", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n16", [2, 43 * 1024, 256]),
         (&g16r, &["hg16=1", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16", [0, 43 * 1024, 256]),
-        (&g16r, &["hg16=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16", [2, 43 * 1024, 256]),
+        (&g16r, &["hg16=1", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16", [0, 43 * 1024, 256]),
         (&g16r, &["hg16=2", "splits=1", "fuse_rope=0"], "tessera_ds41_da_mx8n16_w16", [2, 68 * 1024, 256]),
         (&g16r, &["hg16=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [0, 68 * 1024, 256]),
-        (&g16r, &["hg16=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [2, 68 * 1024, 256]),
+        (&g16r, &["hg16=2", "splits=2", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [0, 68 * 1024, 256]),
         (&g16r, &["hg64=2", "hg32=2", "hg16=2", "splits=1", "fuse_rope=1"], "tessera_ds41_da_mx8n16_w16", [0, 68 * 1024, 256]),
     ];
     for &(g, cfgs, entry, [want_rope, smem, thr]) in cases {
@@ -609,11 +609,12 @@ fn da_hg64_parity() {
                             "{h_key}={hg} sp={sp} step={i} bad={bad} cos={cos}"
                         );
                     }
-                    if sp == 1 {
-                        for (i, (w, got)) in unfused.iter().zip(eval(1, hg, 1)).enumerate() {
-                            let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
-                            assert!(cos >= 0.9999, "rope {h_key}={hg} step={i} cos={cos}");
-                        }
+                    for (i, (w, got)) in unfused.iter().zip(eval(sp, hg, 1)).enumerate() {
+                        let cos = cosine_f32(got.floats().unwrap(), w.floats().unwrap());
+                        assert!(
+                            cos >= 0.9999,
+                            "rope {h_key}={hg} sp={sp} step={i} cos={cos}"
+                        );
                     }
                 }
             }
@@ -637,7 +638,10 @@ fn da_stacked_xmx8_parity() {
     let mk_p = |f| Pins::all(named(f).unwrap()).kept(NVFP4_FORM).activations(BF16_FORM).outputs(BF16_FORM);
     for (fname, pref) in [("mxfp8p", "ds41_stacked_mx8p_"), ("mxfp8", "ds41_stacked_mx8_")] {
         let pins = mk_p(fname);
-        for (hg, da_e) in [(1u32, "tessera_ds41_da_mx8n64_mx8"), (2, "tessera_ds41_da_mx8n64_w16_mx8")] {
+        for (hg, da_e, sp_e) in [
+            (1u32, "tessera_ds41_da_mx8n64_mx8", "tessera_ds41_da_mx8n64"),
+            (2, "tessera_ds41_da_mx8n64_w16_mx8", "tessera_ds41_da_mx8n64_w16"),
+        ] {
             for arch in ["sm_121", "sm_120"] {
                 let mut d = Device::default().on(Platform::preset("cuda", arch).unwrap()).pinned(pins.clone()).with_compute(Compute::Bf16);
                 set_k(&mut d, da, &["splits=1", &format!("hg64={hg}"), "fuse_rope=1"]);
@@ -648,6 +652,16 @@ fn da_stacked_xmx8_parity() {
                 let mut d130 = d.clone(); set_k(&mut d130, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]);
                 assert!(has(&lo(&g256, 195, &d), e256) && has(&lo(&g256, 130, &d130), e256));
                 if fname == "mxfp8p" { assert!(has(&lo(&g2, 256, &d), "cuda_mxfp8p_ws128_stk") && has(&lo(&g256, 256, &d130), "cuda_mxfp8p_ws128_stk_prep")); }
+                let mut ds2 = d.clone(); set_k(&mut ds2, da, &["splits=2"]);
+                let (s2, s3) = (lo(&g2, 195, &ds2), lo(&g3, 195, &ds2));
+                assert!(has(&s2, sp_e) && has(&s2, "tessera_ds41_da_merge_mx8") && has(&s2, &format!("{pref}tc128_xmx8")));
+                assert!(has(&s3, sp_e) && has(&s3, "tessera_ds41_da_merge_mx8") && has(&s3, &format!("{pref}tc128_xmx8_prep")));
+                assert!(s3.steps.iter().all(|s| s.rule != "fast_ds41_rope_tail" && s.kernel.name() != "cuda_mm_mxfp8_prep"));
+                if fname == "mxfp8p" {
+                    let mut d2w = d130.clone(); set_k(&mut d2w, da, &["splits=2"]);
+                    let sw = lo(&g256, 256, &d2w);
+                    assert!(has(&sw, sp_e) && has(&sw, "tessera_ds41_da_merge_mx8") && has(&sw, "cuda_mxfp8p_ws128_stk_prep"));
+                }
                 if arch == "sm_121" {
                     let (mut no_x, mut no_p, mut no_r) = (d.clone(), d.clone(), d.clone());
                     set_k(&mut no_x, sm, &["x_mx8=0"]); set_k(&mut no_p, sm, &["prep=0"]); set_k(&mut no_r, da, &["fuse_rope=0"]);
@@ -672,12 +686,13 @@ fn da_stacked_xmx8_parity() {
             let cases: Vec<_> = vec![(&g2, false, &wa, &wb, false, 195u64, &vs195), (&g3, true, &wa, &wb, false, 195, &vs195), (&g256, true, &wa2, &wb2, true, 130, &vs130)]
                 .into_iter().chain((fname == "mxfp8p").then_some([(&g2, false, &wa, &wb, false, 256, &vs256), (&g256, true, &wa2, &wb2, true, 256, &vs256)]).into_iter().flatten()).collect();
             for (gr, has_wb, w_a, w_b, n256, r, vs) in cases {
-                let eval = |hg: u32, xm: u32, pr: u32| {
+                let eval = |sp: u32, hg: u32, xm: u32, pr: u32| {
                     let mut dev = base_dev.clone().pinned(pins.clone()).with_compute(Compute::Bf16);
-                    set_k(&mut dev, da, &["splits=1", &format!("hg64={hg}"), "fuse_rope=1"]);
+                    set_k(&mut dev, da, &[&format!("splits={sp}"), &format!("hg64={hg}"), "fuse_rope=1"]);
                     set_k(&mut dev, sm, &[&format!("x_mx8={xm}"), &format!("prep={pr}")]);
                     if n256 { set_k(&mut dev, "cuda_mm_mxfp8_prefill", &["inline_max_n=0"]); }
                     let plan = lo(gr, r, &dev);
+                    if xm == 1 && sp > 1 { assert!(has(&plan, "tessera_ds41_da_merge_mx8")); }
                     if xm == 1 && r >= 256 && fname == "mxfp8p" {
                         assert!(has(&plan, if has_wb && pr == 1 { "cuda_mxfp8p_ws128_stk_prep" } else { "cuda_mxfp8p_ws128_stk" }));
                     } else if xm == 1 && pr == 1 && has_wb {
@@ -692,10 +707,12 @@ fn da_stacked_xmx8_parity() {
                     if has_wb { exe.load_weight(1, w_b).unwrap(); }
                     exe.run(vs).unwrap().remove(0)
                 };
-                for hg in [1u32, 2] {
-                    let (want, got) = (eval(hg, 0, 0), eval(hg, 1, u32::from(has_wb)));
-                    let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
-                    assert!(cos > 0.997, "da_stacked_xmx8 {fname} hg={hg} wb={has_wb} n256={n256} cos={cos}");
+                for sp in [1u32, 2] {
+                    for hg in [1u32, 2] {
+                        let (want, got) = (eval(sp, hg, 0, 0), eval(sp, hg, 1, u32::from(has_wb)));
+                        let cos = cosine_f32(got.floats().unwrap(), want.floats().unwrap());
+                        assert!(cos > 0.997, "da_stacked_xmx8 {fname} sp={sp} hg={hg} wb={has_wb} n256={n256} cos={cos}");
+                    }
                 }
             }
         }

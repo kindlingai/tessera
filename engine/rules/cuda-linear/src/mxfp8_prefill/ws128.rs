@@ -492,7 +492,7 @@ pub fn ws128_stacked_drafts(
     tree: &Tree,
     s: &StackedWs,
     prep: bool,
-    da: &mut Option<Draft>,
+    da: &mut Option<Vec<Draft>>,
 ) -> Option<Vec<Draft>> {
     let kp = prefill_knobs(tree, s.rows);
     if !kp.tma_ws || s.rows < kp.ws_min_rows {
@@ -524,11 +524,14 @@ pub fn ws128_stacked_drafts(
         if !x_peeled {
             return None;
         }
-        let da_d = da.take()?;
-        return Some(vec![
-            da_d,
-            Draft::new(kern, [Read::Draft(0), Read::Node(s.leaf)], out_len),
-        ]);
+        let mut drafts = da.take()?;
+        let src = drafts.len().checked_sub(1)?;
+        drafts.push(Draft::new(
+            kern,
+            [Read::Draft(src), Read::Node(s.leaf)],
+            out_len,
+        ));
+        return Some(drafts);
     }
     if kp.ws_stk_x == 0 {
         return None;
