@@ -277,7 +277,8 @@ for pass in 0..div_ceil(own_rows, rows) {
                             let begin = min(8 * g, set_lines - 2)
                             let size = min(8 * g + 8, set_lines) - begin
                             let at = set * set_lines + begin..+size
-                            let unit = (set + g) % 4
+                            # Two groups that have the same line use one unit.
+                            let unit = (set + g + begin - 8 * g) % 4
                             # Each line gets its parts one time, also if two groups have it.
                             let fresh = set * set_lines + 8 * g..set * set_lines + min(8 * g + 8, set_lines)
                             for part in 1..q_parts {
@@ -317,7 +318,6 @@ for pass in 0..div_ceil(own_rows, rows) {
         }
     }
     segment {
-        one32 = load unity32
         buffer rate fp32[lines, 1]
         rate[:] = teng.reciprocal(weight) on teng[0]
         for h in 0..own {

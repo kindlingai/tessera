@@ -29,8 +29,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: Attend = tree.site(at)?;
     let rows = site.rows?;
     let a = &site.sizes;
-    // The kernel does not read a page table.
-    if a.mask != Mask::Causal || a.kept.run(a.context) < a.context {
+    // The kernel calculates the row from the slot and position.
+    if a.mask != Mask::Causal || a.kept.name() != "dense" {
         return None;
     }
     if rows.iter().any(|&t| tree.node(t).form.name() != "u32") {
@@ -82,6 +82,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let cost = pass + 1.0 / fit as f64;
             if best.is_none_or(|(least, _)| cost < least) {
                 best = Some((cost, text));
+            }
+            // Fewer rows cannot give larger segments.
+            if fit == products {
+                break;
             }
         }
         rows /= 2;

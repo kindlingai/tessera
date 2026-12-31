@@ -146,8 +146,10 @@ def normalize(level, in, lines) {
     buffer root fp32[lines, 1]
     for g in 0..div_ceil(lines, 8) {
         # A sum needs two lines, so the last ones can occur again.
-        let at = max(0, min(8 * g, lines - 2))..min(8 * g + 8, lines)
-        let unit = g % 4
+        let begin = max(0, min(8 * g, lines - 2))
+        let at = begin..min(8 * g + 8, lines)
+        # Two groups that have the same line use one unit.
+        let unit = (g + begin - 8 * g) % 4
         long[at, :] = teng.mul(in[at, :], one32) on teng[unit]
         if lines > 1 {
             sums[at, :] = teng.sum_squares(long[at, :]) on teng[unit]

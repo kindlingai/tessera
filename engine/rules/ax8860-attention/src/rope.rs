@@ -55,9 +55,9 @@ fn draft(tree: &Tree, at: T, site: &sites::Stage, x: T, norm: Option<Norm>) -> O
         return None;
     };
     let ((position, batch), width) = (site.operand?, site.width);
-    let heads = site.len / (batch * width);
+    let heads = site.len.checked_div(batch * width)?;
     let ids = tree.node(position).form;
-    if ids.name() != "u32" || !width.is_multiple_of(2) {
+    if ids.name() != "u32" || !width.is_multiple_of(2) || heads * batch * width != site.len {
         return None;
     }
     let turned = turned.map_or(width / 2, |t| t as usize);

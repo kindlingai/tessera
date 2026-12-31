@@ -17,8 +17,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     };
     let (_, layout, context) = tree.kept_layout(index)?;
-    // The kernel does not read a page table.
-    if layout.run(context) < context {
+    // The kernel calculates the row from the slot and position.
+    if layout.name() != "dense" {
         return None;
     }
     let &[x, slots, positions] = &node.args[..] else {

@@ -116,7 +116,8 @@ impl Axk {
         knob: &'static str,
         most: usize,
     ) -> Option<(&'static str, usize)> {
-        if tree.lanes != LANES {
+        let finite = |c: &Const| !matches!(c, Const::Value(v) if !v.is_finite());
+        if tree.lanes != LANES || !consts.iter().all(|(_, c)| finite(c)) {
             return None;
         }
         let mut params = params.to_vec();
