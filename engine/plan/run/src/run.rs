@@ -628,6 +628,10 @@ pub trait Run {
     fn supports_overlap(&self) -> bool {
         false
     }
+    /// Whether ranked collectives use an isolated comm channel.
+    fn has_isolated_comm(&self) -> bool {
+        self.plan().ranks <= 1
+    }
     /// Selects the active GPU lane on this thread.
     fn set_lane(&mut self, _lane: u8) {}
     /// Records sync event `slot` on `lane`.
@@ -936,8 +940,7 @@ pub trait Run {
                 self.write(l.slot, cut.clone())?;
                 continue;
             }
-            let packed = pack_checked(weight, &l, &cut)?;
-            self.upload_weight(weight, l.slot, &packed)?;
+            self.upload_weight(weight, l.slot, &pack_checked(weight, &l, &cut)?)?;
         }
         for l in loaded_of(&self.base().extra_weights, weight) {
             if l.part.is_some() {
@@ -946,8 +949,8 @@ pub trait Run {
             if l.slot.len != data.len() {
                 return Err(Error::WeightLen(weight));
             }
-            let packed = pack_checked(weight, &l, &data)?;
-            self.upload_held_weight(weight, None, l.slot, l.bytes(), &packed)?;
+            let p = pack_checked(weight, &l, &data)?;
+            self.upload_held_weight(weight, None, l.slot, l.bytes(), &p)?;
         }
         Ok(())
     }
@@ -991,7 +994,8 @@ pub trait Run {
     /// Runs step by step. Returns each step's seconds.
     fn run_timed(&mut self, inputs: &[View]) -> Result<Vec<f64>, Error> {
         self.feed(inputs)?;
-        let n = self.plan().steps.len();
-        (0..n).map(|i| self.repeat(i, 1)).collect()
+        (0..self.plan().steps.len())
+            .map(|i| self.repeat(i, 1))
+            .collect()
     }
 }
