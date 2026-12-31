@@ -1,6 +1,6 @@
-use ax_sim::timing::{Costs, simulate};
-use ax_tinyc::asm::{parse, write_axmodel};
-use ax_tinyc::compile::{Format, MatMul};
+use npu_sim::timing::{Costs, simulate};
+use npu_tinyc::asm::{parse, write_axmodel};
+use npu_tinyc::compile::{Format, MatMul};
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
@@ -10,8 +10,9 @@ use tessera_graph::{
 use tessera_lower::{Backend, Pins, Source, form::BF16_FORM, form::named, lower};
 use tessera_testkit::graphs::{chain, dense};
 
-fn check(g: &Graph, pins: Pins, m: u64, rules: &[&str], lim: f64) {
+fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
+    p.scale_weights(scale);
     let x = p.inputs(&[(Rows, m)]);
     assert!(p.step(&[(Rows, m)], &x, rules) < lim);
 }
@@ -24,7 +25,7 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
         panic!("expected fixed ax8860 kernel text");
     };
     let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
-    simulate(&model, &Costs::AX8860P).unwrap().total
+    simulate(&model, &Costs::MAIX2027).unwrap().total
 }
 
 fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
@@ -71,11 +72,11 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
 fn bf16_kernels_multiply() {
     for (m, k, n) in [(1, 2048, 1024), (5, 528, 400), (48, 8192, 144)] {
         let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
-        check(&g, bf16_pins(), m, &["ax8860_matmul"; 2], 4e-3);
+        check(&g, bf16_pins(), m, 1.0, &["ax8860_matmul"; 2], 4e-3);
     }
     for (m, n) in [(1, 4), (9, 8), (5, 12)] {
         let g = dense(64, 256, n, 0);
-        check(&g, bf16_pins(), m, &["ax8860_matmul"], 4e-3);
+        check(&g, bf16_pins(), m, 1.0, &["ax8860_matmul"], 4e-3);
     }
 }
 
@@ -94,12 +95,17 @@ fn quant_kernels_multiply() {
         let lim = if f == "w4a8p" { 2.5e-2 } else { 5e-3 };
         let pins = Pins::all(named(f).unwrap()).activations(BF16_FORM);
         for m in [1u64, 9] {
-            check(&cg, pins.clone(), m, &["ax8860_matmul"; 2], lim);
+            check(&cg, pins.clone(), m, 1.0, &["ax8860_matmul"; 2], lim);
         }
         for n in [4u64, 144] {
             let g = dense(64, 512, n, 0);
-            check(&g, pins.clone(), 9, &["ax8860_matmul"], lim);
+            check(&g, pins.clone(), 9, 1.0, &["ax8860_matmul"], lim);
         }
+    }
+    let nv = Pins::all(named("nvfp4p").unwrap()).activations(BF16_FORM);
+    for (n, s) in [(4, 0.3318336), (144, 0.3318336), (4, 85.2), (144, 7392.0)] {
+        let g = dense(64, 512, n, 0);
+        check(&g, nv.clone(), 9, s, &["ax8860_matmul"], 5e-3);
     }
     let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
     let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
@@ -148,7 +154,7 @@ fn stitches_two_stages() {
         format: Format::S8 { scale: 1.0 },
         codes: Some(table),
     };
-    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::AX8860P).unwrap();
+    let run = |m| simulate(&write_axmodel(m).unwrap(), &Costs::MAIX2027).unwrap();
     let stage = |name: &str| StageSpec {
         name: name.into(),
         input: "x".into(),

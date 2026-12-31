@@ -1,7 +1,7 @@
 //! Runs plans on the simulated chip against the reference.
 
-use ax_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
-use ax_tinyc::asm::{parse, write_axmodel};
+use npu_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
+use npu_tinyc::asm::{parse, write_axmodel};
 use std::collections::HashMap;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};
@@ -162,6 +162,16 @@ impl<'a> Parity<'a> {
             board: Board::default(),
             store: Store::default(),
             noise,
+        }
+    }
+
+    /// Scales every float weight by `factor`.
+    pub fn scale_weights(&mut self, factor: f32) {
+        for w in &mut self.weights {
+            if let Ok(vals) = w.floats() {
+                let scaled = vals.iter().map(|&v| v * factor).collect();
+                *w = Tensor::f32(w.shape.clone(), scaled);
+            }
         }
     }
 
