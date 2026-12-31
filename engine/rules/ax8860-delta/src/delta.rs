@@ -1,9 +1,9 @@
 //! Gated DeltaNet lowering rule for AX8860P.
 
-use crate::{MAX_SLOTS, Stream, WIDTH_STEP, shrink_fit, stream_draft};
-use tessera_ax8860_axk::{Axk, Const, IDS_AXK, LACKS, fp32_flag, pick_cores};
+use crate::{Stream, WIDTH_STEP, compile_commit, scan_setup, shrink_fit, stream_draft};
+use tessera_ax8860_axk::{Axk, Const, IDS_AXK, LACKS};
 use tessera_graph::Op;
-use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, T, Term, Tree, plan_target};
 use tessera_sites::Delta;
 
 static KERNEL: Axk = Axk::including(include_str!("delta.axk"), &[("ids.axk", IDS_AXK)]);
@@ -86,32 +86,25 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     {
         return None;
     }
-    let [q, k, v, g, b] = site.reads;
-    let forms = [q, k, v, g, b].map(|t| tree.node(t).form);
-    let flags = [
-        fp32_flag(forms[0])?,
-        fp32_flag(forms[1])?,
-        fp32_flag(forms[2])?,
-        fp32_flag(forms[3])?,
-        fp32_flag(forms[4])?,
-        fp32_flag(node.form)?,
-    ];
-    if let Some((_, [sl, pos])) = site.state
-        && (site.seqs >= MAX_SLOTS
-            || tree.node(sl).form.name() != "u32"
-            || tree.node(pos).form.name() != "u32")
-    {
-        return None;
-    }
     let tune = DeltaTune::at(&tree.knobs, plan_target(tree, batch));
-    let ragged = site.state.is_some();
-    let keeping = site.state.map(|_| tree.keeping());
-    let copy_state = usize::from(keeping == Some(Keeping::Peeks));
-    let cores = pick_cores(site.heads, tune.core_heads(), tune.max_cores());
+    let setup = scan_setup(
+        tree,
+        site.reads,
+        at,
+        site.state,
+        [
+            site.seqs,
+            batch,
+            site.heads,
+            tune.core_heads(),
+            tune.max_cores(),
+        ],
+    )?;
+    let [q, k, v, _, _] = site.reads;
     let consts = [("scale", Const::Value(site.scale))];
     let base = [
-        ("n_cores", cores),
-        ("ragged", usize::from(ragged)),
+        ("n_cores", setup.cores),
+        ("ragged", usize::from(setup.ragged)),
         ("slots", site.seqs),
         ("batch", batch),
         ("heads", site.heads),
@@ -120,16 +113,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("dv", site.width),
         ("hh", site.householder),
         ("vec_decay", usize::from(site.vector_decay)),
-        ("fp32_q", flags[0]),
-        ("fp32_k", flags[1]),
-        ("fp32_v", flags[2]),
-        ("fp32_g", flags[3]),
-        ("fp32_b", flags[4]),
-        ("fp32_out", flags[5]),
-        ("copy_state", copy_state),
+        ("fp32_q", setup.flags[0]),
+        ("fp32_k", setup.flags[1]),
+        ("fp32_v", setup.flags[2]),
+        ("fp32_g", setup.flags[3]),
+        ("fp32_b", setup.flags[4]),
+        ("fp32_out", setup.flags[5]),
+        ("copy_state", setup.copy_state),
     ];
 
-    let wy_ok = !ragged
+    let wy_ok = !setup.ragged
         && !site.vector_decay
         && site.householder == 1
         && site.key_width == 128
@@ -137,7 +130,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         && batch >= 16;
     let tile_dv = tune.tile_dv().min(site.width.next_multiple_of(WIDTH_STEP));
     let row_tile = tune.row_tile().min(batch);
-    let h_own = site.heads.div_ceil(cores);
+    let h_own = site.heads.div_ceil(setup.cores);
     let seg_heads = tune.seg_heads().min(h_own).max(1);
 
     let text = if wy_ok {
@@ -146,43 +139,34 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         compile_delta(tree, &base, &consts, tile_dv, row_tile, seg_heads)?
     };
-    let commit_text = if keeping == Some(Keeping::Peeks) {
-        let mut commit_p = base;
-        commit_p[16].1 = 0;
-        Some(compile_delta(
-            tree, &commit_p, &consts, tile_dv, row_tile, seg_heads,
-        )?)
-    } else {
-        None
-    };
+    let commit_text = compile_commit(base, 16, setup.keeping, |p| {
+        compile_delta(tree, p, &consts, tile_dv, row_tile, seg_heads)
+    })?;
 
-    let out_len = site.out();
-    let rows_total = if ragged { batch } else { site.seqs * batch };
-    let active = if site.seqs == 1 { 1 } else { batch };
-    let copy = if copy_state == 1 { site.seqs } else { 0 };
-    let work = rows_total * site.heads * site.key_width * site.width * (2 + 4 * site.householder);
+    let work =
+        setup.rows_total * site.heads * site.key_width * site.width * (2 + 4 * site.householder);
     Some(stream_draft(
         tree,
         Stream {
             name: "ax8860_delta",
             text,
             commit_text,
-            keeping,
+            keeping: setup.keeping,
             sizes: vec![site.seqs, batch, site.heads, site.key_width, site.width],
             work,
             inputs: site.reads.to_vec(),
             streamed: vec![
-                forms[0].bytes(tree.elements(q)),
-                forms[1].bytes(tree.elements(k)),
-                forms[2].bytes(tree.elements(v)),
+                setup.forms[0].bytes(tree.elements(q)),
+                setup.forms[1].bytes(tree.elements(k)),
+                setup.forms[2].bytes(tree.elements(v)),
             ],
             state: site.state,
-            state_elems: (active + copy) * site.heads * site.key_width * site.width,
+            state_elems: setup.state_copies * site.heads * site.key_width * site.width,
             trip_float: 6 * site.householder * 8,
             lane_work: work,
-            cores,
+            cores: setup.cores,
             out: node.form,
-            out_len,
+            out_len: site.out(),
         },
     ))
 }

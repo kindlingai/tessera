@@ -1,15 +1,85 @@
-//! AX8860P rules for causal depthwise conv and gated delta.
+//! NPU rules for causal depthwise conv, gated delta, and SSM.
 
 mod conv;
 mod delta;
+mod ssm;
 
-use tessera_ax8860_axk::{AxKernel, KeptKernel, KeptOut};
+use tessera_ax8860_axk::{AxKernel, KeptKernel, KeptOut, fp32_flag, pick_cores};
 use tessera_lower::form::{F32_FORM, Load as Stored};
 use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Tree};
 
 pub(crate) const BEAT_BYTES: usize = 32;
 pub(crate) const WIDTH_STEP: usize = 16;
 pub(crate) const MAX_SLOTS: usize = 1 << 23;
+
+/// Validated I/O forms and state metadata for scan rules.
+pub(crate) struct ScanSetup {
+    pub forms: [&'static dyn Stored; 5],
+    pub flags: [usize; 6],
+    pub ragged: bool,
+    pub keeping: Option<Keeping>,
+    pub copy_state: usize,
+    pub cores: usize,
+    pub rows_total: usize,
+    pub state_copies: usize,
+}
+
+pub(crate) fn scan_setup(
+    tree: &Tree,
+    reads: [T; 5],
+    out: T,
+    state: Option<(u32, [T; 2])>,
+    [seqs, batch, heads, core_heads, max_cores]: [usize; 5],
+) -> Option<ScanSetup> {
+    let forms = reads.map(|t| tree.node(t).form);
+    let flags = [
+        fp32_flag(forms[0])?,
+        fp32_flag(forms[1])?,
+        fp32_flag(forms[2])?,
+        fp32_flag(forms[3])?,
+        fp32_flag(forms[4])?,
+        fp32_flag(tree.node(out).form)?,
+    ];
+    if let Some((_, [sl, pos])) = state
+        && (seqs >= MAX_SLOTS
+            || tree.node(sl).form.name() != "u32"
+            || tree.node(pos).form.name() != "u32")
+    {
+        return None;
+    }
+    let ragged = state.is_some();
+    let keeping = state.map(|_| tree.keeping());
+    let copy_state = usize::from(keeping == Some(Keeping::Peeks));
+    let cores = pick_cores(heads, core_heads, max_cores);
+    let rows_total = if ragged { batch } else { seqs * batch };
+    let active = if seqs == 1 { 1 } else { batch };
+    let state_copies = active + if copy_state == 1 { seqs } else { 0 };
+    Some(ScanSetup {
+        forms,
+        flags,
+        ragged,
+        keeping,
+        copy_state,
+        cores,
+        rows_total,
+        state_copies,
+    })
+}
+
+/// Compiles the commit variant when `keeping == Some(Keeping::Peeks)`.
+pub(crate) fn compile_commit<const N: usize>(
+    base: [(&'static str, usize); N],
+    copy_idx: usize,
+    keeping: Option<Keeping>,
+    mut compile: impl FnMut(&[(&'static str, usize)]) -> Option<&'static str>,
+) -> Option<Option<&'static str>> {
+    if keeping != Some(Keeping::Peeks) {
+        return Some(None);
+    }
+    let mut commit_p = base;
+    commit_p[copy_idx].1 = 0;
+    Some(Some(compile(&commit_p)?))
+}
 
 /// Halves tile and segment sizes until `fit` builds.
 pub(crate) fn shrink_fit(
