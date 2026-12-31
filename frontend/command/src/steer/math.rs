@@ -73,17 +73,15 @@ impl CachedRun {
 }
 
 pub(crate) fn norm_f64(v: &[f32]) -> f64 {
-    v.iter()
-        .map(|&x| f64::from(x) * f64::from(x))
-        .sum::<f64>()
-        .sqrt()
+    dot_f64(v, v).sqrt()
 }
 
 pub(crate) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| f64::from(x) * f64::from(y))
-        .sum()
+    let mut sum = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        sum += f64::from(x) * f64::from(y);
+    }
+    sum
 }
 
 pub(crate) fn l2_diff(a: &[f32], b: &[f32]) -> f64 {
