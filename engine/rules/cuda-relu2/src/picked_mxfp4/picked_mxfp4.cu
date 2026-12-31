@@ -1,6 +1,7 @@
 // Warp-cooperative direct and expert-grouped MXFP4 picked matmul kernels.
 
 #include <tessera/1/core>
+#include <tessera/1/matmul>
 #include <tessera/1/mma>
 #include "linear_util.cuh"
 #include "picked_group/picked_group.cuh"
@@ -23,7 +24,13 @@
 #endif
 #define MX4_GRP_THREADS 128
 #ifndef MX4_GRP_BLK
-#if defined(MX4_K768) && MX4_K768 == 1 && defined(X_BF16)
+#if defined(MX4_K768_TC) && MX4_K768_TC == 1
+#if defined(MX4_K768_XROWS) && MX4_K768_XROWS <= 8
+#define MX4_GRP_BLK 3
+#else
+#define MX4_GRP_BLK 2
+#endif
+#elif defined(MX4_K768) && MX4_K768 == 1 && defined(X_BF16)
 #define MX4_GRP_BLK 8
 #else
 #define MX4_GRP_BLK 4
@@ -128,7 +135,11 @@ TESSERA_FN uint4 mx4_ld_w4(const void* p, u64 pol) {
 
 #if defined(MX4_K768) && MX4_K768 == 1
 constexpr u32 MX4_K768_WIDE_COLS = 32u;
+#if defined(MX4_K768_BN128) && MX4_K768_BN128 == 1
+constexpr u32 MX4_K768_GRP_COLS = 128u;
+#else
 constexpr u32 MX4_K768_GRP_COLS = 64u;
+#endif
 
 template <typename T>
 TESSERA_FN T mx4_k768_ld_w(const void* p, u64 pol) {
@@ -234,10 +245,12 @@ TESSERA_FN void mx4_cta_load_burst16(u32* __restrict__ sm_w, const u8* __restric
 }
 
 template <u32 MAX_NR>
-TESSERA_FN void mx4_k768_accum_col(
-    u32 q, float sc, const mma::x_t* __restrict__ x_sm, u32 step, u32 lane, float acc[MAX_NR]) {
-    float4 wa, wb;
-    mx4_decode8_scaled(q, sc, wa, wb);
+TESSERA_FN void mx4_k768_accum_pair(
+    u32 q0, float sc0, u32 q1, float sc1, const mma::x_t* __restrict__ x_sm, u32 step, u32 lane,
+    float acc0[MAX_NR], float acc1[MAX_NR]) {
+    float4 wa0, wb0, wa1, wb1;
+    mx4_decode8_scaled(q0, sc0, wa0, wb0);
+    mx4_decode8_scaled(q1, sc1, wa1, wb1);
 #if defined(X_BF16)
     u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
 #endif
@@ -252,8 +265,10 @@ TESSERA_FN void mx4_k768_accum_col(
         xa = lo[r * 96u + step * 32u + lane];
         xb = hi[r * 96u + step * 32u + lane];
 #endif
-        acc[r] = mx4_fma_w4_x4(wa, xa, acc[r]);
-        acc[r] = mx4_fma_w4_x4(wb, xb, acc[r]);
+        acc0[r] = mx4_fma_w4_x4(wa0, xa, acc0[r]);
+        acc0[r] = mx4_fma_w4_x4(wb0, xb, acc0[r]);
+        acc1[r] = mx4_fma_w4_x4(wa1, xa, acc1[r]);
+        acc1[r] = mx4_fma_w4_x4(wb1, xb, acc1[r]);
     }
 }
 
@@ -361,11 +376,10 @@ TESSERA_FN void mx4_k768_burst_run(
                     for (u32 step = 0u; step < 3u; step++) {
                         u32 bo0 = ((step << 3u) + lb) * 17u;
                         u32 wi0 = (bo0 + sub_off) >> 2u;
-                        mx4_k768_accum_col<MAX_NR>(mx4_ld_sm1(sm_p, wi0, sh), mx4_e8m0(s8[bo0]),
-                                                   x_sm, step, lane, acc0);
-                        mx4_k768_accum_col<MAX_NR>(mx4_ld_sm1(sm_p, wi0 + 102u, sh),
-                                                   mx4_e8m0(s8[bo0 + 408u]), x_sm, step, lane,
-                                                   acc1);
+                        mx4_k768_accum_pair<MAX_NR>(
+                            mx4_ld_sm1(sm_p, wi0, sh), mx4_e8m0(s8[bo0]),
+                            mx4_ld_sm1(sm_p, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]),
+                            x_sm, step, lane, acc0, acc1);
                     }
 #pragma unroll
                     for (u32 r = 0u; r < MAX_NR; r++) {
@@ -696,7 +710,9 @@ cuda_picked_mxfp4_group(const u32* __restrict__ ids, u32* __restrict__ meta, u32
 }
 #endif
 
-#if !defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 5
+#if (!defined(MX4_ONLY_KIND) || MX4_ONLY_KIND == 5) && \
+    !(defined(MX4_K768) && MX4_K768 == 1 && defined(MX4_K768_TC) && MX4_K768_TC == 1 && \
+      defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)
 // Expert-grouped BM=4 warp-cooperative MXFP4 picked matmul with EP OOB zero-fill.
 #if defined(MX4_K768) && MX4_K768 == 1
 extern "C" __global__ __launch_bounds__(MX4_GRP_THREADS, MX4_GRP_BLK) void
