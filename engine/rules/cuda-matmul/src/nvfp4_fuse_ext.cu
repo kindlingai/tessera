@@ -3,7 +3,9 @@
 #include <tessera/1/mma>
 #include "nvfp4_common.cuh"
 
+#ifndef NV4E_THREADS
 #define NV4E_THREADS 256
+#endif
 
 #ifndef NV4E_KIND
 #define NV4E_KIND 1
@@ -13,6 +15,9 @@
 #endif
 #ifndef NV4E_CACHE
 #define NV4E_CACHE 1
+#endif
+#ifndef NV4E_VEC8
+#define NV4E_VEC8 0
 #endif
 #ifndef NV4E_CLAMP_BITS
 #define NV4E_CLAMP_BITS 0u
@@ -39,6 +44,8 @@ using namespace tessera;
 namespace {
 
 constexpr u32 NV4W_MAX_STREAMS = 8u;
+constexpr u32 NV4E_NW = u32(NV4E_THREADS) >> 5u;
+constexpr u32 NV4E_NT = NV4E_VEC8 ? (NV4E_NW << 1u) : NV4E_NW;
 
 TESSERA_FN float nv4e_relu2_one(float v) {
 #if NV4E_CLAMP_BITS != 0u
@@ -82,6 +89,176 @@ TESSERA_FN float4 nv4w_scale4(float4 v, float inv, float4 g) {
     return make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
 }
 
+#if NV4E_VEC8
+struct Nv4eVec {
+    float4 lo;
+    float4 hi;
+};
+
+TESSERA_FN Nv4eVec nv4e_zero() {
+    float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return {z, z};
+}
+
+TESSERA_FN uint4 nv4_ld_cs_u4(const u8* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+TESSERA_FN void nv4_st_cs_f4(float* p, float4 v) {
+    asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w));
+}
+
+TESSERA_FN Nv4eVec nv4_u4_vec(uint4 r) {
+    return {nv4_u2_f4(make_uint2(r.x, r.y)), nv4_u2_f4(make_uint2(r.z, r.w))};
+}
+
+TESSERA_FN uint4 nv4_vec_bf16(Nv4eVec v) {
+    return make_uint4(
+        prim::to_bf16x2(v.lo.x, v.lo.y), prim::to_bf16x2(v.lo.z, v.lo.w),
+        prim::to_bf16x2(v.hi.x, v.hi.y), prim::to_bf16x2(v.hi.z, v.hi.w)
+    );
+}
+
+TESSERA_FN Nv4eVec nv4e_load_cs_dyn(const u8* base, u64 elem, bool bf) {
+    if (bf) return nv4_u4_vec(nv4_ld_cs_u4(base + elem * 2ull));
+    const float* p = reinterpret_cast<const float*>(base) + elem;
+    return {nv4_ld_cs_f4(p), nv4_ld_cs_f4(p + 4u)};
+}
+
+template <bool BF>
+TESSERA_FN Nv4eVec nv4e_load_cs(const u8* base, u64 elem) {
+    if constexpr (BF) return nv4_u4_vec(nv4_ld_cs_u4(base + elem * 2ull));
+    const float* p = reinterpret_cast<const float*>(base) + elem;
+    return {nv4_ld_cs_f4(p), nv4_ld_cs_f4(p + 4u)};
+}
+
+template <bool BF>
+TESSERA_FN Nv4eVec nv4e_load_w(const u8* base, u64 elem) {
+    if constexpr (BF) {
+        return nv4_u4_vec(__ldg(reinterpret_cast<const uint4*>(base + elem * 2ull)));
+    }
+    const float* p = reinterpret_cast<const float*>(base) + elem;
+    return {
+        __ldg(reinterpret_cast<const float4*>(p)),
+        __ldg(reinterpret_cast<const float4*>(p + 4u))
+    };
+}
+
+template <bool BF, bool CS>
+TESSERA_FN void nv4e_store(u8* base, u64 elem, Nv4eVec v) {
+    if constexpr (BF) {
+        uint4* p = reinterpret_cast<uint4*>(base + elem * 2ull);
+        uint4 pk = nv4_vec_bf16(v);
+        if constexpr (CS) nv4_st_cs_u4(p, pk);
+        else *p = pk;
+    } else {
+        float* p = reinterpret_cast<float*>(base) + elem;
+        if constexpr (CS) {
+            nv4_st_cs_f4(p, v.lo);
+            nv4_st_cs_f4(p + 4u, v.hi);
+        } else {
+            *reinterpret_cast<float4*>(p) = v.lo;
+            *reinterpret_cast<float4*>(p + 4u) = v.hi;
+        }
+    }
+}
+
+template <bool KEEP, bool CS>
+TESSERA_FN Nv4eVec nv4e_round_bf16(u8* base, u64 elem, Nv4eVec v) {
+    uint4 pk = nv4_vec_bf16(v);
+    if constexpr (KEEP) {
+        uint4* p = reinterpret_cast<uint4*>(base + elem * 2ull);
+        if constexpr (CS) nv4_st_cs_u4(p, pk);
+        else *p = pk;
+    } else {
+        (void)base; (void)elem;
+    }
+    return nv4_u4_vec(pk);
+}
+
+TESSERA_FN void nv4e_smem_store(u16* sm_bf, u32 col, Nv4eVec v) {
+    *reinterpret_cast<uint4*>(sm_bf + col) = nv4_vec_bf16(v);
+}
+
+TESSERA_FN Nv4eVec nv4e_smem_load(const u16* sm_bf, u32 col) {
+    return nv4_u4_vec(*reinterpret_cast<const uint4*>(sm_bf + col));
+}
+
+TESSERA_FN Nv4eVec nv4e_relu2(Nv4eVec v) { return {nv4e_relu2_4(v.lo), nv4e_relu2_4(v.hi)}; }
+TESSERA_FN Nv4eVec nv4e_fma(Nv4eVec a, float s, Nv4eVec b) {
+    return {nv4w_fma4(a.lo, s, b.lo), nv4w_fma4(a.hi, s, b.hi)};
+}
+TESSERA_FN float nv4e_sq(Nv4eVec v) { return nv4w_sq4(v.lo) + nv4w_sq4(v.hi); }
+TESSERA_FN Nv4eVec nv4e_scale(Nv4eVec v, float inv, Nv4eVec g) {
+    return {nv4w_scale4(v.lo, inv, g.lo), nv4w_scale4(v.hi, inv, g.hi)};
+}
+TESSERA_FN float nv4e_max(Nv4eVec v) {
+    float a = fmaxf(fmaxf(v.lo.x, v.lo.y), fmaxf(v.lo.z, v.lo.w));
+    float b = fmaxf(fmaxf(v.hi.x, v.hi.y), fmaxf(v.hi.z, v.hi.w));
+    return fmaxf(a, b);
+}
+TESSERA_FN float nv4e_amax(Nv4eVec v) {
+    float a = fmaxf(fmaxf(fabsf(v.lo.x), fabsf(v.lo.y)), fmaxf(fabsf(v.lo.z), fabsf(v.lo.w)));
+    float b = fmaxf(fmaxf(fabsf(v.hi.x), fabsf(v.hi.y)), fmaxf(fabsf(v.hi.z), fabsf(v.hi.w)));
+    return fmaxf(a, b);
+}
+#else
+using Nv4eVec = float4;
+
+TESSERA_FN Nv4eVec nv4e_zero() { return make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+TESSERA_FN Nv4eVec nv4e_load_cs_dyn(const u8* base, u64 elem, bool bf) {
+    return nv4_load4_dyn(base, elem, bf);
+}
+template <bool BF>
+TESSERA_FN Nv4eVec nv4e_load_w(const u8* base, u64 elem) { return nv4_load4_w<BF>(base, elem); }
+
+template <bool BF, bool CS>
+TESSERA_FN void nv4e_store(u8* base, u64 elem, Nv4eVec v) {
+    (void)CS;
+    nv4_store4_cs<BF>(base, elem, v);
+}
+
+template <bool KEEP, bool CS>
+TESSERA_FN Nv4eVec nv4e_round_bf16(u8* base, u64 elem, Nv4eVec v) {
+    (void)CS;
+    uint2 pk = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+    if constexpr (KEEP) {
+        u16* p = reinterpret_cast<u16*>(base) + elem;
+        if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
+            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(pk.x), "r"(pk.y) : "memory");
+        } else {
+            p[0] = static_cast<u16>(pk.x); p[1] = static_cast<u16>(pk.x >> 16u);
+            p[2] = static_cast<u16>(pk.y); p[3] = static_cast<u16>(pk.y >> 16u);
+        }
+    } else {
+        (void)base; (void)elem;
+    }
+    return nv4_u2_f4(pk);
+}
+
+TESSERA_FN void nv4e_smem_store(u16* sm_bf, u32 col, Nv4eVec v) {
+    *reinterpret_cast<uint2*>(sm_bf + col) =
+        make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+}
+
+TESSERA_FN Nv4eVec nv4e_smem_load(const u16* sm_bf, u32 col) {
+    return nv4_u2_f4(*reinterpret_cast<const uint2*>(sm_bf + col));
+}
+
+TESSERA_FN Nv4eVec nv4e_relu2(Nv4eVec v) { return nv4e_relu2_4(v); }
+TESSERA_FN Nv4eVec nv4e_fma(Nv4eVec a, float s, Nv4eVec b) { return nv4w_fma4(a, s, b); }
+TESSERA_FN float nv4e_sq(Nv4eVec v) { return nv4w_sq4(v); }
+TESSERA_FN Nv4eVec nv4e_scale(Nv4eVec v, float inv, Nv4eVec g) { return nv4w_scale4(v, inv, g); }
+TESSERA_FN float nv4e_max(Nv4eVec v) { return fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)); }
+TESSERA_FN float nv4e_amax(Nv4eVec v) {
+    return fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+}
+#endif
+
 struct Nv4wRow {
     const u8* streams;
     const u8* upd;
@@ -97,10 +274,145 @@ struct Nv4wRow {
     const float* rwb;
 };
 
+#if NV4E_VEC8
+#if NV4W_HAS_WRITE
+TESSERA_FN void nv4w_bf16_apply8(
+    Nv4eVec u, uint4 st_raw, u8* streams_out, u64 so, bool emit,
+    float ws, float rs, float ra, float rb, Nv4eVec& acc_a, Nv4eVec& acc_b
+) {
+    Nv4eVec st = nv4_u4_vec(st_raw);
+    Nv4eVec ns = {
+        make_float4(
+            fmaf(st.lo.x, rs, u.lo.x * ws), fmaf(st.lo.y, rs, u.lo.y * ws),
+            fmaf(st.lo.z, rs, u.lo.z * ws), fmaf(st.lo.w, rs, u.lo.w * ws)),
+        make_float4(
+            fmaf(st.hi.x, rs, u.hi.x * ws), fmaf(st.hi.y, rs, u.hi.y * ws),
+            fmaf(st.hi.z, rs, u.hi.z * ws), fmaf(st.hi.w, rs, u.hi.w * ws))
+    };
+    if (emit) {
+        uint4 pk = nv4_vec_bf16(ns);
+        nv4_st_cs_u4(reinterpret_cast<uint4*>(streams_out + so * 2ull), pk);
+        ns = nv4_u4_vec(pk);
+    }
+    acc_a = nv4e_fma(ns, ra, acc_a);
+#if NV4W_DUAL
+    acc_b = nv4e_fma(ns, rb, acc_b);
+#else
+    (void)rb;
+#endif
+}
+#endif
+
 template <bool SB, bool UB, bool SOB>
-TESSERA_FN void nv4w_eval_elem(const Nv4wRow& r, u32 col, float4& acc_a, float4& acc_b) {
-    acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+TESSERA_FN void nv4w_eval(const Nv4wRow& r, u32 col, Nv4eVec& acc_a, Nv4eVec& acc_b) {
+    acc_a = nv4e_zero();
+    acc_b = nv4e_zero();
+#if NV4W_HAS_WRITE
+    Nv4eVec u = nv4e_load_cs<UB>(r.upd, r.row_u + col);
+    if constexpr (SB) {
+        if (!r.emit || SOB) {
+            if (r.s_cnt == 3u) {
+                u64 o0 = r.row_s + col, o1 = o0 + u64(r.k), o2 = o0 + 2ull * u64(r.k);
+                uint4 s0 = nv4_ld_cs_u4(r.streams + o0 * 2ull);
+                uint4 s1 = nv4_ld_cs_u4(r.streams + o1 * 2ull);
+                uint4 s2 = nv4_ld_cs_u4(r.streams + o2 * 2ull);
+                nv4w_bf16_apply8(u, s0, r.streams_out, o0, r.emit, r.ww[0], r.ret[0],
+                    r.rwa[0], NV4W_DUAL ? r.rwb[0] : 0.0f, acc_a, acc_b);
+                nv4w_bf16_apply8(u, s1, r.streams_out, o1, r.emit, r.ww[1], r.ret[1],
+                    r.rwa[1], NV4W_DUAL ? r.rwb[1] : 0.0f, acc_a, acc_b);
+                nv4w_bf16_apply8(u, s2, r.streams_out, o2, r.emit, r.ww[2], r.ret[2],
+                    r.rwa[2], NV4W_DUAL ? r.rwb[2] : 0.0f, acc_a, acc_b);
+                return;
+            }
+            u64 so = r.row_s + col;
+#pragma unroll 1
+            for (u32 s = 0u; s < r.s_cnt; s++, so += u64(r.k)) {
+                uint4 st = nv4_ld_cs_u4(r.streams + so * 2ull);
+                nv4w_bf16_apply8(u, st, r.streams_out, so, r.emit, r.ww[s], r.ret[s],
+                    r.rwa[s], NV4W_DUAL ? r.rwb[s] : 0.0f, acc_a, acc_b);
+            }
+            return;
+        }
+    }
+    u64 so = r.row_s + col;
+#pragma unroll 1
+    for (u32 s = 0u; s < r.s_cnt; s++, so += u64(r.k)) {
+        Nv4eVec st = nv4e_load_cs<SB>(r.streams, so);
+        float ws = r.ww[s], rs = r.ret[s];
+        Nv4eVec ns = {
+            make_float4(
+                fmaf(st.lo.x, rs, u.lo.x * ws), fmaf(st.lo.y, rs, u.lo.y * ws),
+                fmaf(st.lo.z, rs, u.lo.z * ws), fmaf(st.lo.w, rs, u.lo.w * ws)),
+            make_float4(
+                fmaf(st.hi.x, rs, u.hi.x * ws), fmaf(st.hi.y, rs, u.hi.y * ws),
+                fmaf(st.hi.z, rs, u.hi.z * ws), fmaf(st.hi.w, rs, u.hi.w * ws))
+        };
+        if (r.emit) {
+            if constexpr (SOB) ns = nv4e_round_bf16<true, true>(r.streams_out, so, ns);
+            else nv4e_store<false, true>(r.streams_out, so, ns);
+        }
+        acc_a = nv4e_fma(ns, r.rwa[s], acc_a);
+#if NV4W_DUAL
+        acc_b = nv4e_fma(ns, r.rwb[s], acc_b);
+#endif
+    }
+#else
+    if constexpr (SB) {
+        if (r.s_cnt == 3u) {
+            u64 o0 = r.row_s + col, o1 = o0 + u64(r.k), o2 = o0 + 2ull * u64(r.k);
+            uint4 s0 = nv4_ld_cs_u4(r.streams + o0 * 2ull);
+            uint4 s1 = nv4_ld_cs_u4(r.streams + o1 * 2ull);
+            uint4 s2 = nv4_ld_cs_u4(r.streams + o2 * 2ull);
+            acc_a = nv4e_fma(nv4_u4_vec(s0), r.rwa[0], acc_a);
+            acc_a = nv4e_fma(nv4_u4_vec(s1), r.rwa[1], acc_a);
+            acc_a = nv4e_fma(nv4_u4_vec(s2), r.rwa[2], acc_a);
+            return;
+        }
+    }
+    u64 so = r.row_s + col;
+#pragma unroll 1
+    for (u32 s = 0u; s < r.s_cnt; s++, so += u64(r.k)) {
+        acc_a = nv4e_fma(nv4e_load_cs<SB>(r.streams, so), r.rwa[s], acc_a);
+    }
+#endif
+}
+
+template <bool SOB>
+TESSERA_FN void nv4w_mix_out(const Nv4wRow& r, u32 col, Nv4eVec& acc_a, Nv4eVec& acc_b) {
+    acc_a = nv4e_zero();
+    acc_b = nv4e_zero();
+    if constexpr (SOB) {
+        if (r.s_cnt == 3u) {
+            u64 o0 = r.row_s + col, o1 = o0 + u64(r.k), o2 = o0 + 2ull * u64(r.k);
+            Nv4eVec v0 = nv4_u4_vec(nv4_ld_cs_u4(r.streams_out + o0 * 2ull));
+            Nv4eVec v1 = nv4_u4_vec(nv4_ld_cs_u4(r.streams_out + o1 * 2ull));
+            Nv4eVec v2 = nv4_u4_vec(nv4_ld_cs_u4(r.streams_out + o2 * 2ull));
+            acc_a = nv4e_fma(v0, r.rwa[0], acc_a);
+            acc_a = nv4e_fma(v1, r.rwa[1], acc_a);
+            acc_a = nv4e_fma(v2, r.rwa[2], acc_a);
+#if NV4W_DUAL
+            acc_b = nv4e_fma(v0, r.rwb[0], acc_b);
+            acc_b = nv4e_fma(v1, r.rwb[1], acc_b);
+            acc_b = nv4e_fma(v2, r.rwb[2], acc_b);
+#endif
+            return;
+        }
+    }
+    u64 so = r.row_s + col;
+#pragma unroll 1
+    for (u32 s = 0u; s < r.s_cnt; s++, so += u64(r.k)) {
+        Nv4eVec st = nv4e_load_cs<SOB>(r.streams_out, so);
+        acc_a = nv4e_fma(st, r.rwa[s], acc_a);
+#if NV4W_DUAL
+        acc_b = nv4e_fma(st, r.rwb[s], acc_b);
+#endif
+    }
+}
+#else
+template <bool SB, bool UB, bool SOB>
+TESSERA_FN void nv4w_eval(const Nv4wRow& r, u32 col, Nv4eVec& acc_a, Nv4eVec& acc_b) {
+    acc_a = nv4e_zero();
+    acc_b = nv4e_zero();
 #if NV4W_HAS_WRITE
     float4 u = nv4_load4<UB>(r.upd, r.row_u + col);
 #pragma unroll 1
@@ -113,19 +425,8 @@ TESSERA_FN void nv4w_eval_elem(const Nv4wRow& r, u32 col, float4& acc_a, float4&
             fmaf(st.z, rs, u.z * ws), fmaf(st.w, rs, u.w * ws)
         );
         if (r.emit) {
-            if constexpr (SOB) {
-                uint2 pk = make_uint2(prim::to_bf16x2(ns.x, ns.y), prim::to_bf16x2(ns.z, ns.w));
-                u16* p = reinterpret_cast<u16*>(r.streams_out) + so;
-                if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
-                    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(pk.x), "r"(pk.y) : "memory");
-                } else {
-                    p[0] = static_cast<u16>(pk.x); p[1] = static_cast<u16>(pk.x >> 16u);
-                    p[2] = static_cast<u16>(pk.y); p[3] = static_cast<u16>(pk.y >> 16u);
-                }
-                ns = nv4_u2_f4(pk);
-            } else {
-                nv4_store4_cs<false>(r.streams_out, so, ns);
-            }
+            if constexpr (SOB) ns = nv4e_round_bf16<true, true>(r.streams_out, so, ns);
+            else nv4_store4_cs<false>(r.streams_out, so, ns);
         }
         acc_a = nv4w_fma4(ns, r.rwa[s], acc_a);
 #if NV4W_DUAL
@@ -142,9 +443,9 @@ TESSERA_FN void nv4w_eval_elem(const Nv4wRow& r, u32 col, float4& acc_a, float4&
 }
 
 template <bool SOB>
-TESSERA_FN void nv4w_mix_out(const Nv4wRow& r, u32 col, float4& acc_a, float4& acc_b) {
-    acc_a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    acc_b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+TESSERA_FN void nv4w_mix_out(const Nv4wRow& r, u32 col, Nv4eVec& acc_a, Nv4eVec& acc_b) {
+    acc_a = nv4e_zero();
+    acc_b = nv4e_zero();
 #pragma unroll 1
     for (u32 s = 0u; s < r.s_cnt; s++) {
         float4 st = nv4_load4<SOB>(r.streams_out, r.row_s + u64(s) * r.k + col);
@@ -154,8 +455,22 @@ TESSERA_FN void nv4w_mix_out(const Nv4wRow& r, u32 col, float4& acc_a, float4& a
 #endif
     }
 }
+#endif
 
 #if defined(__CUDA_ARCH_SPECIFIC__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+template <bool CS_OUT>
+TESSERA_FN void nv4e_emit_tile(
+    Nv4eVec v, float scale, float inv6s,
+    u32* out_u32, u64 c_off, u64 s_off, u32 lr, u32 lane, bool live
+) {
+#if NV4E_VEC8
+    nv4_emit_fp4_tile8<CS_OUT>(v.lo, v.hi, scale, inv6s, out_u32, c_off, s_off, lr, lane, live);
+#else
+    (void)CS_OUT; (void)live;
+    nv4_emit_fp4_tile(v, scale, inv6s, out_u32, c_off, s_off, lr, lane);
+#endif
+}
+
 struct Nv4RowCtx {
     u32 ns, row, tid, warp, lane, by0, lr;
     u32* out_u32;
@@ -177,7 +492,8 @@ struct Nv4RowCtx {
         by0 = row >> 7u;
         lr = row & 127u;
         if (row >= m) {
-            nv4_zero_fp4_row(out_u32, c_tiles, row_scales, dyn, by0, lr, ns, row, tid, warp, lane);
+            nv4_zero_fp4_row_nw<NV4E_NW>(
+                out_u32, c_tiles, row_scales, dyn, by0, lr, ns, row, tid, warp, lane);
             return false;
         }
         return true;
@@ -226,7 +542,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_re
 extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_relu2_dyn(
     const u8* x, u8* out, u32 m, u32 k, u32 flags
 ) {
-    __shared__ float sm[8];
+    __shared__ float sm[NV4E_NW];
 #if NV4E_CACHE == 2
     extern __shared__ u16 sm_bf[];
 #endif
@@ -240,40 +556,48 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_re
 
     u64 ro = u64(row) * k;
     bool x_bf = (flags & 1u) != 0u;
+    u32 half = NV4E_VEC8 ? (lane >> 4u) : 0u;
+    u32 sub = NV4E_VEC8 ? (lane & 15u) : lane;
+    constexpr u32 ESH = NV4E_VEC8 ? 3u : 2u;
+    u32 s_base = NV4E_VEC8 ? (warp << 1u) : warp;
+#if NV4E_CACHE != 1
+    u32 trips_rt = (ns + NV4E_NT - 1u) / NV4E_NT;
+#endif
     float lmx = 0.0f;
 #if NV4E_CACHE == 1
-    float4 vals[NV4E_TRIPS];
+    Nv4eVec vals[NV4E_TRIPS];
 #pragma unroll
     for (u32 t = 0u; t < u32(NV4E_TRIPS); t++) {
-        u32 s = warp + t * 8u;
-        u32 col = (s << 7u) + (lane << 2u);
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
+        Nv4eVec a = nv4e_zero();
         if (col < k) {
-            a = nv4e_relu2_4(nv4_load4_dyn(x, ro + col, x_bf));
-            lmx = fmaxf(lmx, fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)));
+            a = nv4e_relu2(nv4e_load_cs_dyn(x, ro + col, x_bf));
+            lmx = fmaxf(lmx, nv4e_max(a));
         }
         vals[t] = a;
     }
 #elif NV4E_CACHE == 2
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
         if (col < k) {
-            float4 a = nv4e_relu2_4(nv4_load4_dyn(x, ro + col, x_bf));
-            lmx = fmaxf(lmx, fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)));
-            *reinterpret_cast<uint2*>(sm_bf + col) =
-                make_uint2(prim::to_bf16x2(a.x, a.y), prim::to_bf16x2(a.z, a.w));
+            Nv4eVec a = nv4e_relu2(nv4e_load_cs_dyn(x, ro + col, x_bf));
+            lmx = fmaxf(lmx, nv4e_max(a));
+            nv4e_smem_store(sm_bf, col, a);
         }
     }
 #else
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
         if (col < k) {
-            float4 a = nv4e_relu2_4(nv4_load4_dyn(x, ro + col, x_bf));
-            lmx = fmaxf(lmx, fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)));
+            Nv4eVec a = nv4e_relu2(nv4e_load_cs_dyn(x, ro + col, x_bf));
+            lmx = fmaxf(lmx, nv4e_max(a));
         }
     }
 #endif
-    float row_mx = nv4_block_max8(lmx, sm, warp, lane);
+    float row_mx = nv4_block_max_nw<NV4E_NW>(lmx, sm, warp, lane);
     float row_sc = (row_mx > 1e-26f) ? (row_mx * (1.0f / (6.0f * 448.0f))) : 0.0f;
     if (tid == 0u) row_scales[row] = row_sc;
     float inv6s = (row_sc > 0.0f) ? ((1.0f / 6.0f) / row_sc) : 0.0f;
@@ -281,29 +605,33 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_re
 #if NV4E_CACHE == 1
 #pragma unroll
     for (u32 t = 0u; t < u32(NV4E_TRIPS); t++) {
-        u32 s = warp + t * 8u;
-        if (s >= ns) continue;
+        u32 s_warp = s_base + t * NV4E_NT;
+        if (s_warp >= ns) continue;
+        u32 s = s_warp + half;
         u64 tile = u64(by0) * ns + s;
-        nv4_emit_fp4_tile(
+        nv4e_emit_tile<false>(
             vals[t], row_sc, inv6s, out_u32,
-            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane
+            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane, s < ns
         );
     }
 #else
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s_warp = s_base + t * NV4E_NT;
+        if (s_warp >= ns) break;
+        u32 s = s_warp + half;
+        u32 col = (s << 7u) + (sub << ESH);
+        Nv4eVec a = nv4e_zero();
         if (col < k) {
 #if NV4E_CACHE == 2
-            a = nv4_u2_f4(*reinterpret_cast<const uint2*>(sm_bf + col));
+            a = nv4e_smem_load(sm_bf, col);
 #else
-            a = nv4e_relu2_4(nv4_load4_dyn(x, ro + col, x_bf));
+            a = nv4e_relu2(nv4e_load_cs_dyn(x, ro + col, x_bf));
 #endif
         }
         u64 tile = u64(by0) * ns + s;
-        nv4_emit_fp4_tile(
+        nv4e_emit_tile<true>(
             a, row_sc, inv6s, out_u32,
-            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane
+            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane, s < ns
         );
     }
 #endif
@@ -387,12 +715,12 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
     __shared__ float rwb[NV4W_MAX_STREAMS];
     __shared__ float ww[NV4W_MAX_STREAMS];
     __shared__ float ret[NV4W_MAX_STREAMS];
-    __shared__ float sm1[8];
+    __shared__ float sm1[NV4E_NW];
 #if NV4W_DUAL
-    __shared__ float sm2[8];
+    __shared__ float sm2[NV4E_NW];
 #endif
 #if NV4E_KIND == 5
-    __shared__ float sm3[8];
+    __shared__ float sm3[NV4E_NW];
 #endif
 
     Nv4RowCtx ctx;
@@ -414,6 +742,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
     constexpr bool OB_P = ((NV4W_BF_MASK >> (NV4W_DUAL ? 8u : (NV4W_HAS_WRITE ? 6u : 3u))) & 1u) != 0u;
     constexpr bool OB_A = NV4W_DUAL && ((NV4W_BF_MASK >> 9u) & 1u) != 0u;
     constexpr bool SOB = NV4W_HAS_WRITE && ((NV4W_BF_MASK >> (NV4W_DUAL ? 10u : 7u)) & 1u) != 0u;
+    constexpr bool CS_OUT = (NV4E_CACHE != 1);
     bool emit = NV4W_HAS_WRITE && (emit_out != 0u);
 
     if (tid < s_cnt) {
@@ -434,26 +763,33 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
 #if NV4E_CACHE != 1
     Nv4wRow rw_no = {streams, upd, streams_out, row_u, row_s, k, s_cnt, false, ww, ret, rwa, rwb};
 #endif
+    u32 half = NV4E_VEC8 ? (lane >> 4u) : 0u;
+    u32 sub = NV4E_VEC8 ? (lane & 15u) : lane;
+    constexpr u32 ESH = NV4E_VEC8 ? 3u : 2u;
+    u32 s_base = NV4E_VEC8 ? (warp << 1u) : warp;
+#if NV4E_CACHE != 1
+    u32 trips_rt = (ns + NV4E_NT - 1u) / NV4E_NT;
+#endif
+
     float ssa = 0.0f;
 #if NV4W_DUAL
     float ssb = 0.0f;
 #endif
 #if NV4E_CACHE == 1
-    float4 va[NV4E_TRIPS];
+    Nv4eVec va[NV4E_TRIPS];
 #if NV4W_DUAL
-    float4 vb[NV4E_TRIPS];
+    Nv4eVec vb[NV4E_TRIPS];
 #endif
 #pragma unroll
     for (u32 t = 0u; t < u32(NV4E_TRIPS); t++) {
-        u32 s = warp + t * 8u;
-        u32 col = (s << 7u) + (lane << 2u);
-        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
+        Nv4eVec a = nv4e_zero(), b = nv4e_zero();
         if (col < k) {
-            nv4w_eval_elem<SB, UB, SOB>(rw, col, a, b);
-            ssa += nv4w_sq4(a);
+            nv4w_eval<SB, UB, SOB>(rw, col, a, b);
+            ssa += nv4e_sq(a);
 #if NV4W_DUAL
-            ssb += nv4w_sq4(b);
+            ssb += nv4e_sq(b);
 #endif
         }
         va[t] = a;
@@ -462,42 +798,36 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
 #endif
     }
 #else
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
         if (col < k) {
-            float4 a, b;
-            nv4w_eval_elem<SB, UB, SOB>(rw, col, a, b);
-            ssa += nv4w_sq4(a);
+            Nv4eVec a, b;
+            nv4w_eval<SB, UB, SOB>(rw, col, a, b);
+            ssa += nv4e_sq(a);
 #if NV4W_DUAL
-            ssb += nv4w_sq4(b);
+            ssb += nv4e_sq(b);
 #endif
         }
     }
 #endif
-    float inv_a = rsqrtf(nv4_block_sum8(ssa, sm1, warp, lane) / static_cast<float>(k) + eps_a);
-    float inv_b = 0.0f;
 #if NV4W_DUAL
-    inv_b = rsqrtf(nv4_block_sum8(ssb, sm2, warp, lane) / static_cast<float>(k) + eps_b);
+    float2 sums = nv4_block_sum2_nw<NV4E_NW>(ssa, ssb, sm1, sm2, warp, lane);
+    float inv_a = rsqrtf(sums.x / static_cast<float>(k) + eps_a);
+    float inv_b = rsqrtf(sums.y / static_cast<float>(k) + eps_b);
+#else
+    float inv_a = rsqrtf(nv4_block_sum_nw<NV4E_NW>(ssa, sm1, warp, lane) / static_cast<float>(k) + eps_a);
+    float inv_b = 0.0f;
 #endif
 
-    auto finish_primary = [&](u32 col, float4 raw_p) -> float4 {
-        float4 gp = nv4_load4_w<(NV4W_DUAL ? GBB_B : GBA_B)>(NV4W_DUAL ? gain_b : gain_a, col);
-        float4 y = nv4w_scale4(raw_p, NV4W_DUAL ? inv_b : inv_a, gp);
+    auto finish_primary = [&](u32 col, Nv4eVec raw_p) -> Nv4eVec {
+        Nv4eVec gp = nv4e_load_w<(NV4W_DUAL ? GBB_B : GBA_B)>(NV4W_DUAL ? gain_b : gain_a, col);
+        Nv4eVec y = nv4e_scale(raw_p, NV4W_DUAL ? inv_b : inv_a, gp);
         if constexpr (OB_P) {
-            uint2 pk = make_uint2(prim::to_bf16x2(y.x, y.y), prim::to_bf16x2(y.z, y.w));
-#if NV4W_KEEP_NORM
-            u16* p = reinterpret_cast<u16*>(out_norm) + row_u + col;
-            if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
-                asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(pk.x), "r"(pk.y) : "memory");
-            } else {
-                p[0] = static_cast<u16>(pk.x); p[1] = static_cast<u16>(pk.x >> 16u);
-                p[2] = static_cast<u16>(pk.y); p[3] = static_cast<u16>(pk.y >> 16u);
-            }
-#endif
-            return nv4_u2_f4(pk);
+            return nv4e_round_bf16<(NV4W_KEEP_NORM != 0), CS_OUT>(out_norm, row_u + col, y);
         } else {
 #if NV4W_KEEP_NORM
-            nv4_store4_cs<false>(out_norm, row_u + col, y);
+            nv4e_store<false, CS_OUT>(out_norm, row_u + col, y);
 #endif
             return y;
         }
@@ -510,40 +840,41 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
 #if NV4E_CACHE == 1
 #pragma unroll
     for (u32 t = 0u; t < u32(NV4E_TRIPS); t++) {
-        u32 s = warp + t * 8u;
-        u32 col = (s << 7u) + (lane << 2u);
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
         if (col < k) {
 #if NV4W_DUAL
-            float4 ga = nv4_load4_w<GBA_B>(gain_a, col);
-            nv4_store4_cs<OB_A>(out_a, row_u + col, nv4w_scale4(va[t], inv_a, ga));
-            float4 y = finish_primary(col, vb[t]);
+            Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
+            nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
+            Nv4eVec y = finish_primary(col, vb[t]);
             vb[t] = y;
 #else
-            float4 y = finish_primary(col, va[t]);
+            Nv4eVec y = finish_primary(col, va[t]);
             va[t] = y;
 #endif
-            lmx = fmaxf(lmx, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+            lmx = fmaxf(lmx, nv4e_amax(y));
         }
     }
 #else
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s = s_base + half + t * NV4E_NT;
+        u32 col = (s << 7u) + (sub << ESH);
         if (col < k) {
-            float4 a, b;
+            Nv4eVec a, b;
             if (emit) nv4w_mix_out<SOB>(rw, col, a, b);
-            else nv4w_eval_elem<SB, UB, SOB>(rw_no, col, a, b);
+            else nv4w_eval<SB, UB, SOB>(rw_no, col, a, b);
 #if NV4W_DUAL
-            float4 ga = nv4_load4_w<GBA_B>(gain_a, col);
-            nv4_store4_cs<OB_A>(out_a, row_u + col, nv4w_scale4(a, inv_a, ga));
-            float4 y = finish_primary(col, b);
+            Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
+            nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
+            Nv4eVec y = finish_primary(col, b);
 #else
-            float4 y = finish_primary(col, a);
+            Nv4eVec y = finish_primary(col, a);
 #endif
-            lmx = fmaxf(lmx, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+            lmx = fmaxf(lmx, nv4e_amax(y));
         }
     }
 #endif
-    float row_mx = nv4_block_max8(lmx, sm3, warp, lane);
+    float row_mx = nv4_block_max_nw<NV4E_NW>(lmx, sm3, warp, lane);
     row_sc = (row_mx > 1e-26f) ? (row_mx * (1.0f / (6.0f * 448.0f))) : 0.0f;
     if (tid == 0u) row_scales[row] = row_sc;
     inv6s = (row_sc > 0.0f) ? ((1.0f / 6.0f) / row_sc) : 0.0f;
@@ -552,10 +883,11 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
 #if NV4E_CACHE == 1
 #pragma unroll
     for (u32 t = 0u; t < u32(NV4E_TRIPS); t++) {
-        u32 s = warp + t * 8u;
-        if (s >= ns) continue;
-        u32 col = (s << 7u) + (lane << 2u);
-        float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        u32 s_warp = s_base + t * NV4E_NT;
+        if (s_warp >= ns) continue;
+        u32 s = s_warp + half;
+        u32 col = (s << 7u) + (sub << ESH);
+        Nv4eVec y = nv4e_zero();
         if (col < k) {
             if constexpr (DYN) {
 #if NV4W_DUAL
@@ -565,8 +897,8 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
 #endif
             } else {
 #if NV4W_DUAL
-                float4 ga = nv4_load4_w<GBA_B>(gain_a, col);
-                nv4_store4_cs<OB_A>(out_a, row_u + col, nv4w_scale4(va[t], inv_a, ga));
+                Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
+                nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
                 y = finish_primary(col, vb[t]);
 #else
                 y = finish_primary(col, va[t]);
@@ -574,30 +906,31 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
             }
         }
         u64 tile = u64(by0) * ns + s;
-        nv4_emit_fp4_tile(
+        nv4e_emit_tile<CS_OUT>(
             y, row_sc, inv6s, out_u32,
-            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane
+            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane, s < ns
         );
     }
 #else
-    for (u32 s = warp; s < ns; s += 8u) {
-        u32 col = (s << 7u) + (lane << 2u);
-        float4 y = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (u32 t = 0u; t < trips_rt; t++) {
+        u32 s_warp = s_base + t * NV4E_NT;
+        if (s_warp >= ns) break;
+        u32 s = s_warp + half;
+        u32 col = (s << 7u) + (sub << ESH);
+        Nv4eVec y = nv4e_zero();
         if (col < k) {
-            float4 a, b;
+            Nv4eVec a, b;
             if (emit) nv4w_mix_out<SOB>(rw, col, a, b);
-            else nv4w_eval_elem<SB, UB, SOB>(rw_no, col, a, b);
+            else nv4w_eval<SB, UB, SOB>(rw_no, col, a, b);
             if constexpr (DYN) {
-                float4 gp = nv4_load4_w<(NV4W_DUAL ? GBB_B : GBA_B)>(NV4W_DUAL ? gain_b : gain_a, col);
-                y = nv4w_scale4(NV4W_DUAL ? b : a, NV4W_DUAL ? inv_b : inv_a, gp);
-                if constexpr (OB_P) {
-                    uint2 pk = make_uint2(prim::to_bf16x2(y.x, y.y), prim::to_bf16x2(y.z, y.w));
-                    y = nv4_u2_f4(pk);
-                }
+                Nv4eVec gp = nv4e_load_w<(NV4W_DUAL ? GBB_B : GBA_B)>(
+                    NV4W_DUAL ? gain_b : gain_a, col);
+                y = nv4e_scale(NV4W_DUAL ? b : a, NV4W_DUAL ? inv_b : inv_a, gp);
+                if constexpr (OB_P) y = nv4e_round_bf16<false, CS_OUT>(out_norm, row_u + col, y);
             } else {
 #if NV4W_DUAL
-                float4 ga = nv4_load4_w<GBA_B>(gain_a, col);
-                nv4_store4_cs<OB_A>(out_a, row_u + col, nv4w_scale4(a, inv_a, ga));
+                Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
+                nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
                 y = finish_primary(col, b);
 #else
                 y = finish_primary(col, a);
@@ -605,9 +938,9 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
             }
         }
         u64 tile = u64(by0) * ns + s;
-        nv4_emit_fp4_tile(
+        nv4e_emit_tile<CS_OUT>(
             y, row_sc, inv6s, out_u32,
-            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane
+            tile * 2048ull + lr * 16u, c_tiles + tile * 256ull + lr * 2u, lr, lane, s < ns
         );
     }
 #endif

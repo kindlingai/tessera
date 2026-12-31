@@ -124,6 +124,17 @@ TESSERA_FN void nv4c_tap2(
     }
 }
 
+TESSERA_FN void nv4c_tap2_bf16_reg(
+    uint4 q, u32 pk0, u32 pk1, u32 pk2, u32 pk3, float& s0, float& s1
+) {
+    float h0_0 = __uint_as_float(pk0 << 16u), h0_1 = __uint_as_float(pk0 & 0xFFFF0000u);
+    float h1_0 = __uint_as_float(pk1 << 16u), h1_1 = __uint_as_float(pk1 & 0xFFFF0000u);
+    float h2_0 = __uint_as_float(pk2 << 16u), h2_1 = __uint_as_float(pk2 & 0xFFFF0000u);
+    float c_0  = __uint_as_float(pk3 << 16u), c_1  = __uint_as_float(pk3 & 0xFFFF0000u);
+    s0 = prim::dot4_bf16_u2(q.x, q.y, h0_0, h1_0, h2_0, c_0);
+    s1 = prim::dot4_bf16_u2(q.z, q.w, h0_1, h1_1, h2_1, c_1);
+}
+
 template <bool W_BF16>
 struct Nv4cTap4 {
     uint2 bf[4];
@@ -256,21 +267,19 @@ TESSERA_FN bool nv4c_tile_contig_warp(
 }
 
 TESSERA_FN void nv4c_epi_raw_fallback(
-    const float (&acc)[8][4][4], u32 (&sm_epi)[8][8][16], u8* yt,
+    const float (&acc)[8][4][4], u8* yt,
     u64 r0, u64 n0, u32 m, u32 n, u32 m_base, u32 n_base,
     float w_head, float static_head, bool dyn_sc, const float* row_scales,
-    u32 warp, u32 lane, u32 r, u32 q
+    u32 r, u32 q
 ) {
 #if NV4C_Y_BF16
     if ((reinterpret_cast<u64>(yt) & 15ull) == 0ull) {
-        nv4_epi_bf16_vec<8u, 16u, false, 2u, false>(
-            acc, reinterpret_cast<u16*>(yt), sm_epi[warp], r0 + m_base, n0 + n_base,
-            m, n, w_head, static_head, dyn_sc, row_scales, r, q, lane
+        nv4_epi_bf16_shfl<8u, false, 2u>(
+            acc, reinterpret_cast<u16*>(yt), r0 + m_base, n0 + n_base,
+            m, n, w_head, static_head, dyn_sc, row_scales, r, q
         );
         return;
     }
-#else
-    (void)sm_epi; (void)warp; (void)lane;
 #endif
 #pragma unroll
     for (u32 j = 0u; j < 8u; j++) {
@@ -291,8 +300,8 @@ TESSERA_FN void nv4c_epi_raw_fallback(
 }
 
 TESSERA_FN void nv4c_conv_epilogue(
-    const float (&acc)[8][4][4], u32 (&sm_epi)[8][8][16], u8* yt, u16* halo_u16,
-    const u8* conv_w, u32 m, u32 n, u64 r0, u64 n0, u32 by, u32 f_cnt,
+    const float (&acc)[8][4][4], u32 (&sm_h)[3][64], uint4 (&sm_cw)[64], float (&sm_ss)[2][8][8],
+    u8* yt, u16* halo_u16, const u8* conv_w, u32 m, u32 n, u64 r0, u64 n0, u32 by, u32 f_cnt,
     float w_head, float static_head, bool dyn_sc, const float* row_scales,
     u32 io, float eps, float conv_scale, u32 warp, u32 lane, u32 r, u32 q
 ) {
@@ -303,9 +312,19 @@ TESSERA_FN void nv4c_conv_epilogue(
     u32 nr = min(256u, m - static_cast<u32>(r0));
     u32 h_cnt = min(4u, nr);
     u32 h_start = nr - h_cnt;
-    u32 (*sm_h)[64] = reinterpret_cast<u32 (*)[64]>(&sm_epi[0][0][0]);
 
-    // Hand off top-half rows 125..127 to bottom warps.
+    // Stage tile BF16 conv weights into SMEM.
+#if NV4C_W_BF16
+    u32 ctid = (warp << 5u) | lane;
+    if (ctid < 64u) {
+        u64 col = n0 + (u64(ctid) << 1u);
+        sm_cw[ctid] = __ldg(reinterpret_cast<const uint4*>(conv_w + (col << 3u)));
+    }
+#else
+    (void)sm_cw;
+#endif
+
+    // Hand off rows 125..127 via double-buffered sm_h.
     if (warp_m == 0u && r >= 5u) {
         u64 gr_h = r0 + 120u + r;
         float hh = dyn_sc ? (w_head * ((gr_h < m) ? __ldg(row_scales + gr_h) : 0.0f)) : static_head;
@@ -324,199 +343,217 @@ TESSERA_FN void nv4c_conv_epilogue(
             prev_pk[nt_i] = sm_h[r - 5u][warp_n * 16u + nt_i * 4u + q];
         }
     }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
 
 #if NV4C_Y_BF16
     bool bf16_aln = (reinterpret_cast<u64>(yt) & 15ull) == 0ull;
-    u32 er = lane >> 2u;
-    u32 ec = lane & 3u;
 #endif
 #if NV4C_RMS_DIM == 0
-    (void)eps; (void)conv_scale;
+    (void)eps; (void)conv_scale; (void)sm_ss;
+#elif NV4C_RMS_DIM < 64
+    (void)sm_ss;
 #endif
 
-#pragma unroll
-    for (u32 mi = 0u; mi < 8u; mi++) {
-#pragma unroll
-        for (u32 sub = 0u; sub < 2u; sub++) {
-            u32 row_base = m_base + mi * 16u + sub * 8u;
-            u32 local_r = row_base + r;
-            u64 gr = r0 + local_r;
-            float h = dyn_sc ? (w_head * ((gr < m) ? __ldg(row_scales + gr) : 0.0f)) : static_head;
-            u32 cur_pk[4];
+#pragma unroll 1
+    for (u32 step = 0u; step < 16u; step++) {
+        u32 row_base = m_base + (step << 3u);
+        u32 local_r = row_base + r;
+        u64 gr = r0 + local_r;
+        float h = dyn_sc ? (w_head * ((gr < m) ? __ldg(row_scales + gr) : 0.0f)) : static_head;
+        u32 cur_pk[4];
+#define NV4C_PACK_STEP(MI_IDX, LO, HI) \
+    do { \
+        cur_pk[0] = prim::to_bf16x2(acc[MI_IDX][0][LO] * h, acc[MI_IDX][0][HI] * h); \
+        cur_pk[1] = prim::to_bf16x2(acc[MI_IDX][1][LO] * h, acc[MI_IDX][1][HI] * h); \
+        cur_pk[2] = prim::to_bf16x2(acc[MI_IDX][2][LO] * h, acc[MI_IDX][2][HI] * h); \
+        cur_pk[3] = prim::to_bf16x2(acc[MI_IDX][3][LO] * h, acc[MI_IDX][3][HI] * h); \
+    } while (0)
+        switch (step) {
+            case 0u:  NV4C_PACK_STEP(0, 0, 1); break;
+            case 1u:  NV4C_PACK_STEP(0, 2, 3); break;
+            case 2u:  NV4C_PACK_STEP(1, 0, 1); break;
+            case 3u:  NV4C_PACK_STEP(1, 2, 3); break;
+            case 4u:  NV4C_PACK_STEP(2, 0, 1); break;
+            case 5u:  NV4C_PACK_STEP(2, 2, 3); break;
+            case 6u:  NV4C_PACK_STEP(3, 0, 1); break;
+            case 7u:  NV4C_PACK_STEP(3, 2, 3); break;
+            case 8u:  NV4C_PACK_STEP(4, 0, 1); break;
+            case 9u:  NV4C_PACK_STEP(4, 2, 3); break;
+            case 10u: NV4C_PACK_STEP(5, 0, 1); break;
+            case 11u: NV4C_PACK_STEP(5, 2, 3); break;
+            case 12u: NV4C_PACK_STEP(6, 0, 1); break;
+            case 13u: NV4C_PACK_STEP(6, 2, 3); break;
+            case 14u: NV4C_PACK_STEP(7, 0, 1); break;
+            default:  NV4C_PACK_STEP(7, 2, 3); break;
+        }
+#undef NV4C_PACK_STEP
+
+        // Boundary raw rows for Phase 1 fixup.
+        if (step == 0u && warp_m == 0u && r < f_cnt) {
 #pragma unroll
             for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                float v0 = (sub == 0u) ? acc[mi][nt_i][0] : acc[mi][nt_i][2];
-                float v1 = (sub == 0u) ? acc[mi][nt_i][1] : acc[mi][nt_i][3];
-                cur_pk[nt_i] = prim::to_bf16x2(v0 * h, v1 * h);
-            }
-
-            // Boundary raw rows for Phase 1 fixup.
-            if (mi == 0u && sub == 0u && warp_m == 0u && r < f_cnt) {
-#pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    u64 col = n0 + n_base + nt_i * 8u + q * 2u;
-                    nv4c_store_raw_pair(yt, gr * n + col, cur_pk[nt_i]);
-                }
-            }
-            if (local_r >= h_start && local_r < nr) {
-                u64 h_off = (u64(by) * 4ull + (local_r - h_start)) * n + n0 + n_base + q * 2u;
-#pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    *reinterpret_cast<u32*>(halo_u16 + h_off + nt_i * 8u) = cur_pk[nt_i];
-                }
-            }
-
-            float y_lo[4], y_hi[4];
-#pragma unroll
-            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                u32 cur_v = cur_pk[nt_i];
-                u32 prv_v = prev_pk[nt_i];
-                u32 cur_m1 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 4u) & 31u);
-                u32 prv_m1 = __shfl_sync(0xFFFFFFFFu, prv_v, (7u << 2u) | q);
-                u32 c_m1 = (r >= 1u) ? cur_m1 : prv_m1;
-
-                u32 cur_m2 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 8u) & 31u);
-                u32 prv_m2 = __shfl_sync(0xFFFFFFFFu, prv_v, (((6u + r) & 7u) << 2u) | q);
-                u32 c_m2 = (r >= 2u) ? cur_m2 : prv_m2;
-
-                u32 cur_m3 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 12u) & 31u);
-                u32 prv_m3 = __shfl_sync(0xFFFFFFFFu, prv_v, (((5u + r) & 7u) << 2u) | q);
-                u32 c_m3 = (r >= 3u) ? cur_m3 : prv_m3;
-
-                prev_pk[nt_i] = cur_v;
-
                 u64 col = n0 + n_base + nt_i * 8u + q * 2u;
-                float s0, s1;
-                nv4c_tap2<NV4C_W_BF16 != 0>(conv_w, col, c_m3, c_m2, c_m1, cur_v, s0, s1);
-                if ((io & 8u) != 0u) {
-                    u32 rpk = prim::to_bf16x2(s0, s1);
-                    s0 = __uint_as_float(rpk << 16u);
-                    s1 = __uint_as_float(rpk & 0xFFFF0000u);
-                }
-                y_lo[nt_i] = nv4c_silu(s0);
-                y_hi[nt_i] = nv4c_silu(s1);
+                nv4c_store_raw_pair(yt, gr * n + col, cur_pk[nt_i]);
             }
+        }
+        if (local_r >= h_start && local_r < nr) {
+            u64 h_off = (u64(by) * 4ull + (local_r - h_start)) * n + n0 + n_base + q * 2u;
+#pragma unroll
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+                *reinterpret_cast<u32*>(halo_u16 + h_off + nt_i * 8u) = cur_pk[nt_i];
+            }
+        }
+
+        float y_lo[4], y_hi[4];
+#pragma unroll
+        for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+            u32 cur_v = cur_pk[nt_i];
+            u32 prv_v = prev_pk[nt_i];
+            u32 cur_m1 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 4u) & 31u);
+            u32 prv_m1 = __shfl_sync(0xFFFFFFFFu, prv_v, (7u << 2u) | q);
+            u32 c_m1 = (r >= 1u) ? cur_m1 : prv_m1;
+
+            u32 cur_m2 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 8u) & 31u);
+            u32 prv_m2 = __shfl_sync(0xFFFFFFFFu, prv_v, (((6u + r) & 7u) << 2u) | q);
+            u32 c_m2 = (r >= 2u) ? cur_m2 : prv_m2;
+
+            u32 cur_m3 = __shfl_sync(0xFFFFFFFFu, cur_v, (lane - 12u) & 31u);
+            u32 prv_m3 = __shfl_sync(0xFFFFFFFFu, prv_v, (((5u + r) & 7u) << 2u) | q);
+            u32 c_m3 = (r >= 3u) ? cur_m3 : prv_m3;
+
+            prev_pk[nt_i] = cur_v;
+
+            float s0, s1;
+#if NV4C_W_BF16
+            nv4c_tap2_bf16_reg(sm_cw[warp_n * 16u + nt_i * 4u + q], c_m3, c_m2, c_m1, cur_v, s0, s1);
+#else
+            u64 col = n0 + n_base + nt_i * 8u + q * 2u;
+            nv4c_tap2<false>(conv_w, col, c_m3, c_m2, c_m1, cur_v, s0, s1);
+#endif
+            if ((io & 8u) != 0u) {
+                u32 rpk = prim::to_bf16x2(s0, s1);
+                s0 = __uint_as_float(rpk << 16u);
+                s1 = __uint_as_float(rpk & 0xFFFF0000u);
+            }
+            y_lo[nt_i] = nv4c_silu(s0);
+            y_hi[nt_i] = nv4c_silu(s1);
+        }
 
 #if NV4C_RMS_DIM != 0
-            if ((io & 16u) != 0u) {
+        if ((io & 16u) != 0u) {
 #pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    u32 rpk = prim::to_bf16x2(y_lo[nt_i], y_hi[nt_i]);
-                    y_lo[nt_i] = __uint_as_float(rpk << 16u);
-                    y_hi[nt_i] = __uint_as_float(rpk & 0xFFFF0000u);
-                }
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+                u32 rpk = prim::to_bf16x2(y_lo[nt_i], y_hi[nt_i]);
+                y_lo[nt_i] = __uint_as_float(rpk << 16u);
+                y_hi[nt_i] = __uint_as_float(rpk & 0xFFFF0000u);
             }
-            auto apply_rms = [&](u32 nt_i, float inv) {
-                float a = __fmul_rn(y_lo[nt_i], inv);
-                float b = __fmul_rn(y_hi[nt_i], inv);
-                if ((io & 32u) != 0u) {
-                    u32 rpk = prim::to_bf16x2(a, b);
-                    a = __uint_as_float(rpk << 16u);
-                    b = __uint_as_float(rpk & 0xFFFF0000u);
-                }
-                if (conv_scale != 1.0f) {
-                    a = __fmul_rn(a, conv_scale);
-                    b = __fmul_rn(b, conv_scale);
-                }
-                y_lo[nt_i] = a;
-                y_hi[nt_i] = b;
-            };
-            if constexpr (NV4C_RMS_DIM == 4) {
+        }
+        auto apply_rms = [&](u32 nt_i, float inv) {
+            float a = __fmul_rn(y_lo[nt_i], inv);
+            float b = __fmul_rn(y_hi[nt_i], inv);
+            if ((io & 32u) != 0u) {
+                u32 rpk = prim::to_bf16x2(a, b);
+                a = __uint_as_float(rpk << 16u);
+                b = __uint_as_float(rpk & 0xFFFF0000u);
+            }
+            if (conv_scale != 1.0f) {
+                a = __fmul_rn(a, conv_scale);
+                b = __fmul_rn(b, conv_scale);
+            }
+            y_lo[nt_i] = a;
+            y_hi[nt_i] = b;
+        };
+        if constexpr (NV4C_RMS_DIM == 4) {
 #pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    float ss = fmaf(y_lo[nt_i], y_lo[nt_i], y_hi[nt_i] * y_hi[nt_i]);
-                    ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
-                    apply_rms(nt_i, nv4c_rsqrt(ss * 0.25f + eps));
-                }
-            } else if constexpr (NV4C_RMS_DIM == 8) {
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+                float ss = fmaf(y_lo[nt_i], y_lo[nt_i], y_hi[nt_i] * y_hi[nt_i]);
+                ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
+                apply_rms(nt_i, nv4c_rsqrt(ss * 0.25f + eps));
+            }
+        } else if constexpr (NV4C_RMS_DIM == 8) {
 #pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    float ss = fmaf(y_lo[nt_i], y_lo[nt_i], y_hi[nt_i] * y_hi[nt_i]);
-                    ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
-                    ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 2);
-                    apply_rms(nt_i, nv4c_rsqrt(ss * 0.125f + eps));
-                }
-            } else if constexpr (NV4C_RMS_DIM == 16) {
-                float ss0 = fmaf(
-                    y_lo[0], y_lo[0],
-                    fmaf(y_hi[0], y_hi[0], fmaf(y_lo[1], y_lo[1], y_hi[1] * y_hi[1]))
-                );
-                ss0 += __shfl_xor_sync(0xFFFFFFFFu, ss0, 1);
-                ss0 += __shfl_xor_sync(0xFFFFFFFFu, ss0, 2);
-                float inv0 = nv4c_rsqrt(ss0 * 0.0625f + eps);
-                apply_rms(0u, inv0);
-                apply_rms(1u, inv0);
-                float ss1 = fmaf(
-                    y_lo[2], y_lo[2],
-                    fmaf(y_hi[2], y_hi[2], fmaf(y_lo[3], y_lo[3], y_hi[3] * y_hi[3]))
-                );
-                ss1 += __shfl_xor_sync(0xFFFFFFFFu, ss1, 1);
-                ss1 += __shfl_xor_sync(0xFFFFFFFFu, ss1, 2);
-                float inv1 = nv4c_rsqrt(ss1 * 0.0625f + eps);
-                apply_rms(2u, inv1);
-                apply_rms(3u, inv1);
-            } else {
-                float ss = 0.0f;
-#pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    ss = fmaf(y_lo[nt_i], y_lo[nt_i], fmaf(y_hi[nt_i], y_hi[nt_i], ss));
-                }
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+                float ss = fmaf(y_lo[nt_i], y_lo[nt_i], y_hi[nt_i] * y_hi[nt_i]);
                 ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
                 ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 2);
-                if constexpr (NV4C_RMS_DIM >= 64) {
-                    float* sm_ss = reinterpret_cast<float*>(&sm_epi[0][0][0]);
-                    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-                    if (q == 0u) sm_ss[warp * 8u + r] = ss;
-                    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-                    if constexpr (NV4C_RMS_DIM == 64) {
-                        ss = sm_ss[warp * 8u + r] + sm_ss[(warp ^ 1u) * 8u + r];
-                    } else {
-                        u32 hw = warp & ~3u;
-                        ss = (sm_ss[hw * 8u + r] + sm_ss[(hw + 1u) * 8u + r])
-                           + (sm_ss[(hw + 2u) * 8u + r] + sm_ss[(hw + 3u) * 8u + r]);
-                    }
-                    asm volatile("bar.sync 1, 256;\n" ::: "memory");
-                }
-                float inv = nv4c_rsqrt(ss * (1.0f / float(NV4C_RMS_DIM)) + eps);
-#pragma unroll
-                for (u32 nt_i = 0u; nt_i < 4u; nt_i++) apply_rms(nt_i, inv);
+                apply_rms(nt_i, nv4c_rsqrt(ss * 0.125f + eps));
             }
+        } else if constexpr (NV4C_RMS_DIM == 16) {
+            float ss0 = fmaf(
+                y_lo[0], y_lo[0],
+                fmaf(y_hi[0], y_hi[0], fmaf(y_lo[1], y_lo[1], y_hi[1] * y_hi[1]))
+            );
+            ss0 += __shfl_xor_sync(0xFFFFFFFFu, ss0, 1);
+            ss0 += __shfl_xor_sync(0xFFFFFFFFu, ss0, 2);
+            float inv0 = nv4c_rsqrt(ss0 * 0.0625f + eps);
+            apply_rms(0u, inv0);
+            apply_rms(1u, inv0);
+            float ss1 = fmaf(
+                y_lo[2], y_lo[2],
+                fmaf(y_hi[2], y_hi[2], fmaf(y_lo[3], y_lo[3], y_hi[3] * y_hi[3]))
+            );
+            ss1 += __shfl_xor_sync(0xFFFFFFFFu, ss1, 1);
+            ss1 += __shfl_xor_sync(0xFFFFFFFFu, ss1, 2);
+            float inv1 = nv4c_rsqrt(ss1 * 0.0625f + eps);
+            apply_rms(2u, inv1);
+            apply_rms(3u, inv1);
+        } else {
+            float ss = 0.0f;
+#pragma unroll
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
+                ss = fmaf(y_lo[nt_i], y_lo[nt_i], fmaf(y_hi[nt_i], y_hi[nt_i], ss));
+            }
+            ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 1);
+            ss += __shfl_xor_sync(0xFFFFFFFFu, ss, 2);
+            if constexpr (NV4C_RMS_DIM >= 64) {
+                u32 sbuf = step & 1u;
+                if (q == 0u) sm_ss[sbuf][warp][r] = ss;
+                if (warp_m == 0u) {
+                    asm volatile("bar.sync 2, 128;\n" ::: "memory");
+                } else {
+                    asm volatile("bar.sync 3, 128;\n" ::: "memory");
+                }
+                if constexpr (NV4C_RMS_DIM == 64) {
+                    ss = sm_ss[sbuf][warp][r] + sm_ss[sbuf][warp ^ 1u][r];
+                } else {
+                    u32 hw = warp & ~3u;
+                    ss = (sm_ss[sbuf][hw][r] + sm_ss[sbuf][hw + 1u][r])
+                       + (sm_ss[sbuf][hw + 2u][r] + sm_ss[sbuf][hw + 3u][r]);
+                }
+            }
+            float inv = nv4c_rsqrt(ss * (1.0f / float(NV4C_RMS_DIM)) + eps);
+#pragma unroll
+            for (u32 nt_i = 0u; nt_i < 4u; nt_i++) apply_rms(nt_i, inv);
+        }
 #endif
 
 #if NV4C_Y_BF16
-            if (bf16_aln) {
+        if (bf16_aln) {
+            uint4 out_v = nv4_bf16_shfl_x4(
+                prim::to_bf16x2(y_lo[0], y_hi[0]),
+                prim::to_bf16x2(y_lo[1], y_hi[1]),
+                prim::to_bf16x2(y_lo[2], y_hi[2]),
+                prim::to_bf16x2(y_lo[3], y_hi[3]), q
+            );
+            if (local_r >= f_cnt && gr < m) {
+                u64 cc = n0 + n_base + (u64(q) << 3u);
+                nv4_st_cs_u4(
+                    reinterpret_cast<uint4*>(reinterpret_cast<u16*>(yt) + gr * n + cc), out_v
+                );
+            }
+        } else
+#endif
+        {
+            if (local_r >= f_cnt && gr < m) {
 #pragma unroll
                 for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                    sm_epi[warp][r][nt_i * 4u + q] = prim::to_bf16x2(y_lo[nt_i], y_hi[nt_i]);
-                }
-                __syncwarp();
-                u32 store_lr = row_base + er;
-                u64 store_gr = r0 + store_lr;
-                if (store_lr >= f_cnt && store_gr < m) {
-                    u64 cc = n0 + n_base + (ec << 3u);
-                    nv4_st_cs_u4(
-                        reinterpret_cast<uint4*>(reinterpret_cast<u16*>(yt) + store_gr * n + cc),
-                        *reinterpret_cast<const uint4*>(&sm_epi[warp][er][ec << 2u])
+                    u64 col = n0 + n_base + nt_i * 8u + q * 2u;
+                    nv4_store_pair<true>(
+                        yt, gr * n + col, y_lo[nt_i], y_hi[nt_i], true, NV4C_Y_BF16 ? 2u : 0u
                     );
-                }
-                __syncwarp();
-            } else
-#endif
-            {
-                if (local_r >= f_cnt && gr < m) {
-#pragma unroll
-                    for (u32 nt_i = 0u; nt_i < 4u; nt_i++) {
-                        u64 col = n0 + n_base + nt_i * 8u + q * 2u;
-                        nv4_store_pair<true>(
-                            yt, gr * n + col, y_lo[nt_i], y_hi[nt_i], true, NV4C_Y_BF16 ? 2u : 0u
-                        );
-                    }
                 }
             }
         }
     }
-    asm volatile("bar.sync 1, 256;\n" ::: "memory");
 }
 
 constexpr u32 NV4C_KZ = ~0u;

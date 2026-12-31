@@ -54,19 +54,34 @@ TESSERA_FN uint4 nv4lm_ld_u4_w(const u8* p) {
 #endif
 }
 
-template <bool TWO_TMP>
+template <bool STREAM_PAD>
 struct alignas(128) Nv4LmSmem {
     u32 a[3][256][16];
     u32 sa[3][256][2];
     u32 b[3][128][16];
     u32 sb[3][128][2];
-    u32 tmp[4][TWO_TMP ? 16 : 8][28];
-    u32 epi[8][8][16];
+    u32 tmp[4][16][28];
     u64 full[3];
     u64 empty[3];
+    u32 pad[STREAM_PAD ? 1044 : 148];
 };
 static_assert(sizeof(Nv4LmSmem<false>) == 90752u, "Nv4LmSmem<false> size mismatch");
 static_assert(sizeof(Nv4LmSmem<true>) == 94336u, "Nv4LmSmem<true> size mismatch");
+
+struct alignas(128) Nv4LmConvSmem {
+    u32 a[3][256][16];
+    u32 sa[3][256][2];
+    u32 b[3][128][16];
+    u32 sb[3][128][2];
+    u32 tmp[4][16][28];
+    uint4 cw[2][64];
+    u32 h[2][3][64];
+    float ss[2][8][8];
+    u32 flags[8];
+    u64 full[3];
+    u64 empty[3];
+};
+static_assert(sizeof(Nv4LmConvSmem) == 94336u, "Nv4LmConvSmem size mismatch");
 
 struct Nv4LmGeom {
     u32 ns;
@@ -82,6 +97,7 @@ TESSERA_FN Nv4LmGeom nv4lm_geom(const u8* x, u32 m, u32 k) {
     return {ns, m_blk, x + u64(m_blk) * ns * 8192ull, u64(k >> 4u) * 9ull, (k & 64u) != 0u};
 }
 
+#if !NV4LM_TAIL
 TESSERA_FN u32 nv4lm_sw(u32 k, u32 mb) {
 #if NV4LM_STREAM_W
     return (k >= 12288u) ? ((mb <= 8u) ? 6u : 8u) : 8u;
@@ -89,6 +105,7 @@ TESSERA_FN u32 nv4lm_sw(u32 k, u32 mb) {
     return (k >= 12288u) ? ((mb <= 8u) ? 6u : 12u) : 8u;
 #endif
 }
+#endif
 
 template <u32 BN, u32 BM>
 TESSERA_FN u32 nv4lm_tile_grid(u64 n_total, u32 m, u32& nb, u32& mb) {
@@ -135,7 +152,7 @@ TESSERA_FN void nv4lm_ldg_row(
     const u8* aln = reinterpret_cast<const u8*>(rp & ~15ull);
     if (FP || full_b) {
         va = nv4lm_ld_u4_w(aln + (u64(q) << 4u));
-        if (q == 0u || (q == 1u && o == 12u)) {
+        if (q < 2u) {
             vb = nv4lm_ld_u4_w(aln + (u64(4u + q) << 4u));
         }
     } else {
@@ -176,20 +193,21 @@ TESSERA_FN void nv4lm_unpack_b_row(
     }
 }
 
-template <u32 MI, bool PIPE_A>
+template <u32 MI, bool PIPE_A, bool DO_SUB1>
 TESSERA_FN void nv4lm_mma_slice(
     float (&acc)[MI][4][4], const u32 (*sm_a)[16], const u32 (*sm_sa)[2],
     const u32 (*sm_b)[16], const u32 (*sm_sb)[2],
-    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 lr, u32 lhalf, bool do_sub1) {
+    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 lr, u32 lhalf, u32 blr, u32 bhalf) {
+    constexpr u32 NSUB = DO_SUB1 ? 2u : 1u;
 #pragma unroll
-    for (u32 sub = 0u; sub < 2u; sub++) {
-        if (sub == 1u && !do_sub1) break;
+    for (u32 sub = 0u; sub < NSUB; sub++) {
         u32 lc16 = (sub << 1u) | lhalf;
-        u32 br0 = n_base + lr;
-        u32 br1 = n_base + 16u + lr;
+        u32 blc16 = (sub << 1u) | bhalf;
+        u32 br0 = n_base + blr;
+        u32 br1 = n_base + 16u + blr;
         u32 b01[4], b23[4];
-        mma::ldmatrix_x4(b01, &sm_b[br0][nv4_swiz16(br0, lc16)]);
-        mma::ldmatrix_x4(b23, &sm_b[br1][nv4_swiz16(br1, lc16)]);
+        mma::ldmatrix_x4(b01, &sm_b[br0][nv4_swiz16(br0, blc16)]);
+        mma::ldmatrix_x4(b23, &sm_b[br1][nv4_swiz16(br1, blc16)]);
         u32 sb0 = sm_sb[n_base + r][sub];
         u32 sb1 = sm_sb[n_base + 8u + r][sub];
         u32 sb2 = sm_sb[n_base + 16u + r][sub];
@@ -201,10 +219,10 @@ TESSERA_FN void nv4lm_mma_slice(
                 u32 a[4];
                 mma::ldmatrix_x4(a, &sm_a[rm][nv4_swiz16(rm, lc16)]);
                 u32 sa = sm_sa[sa_r + j * 16u][sub];
-                nv4_mma_nvf4(acc[j][0], a, b01[0], b01[2], sa, sb0);
-                nv4_mma_nvf4(acc[j][1], a, b01[1], b01[3], sa, sb1);
-                nv4_mma_nvf4(acc[j][2], a, b23[0], b23[2], sa, sb2);
-                nv4_mma_nvf4(acc[j][3], a, b23[1], b23[3], sa, sb3);
+                nv4_mma_nvf4(acc[j][0], a, b01[0], b01[1], sa, sb0);
+                nv4_mma_nvf4(acc[j][1], a, b01[2], b01[3], sa, sb1);
+                nv4_mma_nvf4(acc[j][2], a, b23[0], b23[1], sa, sb2);
+                nv4_mma_nvf4(acc[j][3], a, b23[2], b23[3], sa, sb3);
             }
         } else {
             u32 a_cur[4], sa_cur;
@@ -219,10 +237,10 @@ TESSERA_FN void nv4lm_mma_slice(
                     mma::ldmatrix_x4(a_nxt, &sm_a[rmn][nv4_swiz16(rmn, lc16)]);
                     sa_nxt = sm_sa[sa_r + (j + 1u) * 16u][sub];
                 }
-                nv4_mma_nvf4(acc[j][0], a_cur, b01[0], b01[2], sa_cur, sb0);
-                nv4_mma_nvf4(acc[j][1], a_cur, b01[1], b01[3], sa_cur, sb1);
-                nv4_mma_nvf4(acc[j][2], a_cur, b23[0], b23[2], sa_cur, sb2);
-                nv4_mma_nvf4(acc[j][3], a_cur, b23[1], b23[3], sa_cur, sb3);
+                nv4_mma_nvf4(acc[j][0], a_cur, b01[0], b01[1], sa_cur, sb0);
+                nv4_mma_nvf4(acc[j][1], a_cur, b01[2], b01[3], sa_cur, sb1);
+                nv4_mma_nvf4(acc[j][2], a_cur, b23[0], b23[1], sa_cur, sb2);
+                nv4_mma_nvf4(acc[j][3], a_cur, b23[2], b23[3], sa_cur, sb3);
                 if (j + 1u < MI) {
                     a_cur[0] = a_nxt[0]; a_cur[1] = a_nxt[1];
                     a_cur[2] = a_nxt[2]; a_cur[3] = a_nxt[3];
@@ -236,15 +254,25 @@ TESSERA_FN void nv4lm_mma_slice(
 template <u32 MI, bool PIPE_A, typename Smem>
 TESSERA_FN void nv4lm_accum_k(
     float (&acc)[MI][4][4], Smem& sm, Nv4LmRing<3u>& ring, u32 ns, bool has_k64_tail,
-    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 lr, u32 lhalf, u32 lane) {
+    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 lr, u32 lhalf, u32 blr, u32 bhalf, u32 lane) {
+    u32 ns_full = has_k64_tail ? (ns - 1u) : ns;
 #pragma unroll 1
-    for (u32 s = 0u; s < ns; s++) {
+    for (u32 s = 0u; s < ns_full; s++) {
         u32 st = ring.slot;
         Nv4Bar::wait_sleep(&sm.full[st], ring.phase);
-        bool do_sub1 = !((s + 1u == ns) && has_k64_tail);
-        nv4lm_mma_slice<MI, PIPE_A>(
+        nv4lm_mma_slice<MI, PIPE_A, true>(
             acc, sm.a[st], sm.sa[st], sm.b[st], sm.sb[st],
-            m_base, n_base, sa_r, r, lr, lhalf, do_sub1);
+            m_base, n_base, sa_r, r, lr, lhalf, blr, bhalf);
+        __syncwarp();
+        if (lane == 0u) Nv4Bar::arrive(&sm.empty[st]);
+        ring.next();
+    }
+    if (has_k64_tail) {
+        u32 st = ring.slot;
+        Nv4Bar::wait_sleep(&sm.full[st], ring.phase);
+        nv4lm_mma_slice<MI, PIPE_A, false>(
+            acc, sm.a[st], sm.sa[st], sm.b[st], sm.sb[st],
+            m_base, n_base, sa_r, r, lr, lhalf, blr, bhalf);
         __syncwarp();
         if (lane == 0u) Nv4Bar::arrive(&sm.empty[st]);
         ring.next();
@@ -254,12 +282,12 @@ TESSERA_FN void nv4lm_accum_k(
 template <u32 MI, bool PIPE_A, bool FAST_FULL, typename Smem>
 TESSERA_FN void nv4lm_consume_tile(
     Smem& sm, Nv4LmRing<3u>& ring, u32 ns, bool has_k64_tail,
-    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 q, u32 lr, u32 lhalf,
-    u32 lane, u32 warp, const u8* wt, u8* yt, u32 m, u32 nt, u64 r0, u64 n0,
+    u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 q, u32 lr, u32 lhalf, u32 blr, u32 bhalf,
+    u32 lane, const u8* wt, u8* yt, u32 m, u32 nt, u64 r0, u64 n0,
     u32 flags, float scale, bool dyn_sc, const float* row_scales) {
     float acc[MI][4][4] = {};
     nv4lm_accum_k<MI, PIPE_A>(
-        acc, sm, ring, ns, has_k64_tail, m_base, n_base, sa_r, r, lr, lhalf, lane);
+        acc, sm, ring, ns, has_k64_tail, m_base, n_base, sa_r, r, lr, lhalf, blr, bhalf, lane);
     float w_head = *reinterpret_cast<const float*>(wt);
     float static_head = w_head * scale;
     bool bf16_aln = (flags & 2u) != 0u && (nt & 7u) == 0u
@@ -267,22 +295,22 @@ TESSERA_FN void nv4lm_consume_tile(
     if constexpr (FAST_FULL) {
         bool full_tile = (r0 + 256ull <= m) && (n0 + 128ull <= nt);
         if (bf16_aln && full_tile && !dyn_sc) {
-            nv4_epi_bf16_vec<MI, 16u, true, 0u, false>(
-                acc, reinterpret_cast<u16*>(yt), sm.epi[warp], r0 + m_base, n0 + n_base,
-                m, nt, w_head, static_head, false, row_scales, r, q, lane);
+            nv4_epi_bf16_shfl<MI, true, 0u>(
+                acc, reinterpret_cast<u16*>(yt), r0 + m_base, n0 + n_base,
+                m, nt, w_head, static_head, false, row_scales, r, q);
             return;
         }
         if (bf16_aln && full_tile) {
-            nv4_epi_bf16_vec<MI, 16u, true, 1u, false>(
-                acc, reinterpret_cast<u16*>(yt), sm.epi[warp], r0 + m_base, n0 + n_base,
-                m, nt, w_head, static_head, true, row_scales, r, q, lane);
+            nv4_epi_bf16_shfl<MI, true, 1u>(
+                acc, reinterpret_cast<u16*>(yt), r0 + m_base, n0 + n_base,
+                m, nt, w_head, static_head, true, row_scales, r, q);
             return;
         }
     }
     if (bf16_aln) {
-        nv4_epi_bf16_vec<MI, 16u, false, 2u, false>(
-            acc, reinterpret_cast<u16*>(yt), sm.epi[warp], r0 + m_base, n0 + n_base,
-            m, nt, w_head, static_head, dyn_sc, row_scales, r, q, lane);
+        nv4_epi_bf16_shfl<MI, false, 2u>(
+            acc, reinterpret_cast<u16*>(yt), r0 + m_base, n0 + n_base,
+            m, nt, w_head, static_head, dyn_sc, row_scales, r, q);
     } else {
         nv4_epi_scalar<MI>(
             acc, yt, r0 + m_base, n0 + n_base, m, nt, flags,
@@ -425,6 +453,8 @@ struct Nv4LmConsIds {
     u32 q;
     u32 lr;
     u32 lhalf;
+    u32 blr;
+    u32 bhalf;
     u32 m_base;
     u32 n_base;
     u32 sa_r;
@@ -437,14 +467,16 @@ TESSERA_FN Nv4LmConsIds nv4lm_cons_ids(u32 warp, u32 lane, const Nv4LmGeom& gm) 
     u32 m_base = (warp >> WarpNShift) * WarpM;
     u32 n_base = (warp & ((1u << WarpNShift) - 1u)) * 32u;
     u32 sa_r = m_base + r + ((q & 1u) ? 8u : 0u);
+    u32 blr = ((lane >> 4u) << 3u) | (lane & 7u);
+    u32 bhalf = (lane >> 3u) & 1u;
     const float* row_scales = reinterpret_cast<const float*>(gm.x_sc + u64(gm.m_blk) * gm.ns * 1024ull);
-    return {r, q, lane & 15u, lane >> 4u, m_base, n_base, sa_r, row_scales};
+    return {r, q, lane & 15u, lane >> 4u, blr, bhalf, m_base, n_base, sa_r, row_scales};
 }
 
 #if !NV4LM_TAIL
-template <bool TWO_TMP, bool PIPE_A, typename Pick, typename InitCons, typename Epi>
+template <bool TWO_TMP, bool PIPE_A, typename Smem, typename Pick, typename InitCons, typename Epi>
 TESSERA_FN void nv4lm_drive_12w(
-    Nv4LmSmem<TWO_TMP>& sm, const u8* x, u32 m, u32 k, u64 n_total,
+    Smem& sm, const u8* x, u32 m, u32 k, u64 n_total,
     Pick pick, InitCons init_cons, Epi epi) {
     Nv4LmState st = nv4lm_setup<8u, 128u, 256u>(sm, x, m, k, n_total);
     u32 sw = nv4lm_sw(k, st.mb);
@@ -483,9 +515,7 @@ TESSERA_FN void nv4lm_drive_12w(
         u64 col = 0ull;
         pick(bx, wt, yt, nt, col);
         epi(
-            ring, st.gm, wt, yt, nt, by, col,
-            cid.m_base, cid.n_base, cid.sa_r, cid.r, cid.q, cid.lr, cid.lhalf,
-            st.lane, st.warp, cid.row_scales
+            ring, st.gm, wt, yt, nt, by, col, cid, st.lane, st.warp
         );
     }
 }
@@ -587,10 +617,10 @@ extern "C" __global__ __launch_bounds__(NV4LM_T8, NV4LM_TWO) void tessera_nvfp4_
 #pragma unroll 1
     for (u32 tile_id = blockIdx.x; tile_id < st.total_tiles; tile_id += gridDim.x) {
         NV4LM_PICK_TILE(64u)
-        nv4lm_consume_tile<4u, false, false>(
+        nv4lm_consume_tile<4u, true, false>(
             sm, ring, st.gm.ns, st.gm.has_k64_tail,
-            cid.m_base, cid.n_base, cid.sa_r, cid.r, cid.q, cid.lr, cid.lhalf,
-            st.lane, st.warp, wt, yt, m, nt, u64(by) * 128ull, col, flags, scale, dyn_sc, cid.row_scales);
+            cid.m_base, cid.n_base, cid.sa_r, cid.r, cid.q, cid.lr, cid.lhalf, cid.blr, cid.bhalf,
+            st.lane, wt, yt, m, nt, u64(by) * 128ull, col, flags, scale, dyn_sc, cid.row_scales);
     }
 }
 
@@ -611,16 +641,15 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
     }
     if (m == 0u || n == 0u || k == 0u) return;
 
-    constexpr bool TWO_TMP = (NV4LM_STREAM_W != 0);
-    constexpr bool PIPE_A = (NV4LM_STREAM_W != 0);
-    Nv4LmSmem<TWO_TMP>& sm = *reinterpret_cast<Nv4LmSmem<TWO_TMP>*>(raw_smem);
+    Nv4LmConvSmem& sm = *reinterpret_cast<Nv4LmConvSmem*>(raw_smem);
     bool dyn_sc = (scale == 0.0f);
     float w_head = 0.0f;
     float static_head = 0.0f;
     bool single = false;
+    u32 tile_buf = 0u;
     u16* halo_u16 = reinterpret_cast<u16*>(halo_f);
 
-    nv4lm_drive_12w<TWO_TMP, PIPE_A>(
+    nv4lm_drive_12w<true, true>(
         sm, x, m, k, u64(n),
         [&](u32 bx, const u8*& wt, u8*& yt, u32& nt, u64& col) {
             wt = w;
@@ -631,18 +660,18 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
         [&](u32 tid, u32 warp, u32 lane) {
             w_head = *reinterpret_cast<const float*>(w);
             static_head = w_head * scale;
-            single = nv4c_single_span_cons(slots, pos, m, seqs, tid, warp, lane, &sm.epi[0][0][0]);
+            single = nv4c_single_span_cons(slots, pos, m, seqs, tid, warp, lane, sm.flags);
         },
         [&](Nv4LmRing<3u>& ring, const Nv4LmGeom& gm, const u8*, u8*, u32, u32 by, u64 col,
-            u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 q, u32 lr, u32 lhalf,
-            u32 lane, u32 warp, const float* row_scales) {
+            const Nv4LmConsIds& cid, u32 lane, u32 warp) {
             float acc[8][4][4] = {};
-            nv4lm_accum_k<8u, PIPE_A>(
-                acc, sm, ring, gm.ns, gm.has_k64_tail, m_base, n_base, sa_r, r, lr, lhalf, lane);
+            nv4lm_accum_k<8u, true>(
+                acc, sm, ring, gm.ns, gm.has_k64_tail,
+                cid.m_base, cid.n_base, cid.sa_r, cid.r, cid.lr, cid.lhalf, cid.blr, cid.bhalf, lane);
             u64 r0 = u64(by) * 256ull;
             u32 ctid = (warp << 5u) | lane;
             bool tile_ok = single
-                || nv4c_tile_contig_cons(slots, pos, m, seqs, by, ctid, warp, lane, &sm.epi[0][0][0]);
+                || nv4c_tile_contig_cons(slots, pos, m, seqs, by, ctid, warp, lane, sm.flags);
             if (tile_ok) {
                 u32 f_cnt = min(3u, m - static_cast<u32>(r0));
                 if (!single) {
@@ -652,12 +681,14 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
                     f_cnt = first_clean ? 3u : 4u;
                 }
                 nv4c_conv_epilogue(
-                    acc, sm.epi, y, halo_u16, conv_w, m, n, r0, col, by, f_cnt,
-                    w_head, static_head, dyn_sc, row_scales, io, eps, conv_scale, warp, lane, r, q);
+                    acc, sm.h[tile_buf], sm.cw[tile_buf], sm.ss, y, halo_u16, conv_w,
+                    m, n, r0, col, by, f_cnt, w_head, static_head, dyn_sc, cid.row_scales,
+                    io, eps, conv_scale, warp, lane, cid.r, cid.q);
+                tile_buf ^= 1u;
             } else {
                 nv4c_epi_raw_fallback(
-                    acc, sm.epi, y, r0, col, m, n, m_base, n_base,
-                    w_head, static_head, dyn_sc, row_scales, warp, lane, r, q);
+                    acc, y, r0, col, m, n, cid.m_base, cid.n_base,
+                    w_head, static_head, dyn_sc, cid.row_scales, cid.r, cid.q);
                 asm volatile("bar.sync 1, 256;\n" ::: "memory");
             }
         }
@@ -670,13 +701,12 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
     const u8* __restrict__ x, const u8* w, u8* y, u32 m, u32 n, u32 k, u32 flags NV4LM_MORE, float scale) {
     if (m == 0u || n == 0u || k == 0u) return;
 
-    constexpr bool TWO_TMP = (NV4LM_STREAM_W != 0);
-    constexpr bool PIPE_A = (NV4LM_STREAM_W != 0);
+    constexpr bool STREAM_PAD = (NV4LM_STREAM_W != 0);
     extern __shared__ __align__(128) u8 raw_smem[];
-    Nv4LmSmem<TWO_TMP>& sm = *reinterpret_cast<Nv4LmSmem<TWO_TMP>*>(raw_smem);
+    Nv4LmSmem<STREAM_PAD>& sm = *reinterpret_cast<Nv4LmSmem<STREAM_PAD>*>(raw_smem);
     bool dyn_sc = (scale == 0.0f);
 
-    nv4lm_drive_12w<TWO_TMP, PIPE_A>(
+    nv4lm_drive_12w<true, true>(
         sm, x, m, k, NV4LM_NTOTAL,
         [&](u32 bx, const u8*& wt, u8*& yt, u32& nt, u64& col) {
             wt = w;
@@ -687,11 +717,11 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
         },
         [](u32, u32, u32) {},
         [&](Nv4LmRing<3u>& ring, const Nv4LmGeom& gm, const u8* wt, u8* yt, u32 nt, u32 by, u64 col,
-            u32 m_base, u32 n_base, u32 sa_r, u32 r, u32 q, u32 lr, u32 lhalf,
-            u32 lane, u32 warp, const float* row_scales) {
-            nv4lm_consume_tile<8u, PIPE_A, true>(
-                sm, ring, gm.ns, gm.has_k64_tail, m_base, n_base, sa_r, r, q, lr, lhalf,
-                lane, warp, wt, yt, m, nt, u64(by) * 256ull, col, flags, scale, dyn_sc, row_scales);
+            const Nv4LmConsIds& cid, u32 lane, u32) {
+            nv4lm_consume_tile<8u, true, true>(
+                sm, ring, gm.ns, gm.has_k64_tail,
+                cid.m_base, cid.n_base, cid.sa_r, cid.r, cid.q, cid.lr, cid.lhalf, cid.blr, cid.bhalf,
+                lane, wt, yt, m, nt, u64(by) * 256ull, col, flags, scale, dyn_sc, cid.row_scales);
         }
     );
 }

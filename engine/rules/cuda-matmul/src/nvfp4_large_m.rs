@@ -29,6 +29,7 @@ pub(crate) const MIN_TAIL_TILES: usize = 32;
 /// Dynamic SMEM sizes matching `static_assert(sizeof(...))` in `nvfp4_large_m.cu`.
 pub(crate) const SMEM_STD: usize = 90_752;
 pub(crate) const SMEM_STREAM: usize = 94_336;
+pub(crate) const SMEM_CONV: usize = 94_336;
 pub(crate) const SMEM_TAIL: usize = 47_232;
 pub(crate) const SMEM_GLU_PACK: usize = 99_456;
 pub(crate) const THREADS: usize = 384;
@@ -571,7 +572,7 @@ impl LargeMConvCfg {
 
     /// Dynamic shared memory bytes for Phase 0.
     pub(crate) fn dyn_smem(self) -> usize {
-        if self.stream_w { SMEM_STREAM } else { SMEM_STD }
+        SMEM_CONV
     }
 
     /// Persistent 1D grid for Phase 0 GEMM plus interior conv.

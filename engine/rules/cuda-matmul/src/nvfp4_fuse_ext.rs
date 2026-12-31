@@ -2,12 +2,11 @@
 
 use super::nvfp4::PackMode;
 use super::nvfp4_fuse::{
-    is_bf16, is_io_form, is_output, pack_grid, pack_launch, pack_needs as base_needs, pack_traffic,
-    pick_mode,
+    is_bf16, is_io_form, is_output, pack_grid, pack_launch, pack_traffic, pick_mode,
 };
 use tessera_cuda_linear::check_grid;
 use tessera_cuda_mhc::{WideNormKind, match_wide_norm};
-use tessera_device::form_bf16;
+use tessera_device::{Backend, form_bf16, needs};
 use tessera_graph::{Act, Order, Stage};
 use tessera_linear::io::x_accepts;
 use tessera_lower::form::{Load as Stored, plain};
@@ -34,10 +33,19 @@ knob_table! {
     wide_skip_bf16 = 1, knob 0..=1;
 }
 
-fn pack_needs(mode: PackMode, smem: usize, dyn_smem: usize) -> Needs {
-    Needs {
-        dynamic_shared: dyn_smem,
-        ..base_needs(mode, smem)
+fn pack_needs(mode: PackMode, smem: usize, dyn_smem: usize, threads: usize) -> Needs {
+    match mode {
+        PackMode::Tiled | PackMode::DynTiled => Needs {
+            mxfp8_tile: true,
+            dynamic_shared: dyn_smem,
+            ..needs(Backend::Cuda, smem, threads)
+        },
+        PackMode::Bf16Tiled => Needs {
+            bf16_tile: true,
+            dynamic_shared: dyn_smem,
+            ..needs(Backend::Cuda, smem, threads)
+        },
+        _ => unreachable!(),
     }
 }
 
@@ -129,6 +137,39 @@ struct Nv4PackExt {
 }
 
 impl Nv4PackExt {
+    fn vec8(&self) -> bool {
+        self.cfg.k.is_multiple_of(8)
+            && match self.op {
+                PackExtOp::Relu2 { .. } => self.cfg.mode == PackMode::DynTiled,
+                PackExtOp::Wide { .. } => {
+                    matches!(self.cfg.mode, PackMode::Tiled | PackMode::DynTiled)
+                }
+            }
+    }
+
+    fn threads(&self) -> usize {
+        if !self.vec8() {
+            return 256;
+        }
+        let d_vec = self.cfg.k / 8;
+        match self.op {
+            PackExtOp::Relu2 { .. } => {
+                if d_vec <= 512 {
+                    d_vec.next_multiple_of(32).max(256)
+                } else {
+                    512
+                }
+            }
+            PackExtOp::Wide { .. } => {
+                if d_vec <= 768 {
+                    d_vec.next_multiple_of(32).max(256)
+                } else {
+                    512
+                }
+            }
+        }
+    }
+
     fn relu2_cache(&self, out_bf16: bool) -> usize {
         if self.cfg.mode != PackMode::DynTiled {
             0
@@ -158,6 +199,9 @@ impl Nv4PackExt {
     }
 
     fn defs(&self) -> Vec<(&'static str, usize)> {
+        let vec8 = self.vec8();
+        let threads = self.threads();
+        let tiles_per_trip = if vec8 { threads / 16 } else { threads / 32 };
         match self.op {
             PackExtOp::Relu2 {
                 out_bf16,
@@ -166,6 +210,8 @@ impl Nv4PackExt {
             } => {
                 let mut d = vec![
                     ("NV4E_KIND", pick_mode(self.cfg.mode, 1, 2, 3)),
+                    ("NV4E_THREADS", threads),
+                    ("NV4E_VEC8", usize::from(vec8)),
                     ("NV4E_CLAMP_BITS", clamp_bits as usize),
                     ("NV4E_OUT_BF16", usize::from(out_bf16)),
                 ];
@@ -173,7 +219,7 @@ impl Nv4PackExt {
                     let cache = self.relu2_cache(out_bf16);
                     d.push(("NV4E_CACHE", cache));
                     if cache == 1 {
-                        let trips = self.cfg.k.div_ceil(128).div_ceil(8).max(1);
+                        let trips = self.cfg.k.div_ceil(128).div_ceil(tiles_per_trip).max(1);
                         d.push(("NV4E_TRIPS", trips));
                     }
                 }
@@ -197,12 +243,14 @@ impl Nv4PackExt {
                 };
                 let cache = usize::from(self.cfg.k <= max_k);
                 let trips = if cache == 1 {
-                    self.cfg.k.div_ceil(128).div_ceil(8).max(1)
+                    self.cfg.k.div_ceil(128).div_ceil(tiles_per_trip).max(1)
                 } else {
                     1
                 };
                 vec![
                     ("NV4E_KIND", kind_id),
+                    ("NV4E_THREADS", threads),
+                    ("NV4E_VEC8", usize::from(vec8)),
                     ("NV4E_CACHE", cache),
                     ("NV4E_TRIPS", trips),
                     ("NV4W_HAS_WRITE", usize::from(kind.has_write())),
@@ -215,10 +263,11 @@ impl Nv4PackExt {
     }
 
     fn smem(&self) -> usize {
+        let nw = self.threads() / 32;
         match self.op {
             PackExtOp::Relu2 { .. } => {
                 if self.cfg.mode == PackMode::DynTiled {
-                    32
+                    nw * 4
                 } else {
                     0
                 }
@@ -226,7 +275,7 @@ impl Nv4PackExt {
             PackExtOp::Wide { kind, .. } => {
                 let extra =
                     usize::from(kind.is_dual()) + usize::from(self.cfg.mode == PackMode::DynTiled);
-                (4 * 8 + 8 * (1 + extra)) * 4
+                (4 * 8 + nw * (1 + extra)) * 4
             }
         }
     }
@@ -240,10 +289,14 @@ impl Nv4PackExt {
 
     fn grid(&self) -> Shape {
         match self.op {
+            PackExtOp::Relu2 { .. } if self.cfg.mode == PackMode::DynTiled => {
+                let m_pad = self.cfg.m.div_ceil(256) * 256;
+                Shape::grid((m_pad, 1), self.threads())
+            }
             PackExtOp::Relu2 { .. } => pack_grid(self.cfg.mode, self.cfg.m, self.cfg.k),
             PackExtOp::Wide { .. } => {
                 let m_pad = self.cfg.m.div_ceil(256) * 256;
-                Shape::grid((m_pad, 1), 256)
+                Shape::grid((m_pad, 1), self.threads())
             }
         }
     }
@@ -345,10 +398,15 @@ impl Nv4PackExt {
                 pack_w + wn + bytes(9, rd) + ws,
             ),
         };
-        let trips = k.div_ceil(128) as f64 / 8.0;
+        let group = self.threads();
+        let trips = if self.vec8() {
+            (k / 8).div_ceil(group).max(1) as f64
+        } else {
+            k.div_ceil(128) as f64 / 8.0
+        };
         Load {
-            group: 256,
-            threads: m * 256,
+            group,
+            threads: m * group,
             group_bytes: self.smem() as f64,
             trips: 1.0,
             trip: Ops {
@@ -472,7 +530,7 @@ impl Kernel for Nv4PackExt {
     }
 
     fn needs(&self) -> Needs {
-        pack_needs(self.cfg.mode, self.smem(), self.dyn_smem())
+        pack_needs(self.cfg.mode, self.smem(), self.dyn_smem(), self.threads())
     }
 
     fn accepts(&self, input: usize, form: &dyn Stored) -> bool {
