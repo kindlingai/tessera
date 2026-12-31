@@ -5,11 +5,11 @@ use tessera_device::{Backend, cuda_rule, needs};
 use tessera_graph::{DType, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
-use tessera_sites::TiledIndexer;
 use tessera_lower::{
     Arg, ByBackend, Draft, GUESS, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree,
     sites,
 };
+use tessera_sites::TiledIndexer;
 
 const IDX_THREADS: usize = 128;
 const QT_THREADS: usize = 256;

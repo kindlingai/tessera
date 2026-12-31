@@ -4,10 +4,10 @@ use crate::{attend_entry, kept_stride, page_shift, plain_io, tune};
 use tessera_device::{Backend, cuda_rule, io_defs, needs};
 use tessera_graph::{DType, Op, Order, Stage};
 use tessera_lower::form::{BF16_FORM, Load as Stored};
-use tessera_sites::TiledIndexer;
 use tessera_lower::{
     Arg, Draft, Kernel, Launch, Load, Needs, Shape, Source, Step, T, Term, Tree, load_key, sites,
 };
+use tessera_sites::TiledIndexer;
 
 const IDX_SM_WORDS: usize = 4608;
 const IDX_MAX_HEADS: usize = 128;

@@ -49,7 +49,10 @@ pub(crate) fn pair_accepts(forms: [&dyn Stored; 2], input: usize, form: &dyn Sto
 }
 
 /// A listed site with all keys present, and its picks.
-fn fixed_list(tree: &Tree, (site, ids): (tessera_sites::Attend, T)) -> Option<(tessera_sites::Attend, T, usize)> {
+fn fixed_list(
+    tree: &Tree,
+    (site, ids): (tessera_sites::Attend, T),
+) -> Option<(tessera_sites::Attend, T, usize)> {
     if site.sizes.keys.runtime() {
         return None;
     }

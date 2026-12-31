@@ -1,9 +1,9 @@
+use tessera_graph::{Act, DimName, Op, Select, Stage, View};
 use tessera_lower::form::{Load, is_plain, kv_read, plain, plain_bytes, writable};
 use tessera_lower::kept::Layout;
 use tessera_lower::kernels::Map;
 use tessera_lower::sites::Pattern;
 use tessera_lower::{Attn, Draft, Extent, Kernel, Load as WorkLoad, Read, Shape, T, Term, Tree};
-use tessera_graph::{Act, DimName, Op, Select, Stage, View};
 
 /// Attention with `scale` on the scores.
 #[derive(Clone, Copy, Debug)]

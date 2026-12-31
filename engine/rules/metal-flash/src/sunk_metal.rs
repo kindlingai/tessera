@@ -9,9 +9,7 @@ use tessera_graph::Order;
 use tessera_lower::form::{BF16_FORM, F32_FORM, Load as Stored};
 use tessera_lower::kept::Layout;
 use tessera_lower::module::LANES;
-use tessera_lower::{
-    Arg, Draft, Kernel, Lanes, Launch, Needs, Read, Shape, Source, Step, T, Tree,
-};
+use tessera_lower::{Arg, Draft, Kernel, Lanes, Launch, Needs, Read, Shape, Source, Step, T, Tree};
 
 /// Queries and keys per block.
 const BLOCK: usize = 32;

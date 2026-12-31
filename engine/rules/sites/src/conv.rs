@@ -1,7 +1,7 @@
 //! Matched causal conv sites and fused post-ops.
 
-use tessera_lower::{T, Term, Tree};
 use tessera_graph::{Act, Op, Stage, View};
+use tessera_lower::{T, Term, Tree};
 
 /// A fused conv site: node, post mode, scale, residual.
 pub struct ConvSite {

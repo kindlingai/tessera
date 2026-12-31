@@ -1,10 +1,10 @@
 //! A picked matmul on coded matrices, between optional rotations.
 
 use crate::Rotated;
+use tessera_graph::{Act, Op, Select, Stage, View};
 use tessera_lower::form::{Load as Stored, bf16_flag, is_plain, plain_bytes};
 use tessera_lower::sites::match_clamp;
 use tessera_lower::{Arg, Launch, Load, Read, Shape, Step, T, Term, Tree};
-use tessera_graph::{Act, Op, Select, Stage, View};
 
 /// Each output row multiplies by the coded matrix it picks.
 #[derive(Clone, Copy, Debug)]

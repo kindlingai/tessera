@@ -25,7 +25,12 @@ pub(crate) fn ssm_to_delta(s: tessera_sites::Ssm) -> tessera_sites::Delta {
 }
 
 /// Builds the common 17-argument launch vector for CUDA delta/SSM kernels.
-pub fn delta_args(site: &tessera_sites::Delta, keeping: Keeping, step: &Step, store: usize) -> Vec<Arg> {
+pub fn delta_args(
+    site: &tessera_sites::Delta,
+    keeping: Keeping,
+    step: &Step,
+    store: usize,
+) -> Vec<Arg> {
     let mut args: Vec<_> = (0..8).map(|i| step.read(i)).collect();
     args.extend([step.out(), keeping.keep(step), Arg::value(&site.scale)]);
     args.extend([site.seqs, site.heads, site.kv_heads, site.width].map(Arg::count));

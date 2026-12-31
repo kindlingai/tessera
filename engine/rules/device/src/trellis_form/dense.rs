@@ -3,9 +3,9 @@
 use crate::form_bf16;
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, writable};
-use tessera_sites::Rotated;
 use tessera_lower::{Arg, Step, T, Term, Tree};
 use tessera_mem::trellis::{Q7X_BOOK, parse_form, parse_form_any, parse_form_half};
+use tessera_sites::Rotated;
 
 #[derive(Clone, Copy)]
 enum ParseMode {

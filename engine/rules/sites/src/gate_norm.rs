@@ -1,9 +1,9 @@
 //! The grouped norm after a gate, read from nodes.
 
+use tessera_graph::{Act, Op, Stage as Row, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, bf16_flag, plain_bytes, writable};
 use tessera_lower::sites::Pattern;
 use tessera_lower::{Arg, Launch, Load, Shape, Step, T, Term, Tree, load_key};
-use tessera_graph::{Act, Op, Stage as Row, View};
 
 /// Matched grouped norm-after-gate with optional per-head D skip.
 #[derive(Clone, Copy, Debug)]

@@ -6,9 +6,9 @@ use tessera_codegen::prelude::*;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::kernels::{MapStage, finish};
 use tessera_lower::sites::After;
-use tessera_sites::Picked as Pick;
 use tessera_lower::{Draft, Kernel, Launch, Shape, Step, T, Tree, ZoneKind};
 use tessera_lower::{GUESS, source};
+use tessera_sites::Picked as Pick;
 
 /// One thread per output: its row dotted with its column.
 #[kernel]

@@ -52,7 +52,11 @@ pub(crate) fn plain_bf16(form: &dyn Stored) -> Option<bool> {
     }
 }
 
-fn check_bounds(site: &tessera_sites::Matmul, pick: &tessera_sites::Picked, w_mxfp8: bool) -> Option<usize> {
+fn check_bounds(
+    site: &tessera_sites::Matmul,
+    pick: &tessera_sites::Picked,
+    w_mxfp8: bool,
+) -> Option<usize> {
     let (rows, n, k) = (site.m, site.n, site.k);
     let first = pick.first.unwrap_or(0);
     let k_align = if w_mxfp8 { 32 } else { 8 };
@@ -317,7 +321,10 @@ fn dec_load(k: &CudaPickedBf16, _: usize) -> Option<Load> {
     })
 }
 
-fn match_pick(tree: &Tree, at: T) -> Option<(tessera_sites::Matmul, tessera_sites::Picked, bool, bool)> {
+fn match_pick(
+    tree: &Tree,
+    at: T,
+) -> Option<(tessera_sites::Matmul, tessera_sites::Picked, bool, bool)> {
     let site: tessera_sites::Matmul = tree.site(at)?;
     let pick = site.picked?;
     let w_name = site.form.name();

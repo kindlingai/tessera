@@ -9,8 +9,8 @@ use tessera_graph::{Op, Stage};
 use tessera_lower::form::{F32_FORM, Load as Stored, plain, writable};
 use tessera_lower::kernels::{add_operand_forms, finish, hash_stages, write_stages};
 use tessera_lower::sites::After;
-use tessera_sites::{Near, Picked};
 use tessera_lower::{KeyPart, Launch, Ops, Read, Shape, Source, SourceKey, Step, T, Term, Tree};
+use tessera_sites::{Near, Picked};
 
 /// Fast non-cryptographic 64-bit FNV-1a hasher for cost keys.
 struct FnvHasher(u64);

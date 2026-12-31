@@ -1,7 +1,7 @@
+use tessera_graph::{Op, Select, Stage, View};
 use tessera_lower::form::Load;
 use tessera_lower::sites::{After, Chain, Pattern};
 use tessera_lower::{Read, T, Term, Tree};
-use tessera_graph::{Op, Select, Stage, View};
 
 /// Each output row reads one matrix of a stored set.
 #[derive(Clone, Copy, Debug)]

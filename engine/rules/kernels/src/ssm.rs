@@ -22,7 +22,12 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub fn pick(s: &tessera_sites::Ssm, dec_max: usize, one_row: usize, one_shift: usize) -> Option<Self> {
+    pub fn pick(
+        s: &tessera_sites::Ssm,
+        dec_max: usize,
+        one_row: usize,
+        one_shift: usize,
+    ) -> Option<Self> {
         if dec_max > DEC_MAX_ROWS {
             return None;
         }

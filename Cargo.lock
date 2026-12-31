@@ -2611,6 +2611,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2962,6 +2963,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -2978,6 +2980,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -2995,6 +2998,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3015,6 +3019,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-kda",
@@ -3034,6 +3039,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -3126,6 +3132,7 @@ dependencies = [
  "tessera-mem",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3152,6 +3159,7 @@ dependencies = [
  "tessera-mem",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3189,6 +3197,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3237,6 +3246,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3260,6 +3270,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-run-rank",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3298,6 +3309,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3319,6 +3331,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-run-rank",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -3345,6 +3358,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -3367,6 +3381,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3411,6 +3426,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3437,6 +3453,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -3474,6 +3491,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-mem",
+ "tessera-sites",
 ]
 
 [[package]]
@@ -3508,6 +3526,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -3531,6 +3550,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-rules",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -3544,6 +3564,7 @@ dependencies = [
  "tessera-host",
  "tessera-lower",
  "tessera-mem",
+ "tessera-sites",
  "tessera-testkit",
  "thiserror",
 ]
@@ -3580,6 +3601,7 @@ dependencies = [
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4023,6 +4045,7 @@ dependencies = [
  "tessera-linear",
  "tessera-lower",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4040,6 +4063,7 @@ dependencies = [
  "tessera-mem",
  "tessera-rules",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4060,6 +4084,7 @@ dependencies = [
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -4127,6 +4152,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-attn",
@@ -4162,6 +4188,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4206,6 +4233,7 @@ dependencies = [
  "tessera-graph",
  "tessera-kernel-macro",
  "tessera-kernel-registry",
+ "tessera-lower",
  "tessera-mem",
  "tessera-platform",
  "tessera-registry",
@@ -4240,6 +4268,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4266,6 +4295,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4301,6 +4331,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4319,6 +4350,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4335,6 +4367,7 @@ dependencies = [
  "tessera-metal-trellis",
  "tessera-rule-cases",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4351,6 +4384,7 @@ dependencies = [
  "tessera-metal-trellis",
  "tessera-rule-cases",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -4368,6 +4402,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4387,6 +4422,7 @@ dependencies = [
  "tessera-metal-trellis-a8",
  "tessera-rule-cases",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4420,6 +4456,7 @@ dependencies = [
  "tessera-metal-trellis",
  "tessera-rule-cases",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
@@ -4558,6 +4595,7 @@ dependencies = [
  "tessera-models-mistral5",
  "tessera-rules",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-steps",
  "tessera-testkit",
  "tessera-trace",
@@ -4841,6 +4879,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -4866,6 +4905,7 @@ dependencies = [
  "tessera-rule-cases",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
@@ -5001,6 +5041,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-run-rank",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
  "tessera-tree-attn",
@@ -5108,6 +5149,15 @@ dependencies = [
  "serde",
  "tessera-graph",
  "tessera-work",
+]
+
+[[package]]
+name = "tessera-sites"
+version = "0.1.0"
+dependencies = [
+ "tessera-graph",
+ "tessera-lower",
+ "tessera-testkit",
 ]
 
 [[package]]
@@ -5357,6 +5407,7 @@ dependencies = [
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",
+ "tessera-sites",
  "tessera-trace",
 ]
 
@@ -5428,6 +5479,7 @@ dependencies = [
  "tessera-run",
  "tessera-run-device",
  "tessera-run-rank",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
  "thiserror",
