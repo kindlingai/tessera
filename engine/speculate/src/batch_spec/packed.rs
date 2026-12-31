@@ -112,12 +112,6 @@ impl BatchMtp<'_> {
                     for s in packed.into_iter().rev() {
                         self.prefilling.push_front(s.seq);
                     }
-                    if self.preempt_other(false) {
-                        if self.prefilling.is_empty() {
-                            return Ok(None);
-                        }
-                        continue;
-                    }
                     return Err(Error::Kept(tessera_kv::Error::NoRoom(1)));
                 }
                 Err(e) => {

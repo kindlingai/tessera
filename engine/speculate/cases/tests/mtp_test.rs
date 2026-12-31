@@ -686,4 +686,5 @@ fn mtp_packed_suite() {
     mtp_packed::tp_packed_sync();
     mtp_packed::packed_reuse_handoff();
     mtp_packed::packed_decode_interleave();
+    mtp_packed::packed_no_room();
 }

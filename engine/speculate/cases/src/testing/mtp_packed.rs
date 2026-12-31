@@ -28,6 +28,7 @@ struct PackSpy<'a> {
     packed: usize,
     slices_started: usize,
     slices_woken: usize,
+    c_max: Option<usize>,
 }
 
 impl<'a> PackSpy<'a> {
@@ -38,6 +39,7 @@ impl<'a> PackSpy<'a> {
             packed: 0,
             slices_started: 0,
             slices_woken: 0,
+            c_max: None,
         }
     }
 
@@ -66,7 +68,6 @@ impl Hooks for PackSpy<'_> {
         fn state_period(&self) -> usize;
         fn yoco_tail(&self) -> usize;
         fn bounded_chunk_cap(&self, slot: u32) -> Option<usize>;
-        fn bounded_c_max(&self) -> Option<usize>;
         fn reset_bounded(&mut self, slot: u32);
         fn has_kv_store(&self) -> bool;
         fn load_kv_pages(&mut self, p: &[u32], t: &[u32], v: usize, c: usize) -> Result<usize, Error>;
@@ -75,6 +76,14 @@ impl Hooks for PackSpy<'_> {
     fn step_taps_only(&mut self, rows: &[Row]) -> Result<TapsBuf, Error> {
         self.record(rows);
         Hooks::step_taps_only(self.inner, rows)
+    }
+
+    fn start_slice(&mut self, rows: &[Row], slices: usize) -> Result<TapsSlice, Error> {
+        let out = Hooks::start_slice(self.inner, rows, slices)?;
+        if matches!(out, TapsSlice::Pending(_)) {
+            self.slices_started += 1;
+        }
+        Ok(out)
     }
 
     fn launch_local(
@@ -89,25 +98,6 @@ impl Hooks for PackSpy<'_> {
         Hooks::launch_local(self.inner, rows, picks, head, taps, peek)
     }
 
-    fn logits_local(
-        &mut self,
-        rows: &[Row],
-        picks: &[u32],
-        taps: bool,
-        peek: bool,
-    ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
-        self.record(rows);
-        Hooks::logits_local(self.inner, rows, picks, taps, peek)
-    }
-
-    fn start_slice(&mut self, rows: &[Row], slices: usize) -> Result<TapsSlice, Error> {
-        let out = Hooks::start_slice(self.inner, rows, slices)?;
-        if matches!(out, TapsSlice::Pending(_)) {
-            self.slices_started += 1;
-        }
-        Ok(out)
-    }
-
     fn resume_slice(
         &mut self,
         state: &mut tessera_run::SlicedPlan,
@@ -118,6 +108,21 @@ impl Hooks for PackSpy<'_> {
             self.slices_woken += 1;
         }
         Hooks::resume_slice(self.inner, state, rows, finish)
+    }
+
+    fn bounded_c_max(&self) -> Option<usize> {
+        self.c_max.or_else(|| Hooks::bounded_c_max(self.inner))
+    }
+
+    fn logits_local(
+        &mut self,
+        rows: &[Row],
+        picks: &[u32],
+        taps: bool,
+        peek: bool,
+    ) -> Result<(Vec<f32>, usize, Option<TapsBuf>), Error> {
+        self.record(rows);
+        Hooks::logits_local(self.inner, rows, picks, taps, peek)
     }
 }
 
@@ -597,4 +602,38 @@ pub fn packed_decode_interleave() {
     );
     assert!(spy.packed > 0, "expected packed prefill after wake");
     assert_eq!(ids_of(&g), swant);
+}
+
+/// Oversized sole prompt returns `NoRoom` instead of pause livelock.
+pub fn packed_no_room() {
+    let hs = host_settings();
+    let f = Fixture::open(2, 4, 2, 2, (389, 397));
+    let big = ramp_ids(f.page * 2 + 2, 3, 1, 64);
+    let small = ramp_ids(4, 5, 2, 64);
+    let (mut target, mut drafter) = f.pair(&hs);
+    assert_eq!(
+        tessera_engine::testing::set_pool_pages(&mut target, 2, 2),
+        2
+    );
+    drafter.lanes_mut().unwrap().set_pool(2);
+    let mut spy = PackSpy::new(&mut target);
+    spy.c_max = Some(f.page);
+    let mut batch = BatchMtp::new(&mut spy, &mut drafter, 2)
+        .unwrap()
+        .with_prefill_chunk(f.page * 3)
+        .with_knobs(|k, n| ((k, n) == ("batch", "prefill_order")).then_some(1))
+        .with_admit_headroom(0);
+    let (s0, _) = sink();
+    let (s1, _) = sink();
+    batch.submit(req(&big, 4), s0);
+    batch.submit(req(&small, 4), s1);
+    let err = batch.step();
+    assert!(
+        matches!(err, Err(Error::Kept(tessera_engine::kv::Error::NoRoom(_)))),
+        "expected NoRoom, got {err:?}"
+    );
+    assert_eq!(batch.prefilling.len(), 1);
+    assert!(batch.active.is_empty() && batch.core.waiting.is_empty());
+    drop(batch);
+    assert!(spy.launches.is_empty());
 }
