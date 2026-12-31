@@ -145,7 +145,7 @@ crate_test_limits = [
     { path = "frontend/http/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/loopguard/", max = 24, reason = "Measured 24. Target 15." },
     { path = "frontend/overlay/", max = 20, reason = "Measured 20. Target 15." },
-    { path = "frontend/realtime/", max = 16, reason = "Measured 16 after sharing the segment merge with the codec. Target 15." },
+    { path = "frontend/realtime/", max = 15, reason = "Measured 15. Target 15." },
     { path = "frontend/recipe/", max = 30, reason = "Measured 30. Target 15." },
     { path = "frontend/routes/", max = 23, reason = "Measured 23. Target 15." },
     { path = "frontend/script/", max = 16, reason = "Measured 16. Target 15." },
@@ -213,7 +213,7 @@ hash_comment_files = ["*.toml", "*.yml", "*.yaml", "*.sh", ".githooks/*", "tools
 # File types the repository may hold, as `hash_comment_files` patterns.
 # The code is pure Rust, apart from GPU kernels.
 file_types = [
-    "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.kernel", "*.js",
+    "*.rs", "*.metal", "*.cu", "*.cuh", "*.h", "*.axk", "*.kernel", "*.js",
     "*.toml", "*.lock", "*.md", "*.txt", "*.json", "*.jinja", "*.yml", "*.yaml",
     "*.sh", ".githooks/*", ".gitignore", "LICENSE", "tools/scripts/ci-plan.jq",
     "tools/inspect/src/page.css", "tools/inspect/src/pump.js", "tools/publish/npm/tesserax.js",
