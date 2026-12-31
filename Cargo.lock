@@ -3011,6 +3011,7 @@ dependencies = [
  "tessera-tasks",
  "tessera-tern",
  "tessera-testkit",
+ "tessera-tokenize",
  "ureq",
 ]
 

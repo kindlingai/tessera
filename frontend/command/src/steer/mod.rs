@@ -240,5 +240,8 @@ impl Run<Source> for SteerDump {
     }
 }
 
+mod math;
+mod probe;
+
 #[cfg(test)]
 mod steer_test;
