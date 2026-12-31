@@ -177,6 +177,10 @@ impl<'a> Parity<'a> {
             };
             let (mut error, mut signal) = (0.0f64, 0.0f64);
             for (g, w) in out.slot.form.unpack_all(bytes).iter().zip(want) {
+                // A masked value is -inf in both.
+                if w.is_infinite() && g == w {
+                    continue;
+                }
                 error += f64::from(g - w).powi(2);
                 signal += f64::from(*w).powi(2);
             }
