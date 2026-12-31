@@ -26,7 +26,7 @@ const K768_WIDE_SMEM: usize = 1636 * 4;
 const K768_X_ELEMS: usize = 4 * 768;
 const K768_GRP_SMEM_BASE: usize = K768_WIDE_SMEM + 4 * 8 + 4 * 4;
 const K768_TC8_SMEM: usize = 27_824;
-const K768_TC16_SMEM: usize = 40_112;
+const K768_TC8_HYB_SMEM: usize = 29_872;
 
 fn k768_grp_smem(x_bf16: bool) -> usize {
     K768_GRP_SMEM_BASE + K768_X_ELEMS * if x_bf16 { 2 } else { 4 }
@@ -169,6 +169,9 @@ fn common_defs(
         if k.k768_tc {
             defs.push(("MX4_K768_TC", 1));
             defs.push(("MX4_K768_XROWS", k.k768_xrows()));
+            if k.grp_bm > 8 {
+                defs.push(("MX4_K768_HYB", 1));
+            }
             if k.grp_bn128 {
                 defs.push(("MX4_K768_BN128", 1));
             }
@@ -244,12 +247,12 @@ impl CudaPickedMxfp4 {
     }
 
     fn k768_xrows(&self) -> usize {
-        if self.grp_bm <= 8 { 8 } else { 16 }
+        8
     }
 
     fn max_blk(&self) -> u32 {
         if self.k768_tc {
-            if self.grp_bm <= 8 { 3 } else { 2 }
+            3
         } else if self.is_k768()
             && (self.kind == PickKind::Wide || (self.kind == PickKind::Grp && self.x_bf16))
         {
@@ -281,7 +284,7 @@ impl CudaPickedMxfp4 {
             if self.grp_bm <= 8 {
                 K768_TC8_SMEM
             } else {
-                K768_TC16_SMEM
+                K768_TC8_HYB_SMEM
             }
         } else if self.is_k768() {
             if self.kind == PickKind::Grp {

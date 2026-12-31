@@ -596,11 +596,11 @@ fn picked_mxfp4_k768_tc() {
     let sm75 = cuda_sized("sm_75", "NVIDIA T4", 40, 300e9, None);
     let g = picked_graph(PickSpec::new(512, 10, 4096, 768).fl(3), None);
     let dev = mxfp4_dev(&gb10, true, Compute::Bf16);
-    for (rows, xrows, bn128, smem, across, bm) in [
-        (4u64, 8usize, false, 27_824usize, 64usize, 8usize),
-        (8, 8, true, 27_824, 32, 8),
-        (16, 16, true, 40_112, 32, 16),
-        (32, 16, true, 40_112, 32, 32),
+    for (rows, xrows, hyb, bn128, smem, across, bm) in [
+        (4u64, 8usize, false, false, 27_824usize, 64usize, 8usize),
+        (8, 8, false, true, 27_824, 32, 8),
+        (16, 8, true, true, 29_872, 32, 16),
+        (32, 8, true, true, 29_872, 32, 32),
     ] {
         let p = lower(&g, 0, &[(Rows, rows)], &dev).unwrap();
         assert_eq!(p.steps[0].kernel.sizes()[2], bm);
@@ -614,6 +614,7 @@ fn picked_mxfp4_k768_tc() {
         let txt = step_text(s);
         assert!(txt.contains("#define MX4_K768_TC 1"));
         assert!(txt.contains(&format!("#define MX4_K768_XROWS {xrows}")));
+        assert_eq!(txt.contains("#define MX4_K768_HYB 1"), hyb);
         assert_eq!(txt.contains("#define MX4_K768_BN128 1"), bn128);
     }
     let mut off = dev.clone();
@@ -654,12 +655,21 @@ fn picked_mxfp4_k768_tc() {
             .unwrap()
     };
     let mx4 = named("mxfp4").expect("mxfp4 form");
-    // Covers nr=1..20, OOB, and tail N=130.
-    let mut ids = Vec::with_capacity(64);
-    for (e, cnt) in [(0u32, 20usize), (1, 16), (2, 8), (3, 3), (4, 2), (5, 1)] {
+    // Covers nr=1..32, OOB, BF16/F32 IO, and tail N=130.
+    let mut ids = Vec::with_capacity(128);
+    for (e, cnt) in [
+        (0u32, 32usize),
+        (1, 27),
+        (2, 20),
+        (3, 16),
+        (4, 8),
+        (5, 3),
+        (6, 2),
+        (7, 1),
+    ] {
         ids.extend(std::iter::repeat_n(e, cnt));
     }
-    ids.extend([99u32; 14]);
+    ids.extend([99u32; 19]);
     for (n, fl) in [(130u64, 3u8), (256, 1), (130, 0)] {
         let s = PickSpec::new(8, 2, n, 768).fl(fl);
         let mut rng = Noise(901 + n + u64::from(fl));
@@ -669,10 +679,10 @@ fn picked_mxfp4_k768_tc() {
         let w_rt = mx4.roundtrip(&w_raw);
         let w_packed = mx4.pack(&w_rt);
         let act = if s.bf16 { BF16_FORM } else { F32_FORM };
-        let x_raw: Vec<f32> = (0..32 * 768).map(|_| rng.draw() * 0.5).collect();
+        let x_raw: Vec<f32> = (0..64 * 768).map(|_| rng.draw() * 0.5).collect();
         let x_rt = act.roundtrip(&x_raw);
-        let want = picked_reference(&w_rt, &x_rt, &ids, s, 32, (0, 8));
-        let got = run_tc(s, 32, &w_packed, &x_rt, &ids);
+        let want = picked_reference(&w_rt, &x_rt, &ids, s, 64, (0, 8));
+        let got = run_tc(s, 64, &w_packed, &x_rt, &ids);
         let tol = if s.relu2 { 1.5 } else { 0.25 };
         close(&got, &want, tol, 0.9999, &format!("k768_tc n={n} fl={fl}"));
     }
