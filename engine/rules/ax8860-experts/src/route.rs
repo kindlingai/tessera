@@ -68,8 +68,8 @@ fn consts(width: usize, scale: f32) -> Vec<(&'static str, Const)> {
 
 fn draft(tree: &Tree, at: T, ids: T, site: Site) -> Option<Draft> {
     let sites::Top { rows, width, k, .. } = site.top;
-    // An id is exact in 3 bytes.
-    if width >= 1 << (8 * DIGITS - 1) || tree.node(ids).form.name() != "u32" {
+    // An id has 22 bits below 1.5 * 2^23.
+    if width >= 1 << (8 * DIGITS - 2) || tree.node(ids).form.name() != "u32" {
         return None;
     }
     let fp32 = |t: T| is_bf16(tree.node(t).form).map(|narrow| usize::from(!narrow));

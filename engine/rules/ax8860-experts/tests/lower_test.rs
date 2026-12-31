@@ -9,79 +9,81 @@ use tessera_testkit::graphs::{
     Bias, Gates, PickKind, PickedRows, Route, moe_layer, picked_rows, route,
 };
 
-fn check(g: &Graph, form: &str, rows: [u64; 2], rules: &[&str]) {
-    let mut parity = Parity::new(g, Pins::all(named(form).unwrap()).activations(BF16_FORM));
-    for m in rows {
+fn check(g: &Graph, form: &str, rules: &[&str]) {
+    let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
+    let pins = pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM);
+    let mut parity = Parity::new(g, pins);
+    for m in [1, 9] {
         let x = parity.inputs(&[(Rows, m)]);
-        let error = parity.step(&[(Rows, m)], &x, rules);
-        assert!(error < 1e-2, "{form}, {m} rows: {error}");
+        assert!(parity.step(&[(Rows, m)], &x, rules) < 1e-2, "{form}, {m}");
     }
 }
 
 #[test]
 fn routed_experts_match() {
     let rules = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
-    for (sizes, rows) in [([12, 8, 400, 272], [1, 5]), ([9, 3, 528, 80], [1, 9])] {
-        let g = moe_layer(&[Dim::bounded(Rows, 64)], sizes);
-        check(&g, "bf16", rows, &rules);
+    for (form, sizes) in [
+        ("bf16", [12, 8, 400, 272]),
+        ("mxfp4p", [9, 1, 576, 512]),
+        ("mxfp8p", [9, 3, 768, 512]),
+    ] {
+        check(&moe_layer(&[Dim::bounded(Rows, 64)], sizes), form, &rules);
     }
 }
 
 #[test]
 fn single_products_match() {
-    for (form, kind, k, n) in [
-        ("bf16", PickKind::Plain, 528, 144),
-        ("mxfp4p", PickKind::Mix, 1088, 80),
-        ("mxfp8p", PickKind::Gated, 1280, 80),
-    ] {
+    for kind in [PickKind::Plain, PickKind::Mix, PickKind::Gated] {
         let mut g = picked_rows(&PickedRows {
             kind,
             experts: 9,
             top_k: 6,
-            k,
-            n,
+            k: 576,
+            n: 80,
             max_rows: 64,
         });
         // The matmul needs its inputs without scales of one.
-        for at in 0..g.nodes.len() {
-            if g.nodes[at].op == Op::Row(Row(vec![Stage::Scale(1.0)])) {
-                let from = g.nodes[at].args[0];
-                let used = g.nodes.iter_mut().flat_map(|n| &mut n.args);
-                used.filter(|a| a.0 as usize == at).for_each(|a| *a = from);
-            }
+        let nodes = g.nodes.clone();
+        for a in g.nodes.iter_mut().flat_map(|n| &mut n.args) {
+            let n = &nodes[a.0 as usize];
+            let one = n.op == Op::Row(Row(vec![Stage::Scale(1.0)]));
+            *a = if one { n.args[0] } else { *a };
         }
-        check(&g, form, [1, 9], &["ax8860_experts"]);
+        check(&g, "mxfp4p", &["ax8860_experts"]);
     }
 }
 
 #[test]
 fn routers_match() {
-    // Rounded scores have ties.
-    for (width, top_k, bias, gates) in [
-        (100, 7, Bias::None, Gates::None),
-        (128, 8, Bias::Input, Gates::Sum),
-        (264, 6, Bias::Input, Gates::Picked),
-        (40, 4, Bias::None, Gates::Softmax),
+    for (width, top_k, bias, gates, scale) in [
+        (100, 7, Bias::None, Gates::None, 1.0),
+        (61, 4, Bias::Input, Gates::Sum, 2.5),
+        (264, 6, Bias::Input, Gates::Picked, 1.0),
+        (40, 4, Bias::None, Gates::Softmax, 1.0),
     ] {
+        // Row 1 sums to 0. Row 2 has two scores.
+        let hard = |(i, v): (usize, &f32)| match (i / width, i % width) {
+            (1, c) => [200.0, 100.0, -100.0, -200.0].get(c).map_or(-900.0, |v| *v),
+            (2, c) if c != 5 && c != width - 1 => f32::NEG_INFINITY,
+            _ => (v * 4.0).round(),
+        };
         let [wide, narrow] = [false, true].map(|bf16| {
             route(&Route {
-                width,
+                width: width as u64,
                 top_k,
                 max_rows: 64,
                 bf16,
                 bias,
                 gates,
-                scale: 1.0,
+                scale,
             })
         });
         for (m, planned) in [(1, &narrow), (9, &wide), (64, &narrow)] {
             let mut parity = Parity::new(&wide, Pins::all(BF16_FORM));
             (parity.planned, parity.device.compute) = (planned, Compute::Bf16);
             let mut x = parity.inputs(&[(Rows, m)]);
-            for t in &mut x {
-                let ties = t.floats().unwrap().iter().map(|v| (v * 4.0).round());
-                *t = Tensor::f32(t.shape.clone(), ties.collect());
-            }
+            let scores = x[0].floats().unwrap().iter().enumerate().map(hard);
+            x[0] = Tensor::f32(x[0].shape.clone(), scores.collect());
             assert!(parity.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-6);
         }
     }

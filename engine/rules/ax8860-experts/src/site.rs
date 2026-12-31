@@ -98,7 +98,7 @@ impl Experts {
         let pick = site.picked?;
         let shape = &tree.node(ids).shape;
         let picks = if shape.len() > 1 { *shape.last()? } else { 1 };
-        if pick.repeat != 1 && pick.repeat != picks {
+        if picks == 0 || (pick.repeat != 1 && pick.repeat != picks) {
             return None;
         }
         Some(Self {

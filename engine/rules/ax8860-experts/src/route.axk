@@ -55,6 +55,7 @@ if write_ids == 1 {
 # Scores are less than 2^126 here, so all sums are finite.
 const one_value = teng.fp32(1.0)
 const minus_value = teng.fp32(-1.0)
+const half_value = teng.fp32(0.5)
 const huge_value = teng.fp32(85070591730234615865843651857942052864.0)
 const twice_value = teng.fp32(170141183460469231731687303715884105728.0)
 # The sum of this value and a number has the number, rounded, in its low bytes.
@@ -93,6 +94,7 @@ def pick(x, y, got, places, size, one, huge, twice, exact, unit) {
         top[:] = teng.row_max(x) on teng[unit]
         # key is column - width for the largest scores, and 0 for the others.
         d[:] = teng.sub(top, x) on teng[unit]
+        # The unit has no subnormal values, so d is 0 or 1.
         d[:] = teng.mul_min(d, huge, one) on teng[unit]
         key[:] = teng.mul_sub(d, left, left) on teng[unit]
         low[:] = teng.row_min(key) on teng[unit]
@@ -157,22 +159,26 @@ def share(shares, got, size, one, huge, unit) {
         sum[:] = teng.add(sum, part[i, :, :]) on teng[unit]
     }
     if mode == 1 {
-        # A sum of 0 becomes 1, so the gates are 0.
+        # other is 0 for a sum of 0, and 1 for the others.
         other[:] = teng.mul(sum, minus) on teng[unit]
         other[:] = teng.max(other, sum) on teng[unit]
         other[:] = teng.mul_min(other, huge, one) on teng[unit]
-        other[:] = teng.sub(one, other) on teng[unit]
-        sum[:] = teng.add(sum, other) on teng[unit]
+        buffer rest fp32[size, 1]
+        rest[:] = teng.sub(one, other) on teng[unit]
+        sum[:] = teng.add(sum, rest) on teng[unit]
+        sum[:] = teng.reciprocal(sum) on teng[unit]
+        sum[:] = teng.mul(sum, other) on teng[unit]
+    } else {
+        sum[:] = teng.reciprocal(sum) on teng[unit]
     }
-    sum[:] = teng.reciprocal(sum) on teng[unit]
     sum[:] = teng.mul(sum, scale) on teng[unit]
     for i in 0..picks {
         shares[:, i, :] = teng.mul(part[i, :, :], sum) on teng[unit]
     }
 }
 
-# The scores of a segment, and the values that the picks compare
-def prepare(x, y, start, count, size, one, huge) {
+# The scores of some rows, and the values that the picks compare
+def prepare(x, y, start, count, size, one, huge, unit) {
     limits = load limit_words
     minus = load minus_value
     if fp32_scores == 1 {
@@ -180,24 +186,32 @@ def prepare(x, y, start, count, size, one, huge) {
     } else {
         buffer narrow bf16[size, div_ceil(width, 16) * 16]
         load_rows(narrow, scores, start, count, size)
-        y[:, ..width] = teng.mul(narrow[:, ..width], one)
+        y[:, ..width] = teng.mul(narrow[:, ..width], one) on teng[unit]
     }
+    buffer least fp32[8]
+    least[:] = teng.mul(huge, minus) on teng[unit]
     if biased == 1 {
         shift = load bias
         if fp32_sums == 1 {
-            x[:, ..width] = teng.add(y[:, ..width], shift)
+            x[:, ..width] = teng.add(y[:, ..width], shift) on teng[unit]
         } else {
             buffer sums bf16[size, div_ceil(width, 16) * 16]
-            sums[:, ..width] = teng.add(y[:, ..width], shift)
-            x[:, ..width] = teng.mul(sums[:, ..width], one)
+            sums[:, ..width] = teng.add(y[:, ..width], shift) on teng[unit]
+            x[:, ..width] = teng.mul(sums[:, ..width], one) on teng[unit]
         }
-        x[:] = teng.min(x, fp32[1, columns] of limits)
+        x[:] = teng.min(x, fp32[1, columns] of limits) on teng[unit]
+        # This also sets the columns after the last score.
+        y[:] = teng.min(y, fp32[1, columns] of limits) on teng[unit]
+        y[:] = teng.max(y, fp32[1] of least[..1]) on teng[unit]
     } else {
-        x[:] = teng.min(y, fp32[1, columns] of limits)
+        x[:] = teng.min(y, fp32[1, columns] of limits) on teng[unit]
     }
-    buffer least fp32[8]
-    least[:] = teng.mul(huge, minus)
-    x[:] = teng.max(x, fp32[1] of least[..1])
+    if empty_zero == 0 {
+        # A score of -inf stays larger than a pick.
+        half = load half_value
+        least[:] = teng.mul(least, half) on teng[unit]
+    }
+    x[:] = teng.max(x, fp32[1] of least[..1]) on teng[unit]
 }
 
 for block in 0..div_ceil(batch, rows) {
@@ -207,48 +221,58 @@ for block in 0..div_ceil(batch, rows) {
     let count = begin + (core + 1) * here / cores - start
     segment {
         if count > 0 {
-            # The reductions need two rows.
+            # The reductions of a unit need 2 to 8 rows.
             let size = max(count, 2)
-            let groups = min(4, size / 2)
+            let groups = div_ceil(size, 8)
+            let most = div_ceil(size, groups)
             one = load one_value
             huge = load huge_value
             twice = load twice_value
             exact = load exact_value
-            buffer x fp32[size, columns]
-            buffer y fp32[size, columns]
-            buffer got fp32[picks, size, 1]
-            buffer shares fp32[size, picks, beat]
-            buffer places fp32[size, picks, digits + 1, beat]
-            prepare(x, y, start, count, size, one, huge)
+            # Each unit has its own buffers, so no unit waits.
+            buffer x[groups] fp32[most, columns]
+            buffer y[groups] fp32[most, columns]
+            buffer got[groups] fp32[picks, most, 1]
+            buffer shares[groups] fp32[most, picks, beat]
+            buffer places[groups] fp32[most, picks, digits + 1, beat]
             for g in 0..groups {
                 let from = g * size / groups
-                let to = (g + 1) * size / groups
-                pick(x[from..to, :], y[from..to, :], got[:, from..to, :], places[from..to, :, :, :], to - from, one, huge, twice, exact, g)
+                let own = (g + 1) * size / groups - from
+                prepare(x[g][..own, :], y[g][..own, :], start + from, min(own, count), own, one, huge, g)
+            }
+            for g in 0..groups {
+                let own = (g + 1) * size / groups - g * size / groups
+                pick(x[g][..own, :], y[g][..own, :], got[g][:, ..own, :], places[g][..own, :, :, :], own, one, huge, twice, exact, g)
                 if mode > 0 {
-                    share(shares[from..to, :, :], got[:, from..to, :], to - from, one, huge, g)
+                    share(shares[g][..own, :, :], got[g][:, ..own, :], own, one, huge, g)
                 }
             }
-            if mode > 0 {
-                if fp32_gates == 1 {
-                    let first = fp32[size * picks, beat] of shares
-                    packed = dau.pack(first[:, ..1])
-                    let own = fp32[size, picks] of packed
-                    gates[start..+count, :] = store own[..count, :]
-                } else {
-                    buffer narrow bf16[size * picks, 16]
-                    let wide = fp32[size * picks, beat] of shares
-                    narrow[:, ..beat] = teng.mul(wide, one)
-                    packed = dau.pack(narrow[:, ..1])
-                    let own = bf16[size, picks] of packed
-                    gates[start..+count, :] = store own[..count, :]
+            for g in 0..groups {
+                let from = g * size / groups
+                let here = min((g + 1) * size / groups - from, count)
+                let to = start + from
+                if mode > 0 {
+                    if fp32_gates == 1 {
+                        let first = fp32[most * picks, beat] of shares[g]
+                        packed = dau.pack(first[..here * picks, ..1])
+                        let own = fp32[here, picks] of packed
+                        gates[to..+here, :] = store own
+                    } else {
+                        buffer narrow bf16[here * picks, 16]
+                        let wide = fp32[most * picks, beat] of shares[g]
+                        narrow[:, ..beat] = teng.mul(wide[..here * picks, :], one) on teng[g]
+                        packed = dau.pack(narrow[:, ..1])
+                        let own = bf16[here, picks] of packed
+                        gates[to..+here, :] = store own
+                    }
                 }
-            }
-            if write_ids == 1 {
-                # The first byte of each beat
-                let firsts = u8[size * picks * (digits + 1), 32] of places
-                packed_ids = dau.pack(firsts[:, ..1])
-                let own = s32[size, picks] of packed_ids
-                ids[start..+count, :] = store own[..count, :]
+                if write_ids == 1 {
+                    # The first byte of each beat
+                    let firsts = u8[most * picks * (digits + 1), 32] of places[g]
+                    packed_ids = dau.pack(firsts[..here * picks * (digits + 1), ..1])
+                    let own = s32[here, picks] of packed_ids
+                    ids[to..+here, :] = store own
+                }
             }
         }
     }
