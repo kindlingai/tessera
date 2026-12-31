@@ -180,4 +180,121 @@ pub fn run_suffix_checks() {
     assert!(metric_val("tessera:spec_suffix_bypass_steps_total") > bb0);
     run_tp(false);
     dirac::run_dirac_checks();
+    run_skeleton_checks();
+}
+
+/// Tests skeleton SAM, identifier renaming, digit carry, and edit anchors.
+fn run_skeleton_checks() {
+    use tessera_speculate_core::suffix::{SuffixCfg, SuffixState};
+
+    let flat = flat_policy(6);
+    let cfg = SuffixCfg {
+        min_len: 4,
+        max_k: 64,
+        bypass_min: 6,
+        ..SuffixCfg::default()
+    };
+    // JSON/table rows with fresh per-row values match skeleton.
+    let row = |id, name| [10, 11, 12, id, 13, 14, 12, name, 13, 15, 12, 16, 17, 18];
+    let mut jh = [row(1001, 2001), row(1002, 2002)].concat();
+    jh.extend_from_slice(&[10, 11, 12, 1003, 13, 14, 12, 2003]);
+    let mut st = SuffixState::new(cfg, &jh);
+    let out = st.peek_bypass(&jh, &[], &flat, 32).expect("json skeleton");
+    assert_eq!(&out[..6], &[13, 15, 12, 16, 17, 18]);
+
+    // Code identifier renaming `alpha -> beta` propagates through body.
+    let blk = |id| {
+        [
+            1, 2, 3, id, 4, 5, 6, 7, 8, 9, 10, id, 11, 12, 13, id, 14, 9, 15,
+        ]
+    };
+    let mut ch = blk(500).to_vec();
+    ch.extend_from_slice(&blk(600)[..11]);
+    let mut st_c = SuffixState::new(cfg, &ch);
+    let r = st_c.peek_bypass(&ch, &[], &flat, 32).expect("rename body");
+    assert_eq!(&r[..6], &[600, 11, 12, 13, 600, 14]);
+    ch.push(600);
+    let r2 = st_c.peek_bypass(&ch, &[], &flat, 32).expect("rename tip");
+    assert_eq!(&r2[..6], &[11, 12, 13, 600, 14, 9]);
+
+    // Single-token `Δy` and `Δ²y` delimited progressions.
+    let (d0, sep) = (50u32, 99u32);
+    let h_lin = vec![100, sep, 110, sep, 120, sep];
+    let mut st_l = SuffixState::new(cfg, &h_lin);
+    assert_eq!(
+        &st_l.peek_bypass(&h_lin, &[], &flat, 16).expect("dy")[..4],
+        &[130, sep, 140, sep]
+    );
+    let h_quad = vec![101, sep, 104, sep, 109, sep, 116, sep];
+    let mut st_sq = SuffixState::new(cfg, &h_quad);
+    assert_eq!(
+        &st_sq.peek_bypass(&h_quad, &[], &flat, 16).expect("d2y")[..4],
+        &[125, sep, 136, sep]
+    );
+
+    // Base-10 carry (`09->10`, `99->100`, mid-number, and `Δ²y`).
+    let h_pad = vec![d0, d0 + 7, sep, d0, d0 + 8, sep, d0, d0 + 9, sep];
+    let mut st_p = SuffixState::new(cfg, &h_pad);
+    assert_eq!(
+        &st_p.peek_bypass(&h_pad, &[], &flat, 16).expect("09->10")[..5],
+        &[d0 + 1, d0, sep, d0 + 1, d0 + 1]
+    );
+    let mut h_grow = Vec::new();
+    for n in 90u32..=99 {
+        h_grow.extend_from_slice(&[d0 + n / 10, d0 + n % 10, sep]);
+    }
+    let mut st_g = SuffixState::new(cfg, &h_grow);
+    assert_eq!(
+        &st_g.peek_bypass(&h_grow, &[], &flat, 16).expect("99->100")[..4],
+        &[d0 + 1, d0, d0, sep]
+    );
+    h_grow.push(d0 + 1);
+    assert_eq!(
+        &st_g.peek_bypass(&h_grow, &[], &flat, 16).expect("mid")[..4],
+        &[d0, d0, sep, d0 + 1]
+    );
+    let h_q = vec![
+        d0,
+        d0 + 1,
+        sep,
+        d0,
+        d0 + 4,
+        sep,
+        d0,
+        d0 + 9,
+        sep,
+        d0 + 1,
+        d0 + 6,
+        sep,
+    ];
+    let mut st_q = SuffixState::new(cfg, &h_q);
+    assert_eq!(
+        &st_q.peek_bypass(&h_q, &[], &flat, 16).expect("d2y carry")[..6],
+        &[d0 + 2, d0 + 5, sep, d0 + 3, d0 + 6, sep]
+    );
+
+    // Edit-copy anchor jumps 220 tokens ahead past cooldown.
+    let prompt: Vec<u32> = (1000..1600u32).collect();
+    let mut eh = prompt.clone();
+    eh.extend(1000..1012u32);
+    let mut st_e = SuffixState::new(cfg, &eh);
+    let b0 = st_e.peek_bypass(&eh, &[], &flat, 64).expect("hot copy");
+    st_e.set_direct(b0.len());
+    st_e.observe(b0.len(), b0.len());
+    eh.extend_from_slice(&b0);
+    let b1 = st_e.peek_bypass(&eh, &[], &flat, 64).expect("miss");
+    st_e.set_direct(b1.len());
+    st_e.observe(b1.len(), 0);
+    eh.extend([9001, 9002, 9003, 9004]);
+    eh.extend(1240..1246u32);
+    assert_eq!(
+        &st_e.peek_bypass(&eh, &[], &flat, 64).expect("reanchor")[..4],
+        &[1246, 1247, 1248, 1249]
+    );
+
+    // Prose stays idle and memory stays strictly under 16 MB.
+    let prose: Vec<u32> = (10_000..30_000u32).collect();
+    let mut st_pr = SuffixState::new(cfg, &prose);
+    assert!(st_pr.peek_bypass(&prose, &[], &flat, 64).is_none());
+    assert!(st_pr.memory_bytes() < 16 * 1024 * 1024);
 }
