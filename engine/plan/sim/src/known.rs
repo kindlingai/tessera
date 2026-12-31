@@ -117,7 +117,7 @@ fn arc_b70_fit() -> Fit {
 /// AX8860P constants from MaixBlade hardware measurements.
 fn ax8860p_fit() -> Fit {
     let mut f = tuned_fit(
-        [4.5e-6, 1.0e-11, 1.0e-8, 2.4e-8],
+        [27.7e-6, 1.0e-11, 1.25e-10, 2.4e-9],
         [2.0e12, 5.0e-8, 4.3e-8, 5.0e11],
         [204.0e9, 144.0e9, 180.0e9, 40.0e12, 4.0],
         [2.5e-8, 4.0e-10],
