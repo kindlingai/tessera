@@ -429,6 +429,50 @@ impl<H: Host> Batch<'_, H> {
             None => e.clear_state_snaps(slot, &[]),
         }
     }
+
+    /// Releases a non-stateful MKKV slot while retaining its isolated `Kept` prefix (`I4`).
+    ///
+    /// Pure-GQA pages (`swa_skip == 0`) retain both the hydrated `[0..prefix)` span and any
+    /// continuation tokens fed in `history`. Sparse-SWA pages (`swa_skip > 0`) retain only the
+    /// `[0..prefix)` hydrated global KV span so follow-up requests always resume cleanly with
+    /// `swa_skip = page.n_tokens` and zero SWA position drift. Never spills to shared disk KV
+    /// because the slot's namespace tag is `MONGREL_NAMESPACE_TAG` (`2`).
+    pub(super) fn release_mongrel_slot(
+        &mut self,
+        slot: u32,
+        page: &tessera_engine_hooks::MongrelPage,
+        history: &[u32],
+    ) {
+        self.coalesce_cuts[slot as usize].clear();
+        let floor = std::mem::take(&mut self.slot_floor[slot as usize]);
+        let swa_skip = self.engine.mongrel_swa_skip(slot);
+        self.engine.set_slot_visual(slot, None);
+        self.engine.clear_mongrel(slot);
+        self.engine.reset_slot(slot);
+        let exact = self.exact_reuse();
+        if let Some(kept) = &mut self.kept {
+            let suffix = if swa_skip == 0 { history } else { &[] };
+            let key = if !exact && floor > 0 {
+                Vec::new()
+            } else {
+                page.cache_key_tokens(suffix)
+            };
+            let written = key.len();
+            if exact {
+                kept.finish_exact_key(slot, key, Vec::new(), (0, written));
+                kept.set_exact_floor(slot, floor);
+            } else {
+                kept.finish_key(slot, key);
+            }
+        } else {
+            self.free.push(slot);
+        }
+        let e = &mut *self.engine;
+        match self.kept.as_mut() {
+            Some(k) => k.release(e, slot, |e, n| e.host_snap_fits(n), H::clear_state_snaps),
+            None => e.clear_state_snaps(slot, &[]),
+        }
+    }
 }
 
 /// Decodes first, then prompts contiguously within the budget.

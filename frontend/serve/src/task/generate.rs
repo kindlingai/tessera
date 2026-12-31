@@ -65,6 +65,7 @@ super::serve_entry!("generate" {
         super::mongrel::ROPE_BASE,
         super::mongrel::ROPE_DIM,
         super::mongrel::ROPE_STYLE,
+        super::mongrel::IMMUTABLE_CACHE,
     ],
     open,
 });

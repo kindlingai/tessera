@@ -453,6 +453,18 @@ impl Kept {
         self.admit_key((&text_key(prompt), ns), limit, mode)
     }
 
+    /// Admits a slot using a pre-built `u128` prefix key and isolated namespace
+    /// (used for `I4` isolated MongrelKV `Kept` prefix reuse).
+    pub fn admit_key_scoped(
+        &mut self,
+        key: &[u128],
+        ns: SteerNamespace,
+        limit: usize,
+        mode: (bool, usize),
+    ) -> Option<ExactAdopt> {
+        self.admit_key((key, ns), limit, mode)
+    }
+
     pub(crate) fn admit_key(
         &mut self,
         prompt: Prompt<'_>,

@@ -1,16 +1,475 @@
 //! MongrelKV v1/v2 binary page loading and security verification.
 
+use crate::mongrel_cache::{
+    CachedVerifiedPage, DigestCacheKey, ImmutablePathKey, compute_allowed_dirs_digest,
+    compute_policy_static_digest, estimate_payload_bytes, materialize_cached_page,
+};
+pub use crate::mongrel_cache::{MongrelCacheHandle, MongrelCacheStats};
 use mongrelkv::{
     CascadeStatePage, KvQuantKind, MAX_HYBRID_PAGE_BYTES, MAX_MKKV_BLOB_BYTES, MemoryPageManifest,
     MkkvLayer, MkkvPage, MongrelKvScope, PageFormat, PageSecurityPolicy, Qwen4StatePage, RopeStyle,
-    constant_time_eq, crc32_ieee, decode_mkkv_with_options, dequantize_mkkv_layer_to_f32,
-    escape_standard_cache_salt, parse_manifest_json, read_confined_page_bundle, sha256_hex,
-    try_compute_prefix_cache_isolation_salt, verify_page_security,
+    bf16_is_non_finite, constant_time_eq, crc32_ieee, decode_mkkv_with_options,
+    escape_standard_cache_salt, f16_is_non_finite, parse_manifest_json, read_confined_page_bundle,
+    sha256_hex, try_compute_prefix_cache_isolation_salt, verify_page_security,
 };
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tessera_kv::SteerNamespace;
 
 /// Canonical wire scope ID for architecture-agnostic global-only MKKV pages (`"generic_global"`).
 pub const MKKV_SCOPE_ID_GENERIC_GLOBAL: u8 = 8;
 const MKKV_GENERIC_GLOBAL_MAX_LAYERS: usize = 64;
+
+/// Isolated `SteerNamespace` tag byte reserved exclusively for MongrelKV prefix cache entries
+/// (strictly disjoint from standard `0` and steering `1`).
+pub const MONGREL_NAMESPACE_TAG: u8 = 2;
+
+/// Zero-copy layer metadata extracted during metadata-only MKKV header parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MkkvLayerMeta {
+    pub layer_id: u16,
+    pub head_dim: u16,
+    pub is_global: bool,
+    pub quant: KvQuantKind,
+}
+
+/// Zero-copy metadata parsed from a MongrelKV page header without allocating or copying
+/// multi-megabyte tensor payloads (`I6` metadata-only fast path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MongrelPageMeta {
+    pub format: PageFormat,
+    pub n_tokens: u32,
+    pub scope_id: Option<u8>,
+    pub n_kv_heads: u32,
+    pub head_dim: u32,
+    pub is_mixed_v2: bool,
+    pub quant: Option<KvQuantKind>,
+    pub mkkv_layers: Vec<MkkvLayerMeta>,
+    pub n_layers: u32,
+    pub n_attn: u32,
+    pub n_recurrent: u32,
+    pub has_mtp: u8,
+    pub hc: u32,
+    pub enable_thinking: u8,
+}
+
+/// Validates one decoded MKKV layer's wire bytes in place without allocating a throwaway FP32
+/// buffer (eliminates the `scope_id=8` double-dequantization overhead).
+fn validate_mkkv_layer_in_place(layer: &MkkvLayer, quant: KvQuantKind) -> Result<(), MongrelError> {
+    let validate_tensor = |data: &[u8], scales: &[u8], label: &str| -> Result<(), MongrelError> {
+        match quant {
+            KvQuantKind::Bf16 => {
+                for c in data.as_chunks::<2>().0 {
+                    let bits = u16::from_le_bytes(*c);
+                    if bf16_is_non_finite(bits) {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} BF16 payload contains non-finite value (0x{bits:04x})"
+                        ))));
+                    }
+                }
+            }
+            KvQuantKind::Int8Group32 => {
+                for (grp, sb) in data
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(scales.as_chunks::<2>().0)
+                {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if (s_bits & 0x8000) != 0 {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} int8_g32 scale contains negative FP16 value (0x{s_bits:04x})"
+                        ))));
+                    }
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} int8_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                        ))));
+                    }
+                    if grp.contains(&0x80u8) {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} int8_g32 contains non-canonical quantized value -128"
+                        ))));
+                    }
+                    if s_bits == 0 && grp.iter().any(|&b| b != 0) {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} int8_g32 has zero scale with non-zero quantized element"
+                        ))));
+                    }
+                }
+            }
+            KvQuantKind::Int4Group32 => {
+                for sb in scales.as_chunks::<2>().0 {
+                    let s_bits = u16::from_le_bytes(*sb);
+                    if f16_is_non_finite(s_bits) {
+                        return Err(MongrelError::Codec(mongrelkv::Error::Validation(format!(
+                            "{label} int4_g32 scale contains non-finite FP16 value (0x{s_bits:04x})"
+                        ))));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    validate_tensor(&layer.k_data, &layer.k_scales_f16, "MKKV K")?;
+    validate_tensor(&layer.v_data, &layer.v_scales_f16, "MKKV V")?;
+    Ok(())
+}
+
+/// Zero-copy metadata-only parse of `blob` (`MKKV` v1/v2 including `scope_id=8`, `MHSP` v1/v2,
+/// or `CHSP` v1/v2). Validates header geometry, descriptor bounds, and size caps without copying
+/// or dequantizing multi-MB tensor payloads.
+pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelError> {
+    let format = PageFormat::detect(blob)?;
+    match format {
+        PageFormat::Mkkv => {
+            if blob.len() < mongrelkv::MKKV_HEADER_BYTES {
+                return Err(MongrelError::Validation("MKKV header truncated".into()));
+            }
+            if blob.len() > MAX_MKKV_BLOB_BYTES {
+                return Err(MongrelError::Validation(format!(
+                    "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                    blob.len()
+                )));
+            }
+            let version = u16::from_le_bytes([blob[4], blob[5]]);
+            let scope_id = blob[6];
+            let quant_byte = blob[7];
+            let group_size = u16::from_le_bytes([blob[8], blob[9]]);
+            let n_kv_heads = u16::from_le_bytes([blob[10], blob[11]]);
+            let n_tokens = u32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+            let n_layers = usize::from(u16::from_le_bytes([blob[16], blob[17]]));
+            let flags = u16::from_le_bytes([blob[18], blob[19]]);
+            if flags != 0 {
+                return Err(MongrelError::Validation(format!(
+                    "unsupported non-zero MKKV flags 0x{flags:04x}"
+                )));
+            }
+            if n_tokens == 0 || n_kv_heads == 0 {
+                return Err(MongrelError::Validation(
+                    "MKKV n_tokens and n_kv_heads must be >= 1".into(),
+                ));
+            }
+            let is_generic = scope_id == MKKV_SCOPE_ID_GENERIC_GLOBAL;
+            let legacy_scope = if is_generic {
+                if n_layers == 0 || n_layers > MKKV_GENERIC_GLOBAL_MAX_LAYERS {
+                    return Err(MongrelError::Validation(format!(
+                        "MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_GENERIC_GLOBAL_MAX_LAYERS}"
+                    )));
+                }
+                None
+            } else {
+                let s = MongrelKvScope::from_wire_id(scope_id)?;
+                if n_layers != s.layer_ids().len() {
+                    return Err(MongrelError::Validation(format!(
+                        "MKKV layer count ({n_layers}) does not match scope {} ({})",
+                        s.as_str(),
+                        s.layer_ids().len()
+                    )));
+                }
+                Some(s)
+            };
+            let is_mixed_v2 = match version {
+                1 => false,
+                2 => {
+                    if quant_byte != mongrelkv::MKKV_QUANT_MIXED_V2 || group_size != 0 {
+                        return Err(MongrelError::Validation(
+                            "MKKV v2 header quant_id/group_size invalid".into(),
+                        ));
+                    }
+                    true
+                }
+                other => {
+                    return Err(MongrelError::Validation(format!(
+                        "unsupported MKKV version {other}"
+                    )));
+                }
+            };
+            let page_quant = if is_mixed_v2 {
+                KvQuantKind::Bf16
+            } else {
+                let q = KvQuantKind::from_v1_u8(quant_byte).ok_or_else(|| {
+                    MongrelError::Validation(format!("unknown MKKV v1 quant_id {quant_byte}"))
+                })?;
+                if group_size != q.group_size() {
+                    return Err(MongrelError::Validation(
+                        "MKKV v1 group_size mismatch".into(),
+                    ));
+                }
+                q
+            };
+
+            let mut pos = mongrelkv::MKKV_HEADER_BYTES;
+            let mut prev_lid: Option<u16> = None;
+            let mut expanded_fp32_bytes = 0usize;
+            let mut layers = Vec::with_capacity(n_layers);
+            for idx in 0..n_layers {
+                let (layer_id, head_dim, is_global, lq, k_len, v_len, ks_len, vs_len) =
+                    if !is_mixed_v2 {
+                        let end = pos
+                            .checked_add(mongrelkv::MKKV_V1_LAYER_DESC_BYTES)
+                            .ok_or_else(|| {
+                                MongrelError::Validation("MKKV offset overflow".into())
+                            })?;
+                        let d = blob.get(pos..end).ok_or_else(|| {
+                            MongrelError::Validation("MKKV truncated v1 descriptor".into())
+                        })?;
+                        pos = end;
+                        let lid = u16::from_le_bytes([d[0], d[1]]);
+                        let hd = u16::from_le_bytes([d[2], d[3]]);
+                        if d[5] != 0 || (d[4] != 0 && d[4] != 1) {
+                            return Err(MongrelError::Validation(format!(
+                                "MKKV v1 layer {lid} invalid is_global/reserved flags"
+                            )));
+                        }
+                        if is_generic && d[4] != 1 {
+                            return Err(MongrelError::Validation(format!(
+                                "MKKV v1 generic_global layer {lid} requires is_global=1"
+                            )));
+                        }
+                        (
+                            lid,
+                            hd,
+                            d[4] == 1,
+                            page_quant,
+                            u32::from_le_bytes([d[6], d[7], d[8], d[9]]) as usize,
+                            u32::from_le_bytes([d[10], d[11], d[12], d[13]]) as usize,
+                            u32::from_le_bytes([d[14], d[15], d[16], d[17]]) as usize,
+                            u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize,
+                        )
+                    } else {
+                        let end = pos
+                            .checked_add(mongrelkv::MKKV_V2_LAYER_DESC_BYTES)
+                            .ok_or_else(|| {
+                                MongrelError::Validation("MKKV offset overflow".into())
+                            })?;
+                        let d = blob.get(pos..end).ok_or_else(|| {
+                            MongrelError::Validation("MKKV truncated v2 descriptor".into())
+                        })?;
+                        pos = end;
+                        let lid = u16::from_le_bytes([d[0], d[1]]);
+                        let hd = u16::from_le_bytes([d[2], d[3]]);
+                        let lq = KvQuantKind::from_v2_u8(d[4]).ok_or_else(|| {
+                            MongrelError::Validation(format!(
+                                "MKKV v2 invalid layer_quant_id {}",
+                                d[4]
+                            ))
+                        })?;
+                        if usize::from(d[5]) != usize::from(lq.group_size())
+                            || d[6] != 0
+                            || d[7] != 0
+                        {
+                            return Err(MongrelError::Validation(format!(
+                                "MKKV v2 layer {lid} invalid group_size or reserved bytes"
+                            )));
+                        }
+                        let is_glob = if is_generic {
+                            true
+                        } else {
+                            MongrelKvScope::is_global_layer(lid)
+                        };
+                        (
+                            lid,
+                            hd,
+                            is_glob,
+                            lq,
+                            u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize,
+                            u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize,
+                            u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize,
+                            u32::from_le_bytes([d[20], d[21], d[22], d[23]]) as usize,
+                        )
+                    };
+                if head_dim == 0 {
+                    return Err(MongrelError::Validation(format!(
+                        "MKKV layer {layer_id} head_dim must be >= 1"
+                    )));
+                }
+                if is_generic {
+                    if let Some(prev) = prev_lid
+                        && layer_id <= prev
+                    {
+                        return Err(MongrelError::Validation(format!(
+                            "MKKV generic_global layer[{idx}] id ({layer_id}) must be strictly ascending after {prev}"
+                        )));
+                    }
+                    prev_lid = Some(layer_id);
+                } else if let Some(s) = legacy_scope {
+                    let exp_lid = s.layer_ids()[idx];
+                    if layer_id != exp_lid {
+                        return Err(MongrelError::Validation(format!(
+                            "MKKV layer[{idx}] id ({layer_id}) != expected {exp_lid}"
+                        )));
+                    }
+                    if is_global != MongrelKvScope::is_global_layer(exp_lid) {
+                        return Err(MongrelError::Validation(format!(
+                            "MKKV layer {layer_id} is_global mismatch"
+                        )));
+                    }
+                }
+                let (exp_dlen, exp_slen) =
+                    mongrelkv::mkkv::expected_layer_lengths(lq, n_tokens, n_kv_heads, head_dim)?;
+                if k_len != exp_dlen
+                    || v_len != exp_dlen
+                    || ks_len != exp_slen
+                    || vs_len != exp_slen
+                {
+                    return Err(MongrelError::Validation(format!(
+                        "MKKV layer {layer_id} payload/scale byte length mismatch"
+                    )));
+                }
+                let n_el = (n_tokens as usize)
+                    .checked_mul(usize::from(n_kv_heads))
+                    .and_then(|v| v.checked_mul(usize::from(head_dim)))
+                    .ok_or_else(|| {
+                        MongrelError::Validation("MKKV element count overflow".into())
+                    })?;
+                let layer_fp32 = n_el
+                    .checked_mul(8)
+                    .ok_or_else(|| MongrelError::Validation("MKKV FP32 size overflow".into()))?;
+                expanded_fp32_bytes =
+                    expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
+                        MongrelError::Validation("MKKV expanded FP32 overflow".into())
+                    })?;
+                if expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
+                    return Err(MongrelError::Validation(
+                        "MKKV expanded FP32 size exceeds 256 MiB ceiling".into(),
+                    ));
+                }
+                let skip = k_len
+                    .checked_add(v_len)
+                    .and_then(|v| v.checked_add(ks_len))
+                    .and_then(|v| v.checked_add(vs_len))
+                    .ok_or_else(|| {
+                        MongrelError::Validation("MKKV payload length overflow".into())
+                    })?;
+                let next_pos = pos
+                    .checked_add(skip)
+                    .ok_or_else(|| MongrelError::Validation("MKKV slice overflow".into()))?;
+                if next_pos > blob.len() {
+                    return Err(MongrelError::Validation("MKKV truncated payload".into()));
+                }
+                pos = next_pos;
+                layers.push(MkkvLayerMeta {
+                    layer_id,
+                    head_dim,
+                    is_global,
+                    quant: lq,
+                });
+            }
+            if pos != blob.len() {
+                return Err(MongrelError::Validation(format!(
+                    "MKKV trailing bytes after payload: {}",
+                    blob.len() - pos
+                )));
+            }
+            let first_hd = layers.first().map_or(0, |l| u32::from(l.head_dim));
+            Ok(MongrelPageMeta {
+                format,
+                n_tokens,
+                scope_id: Some(scope_id),
+                n_kv_heads: u32::from(n_kv_heads),
+                head_dim: first_hd,
+                is_mixed_v2,
+                quant: Some(page_quant),
+                mkkv_layers: layers,
+                n_layers: n_layers as u32,
+                n_attn: n_layers as u32,
+                n_recurrent: 0,
+                has_mtp: 0,
+                hc: 1,
+                enable_thinking: 0,
+            })
+        }
+        PageFormat::Mhsp => {
+            if blob.len() > MAX_HYBRID_PAGE_BYTES {
+                return Err(MongrelError::Validation(
+                    "MHSP exceeds 256 MiB limit".into(),
+                ));
+            }
+            let env = mongrelkv::hybrid::HybridEnvelope::decode(
+                blob.get(..mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES)
+                    .ok_or_else(|| MongrelError::Validation("MHSP envelope truncated".into()))?,
+            )?;
+            let hdr_start = mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES;
+            let hdr = blob
+                .get(hdr_start..hdr_start + mongrelkv::mhsp::MHSP_FIXED_HEADER_BYTES)
+                .ok_or_else(|| MongrelError::Validation("MHSP fixed header truncated".into()))?;
+            let read_u32 = |off: usize| -> u32 {
+                u32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+            };
+            let n_layers = read_u32(4);
+            let n_qsa = read_u32(8);
+            let n_gdn = read_u32(12);
+            let n_kv_heads = read_u32(16);
+            let head_dim = read_u32(20);
+            let hc = read_u32(36);
+            let _kv_type = mongrelkv::mhsp::Qwen4KvType::from_u8(hdr[72])?;
+            let has_mtp = hdr[73];
+            let enable_thinking = hdr[74];
+            if env.n_pos == 0 {
+                return Err(MongrelError::Validation("MHSP n_pos == 0".into()));
+            }
+            Ok(MongrelPageMeta {
+                format,
+                n_tokens: env.n_pos,
+                scope_id: None,
+                n_kv_heads,
+                head_dim,
+                is_mixed_v2: false,
+                quant: None,
+                mkkv_layers: Vec::new(),
+                n_layers,
+                n_attn: n_qsa,
+                n_recurrent: n_gdn,
+                has_mtp,
+                hc,
+                enable_thinking,
+            })
+        }
+        PageFormat::Chsp => {
+            if blob.len() > MAX_HYBRID_PAGE_BYTES {
+                return Err(MongrelError::Validation(
+                    "CHSP exceeds 256 MiB limit".into(),
+                ));
+            }
+            let env = mongrelkv::hybrid::HybridEnvelope::decode(
+                blob.get(..mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES)
+                    .ok_or_else(|| MongrelError::Validation("CHSP envelope truncated".into()))?,
+            )?;
+            let hdr_start = mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES;
+            let hdr = blob
+                .get(hdr_start..hdr_start + mongrelkv::chsp::CHSP_FIXED_HEADER_BYTES)
+                .ok_or_else(|| MongrelError::Validation("CHSP fixed header truncated".into()))?;
+            let read_u32 = |off: usize| -> u32 {
+                u32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+            };
+            let n_mamba = read_u32(4);
+            let n_attn = read_u32(8);
+            let n_kv_heads = read_u32(16);
+            let head_dim = read_u32(20);
+            let _kv_type = mongrelkv::chsp::CascadeKvType::from_u8(hdr[52])?;
+            if env.n_pos == 0 {
+                return Err(MongrelError::Validation("CHSP n_pos == 0".into()));
+            }
+            Ok(MongrelPageMeta {
+                format,
+                n_tokens: env.n_pos,
+                scope_id: None,
+                n_kv_heads,
+                head_dim,
+                is_mixed_v2: false,
+                quant: None,
+                mkkv_layers: Vec::new(),
+                n_layers: n_mamba.saturating_add(n_attn),
+                n_attn,
+                n_recurrent: n_mamba,
+                has_mtp: 0,
+                hc: 1,
+                enable_thinking: 0,
+            })
+        }
+    }
+}
 
 fn decode_mkkv_with_scope8(
     blob: &[u8],
@@ -196,7 +655,7 @@ fn decode_mkkv_with_scope8(
             k_scales_f16: take(&mut pos, ks_len)?,
             v_scales_f16: take(&mut pos, vs_len)?,
         };
-        let _ = dequantize_mkkv_layer_to_f32(&layer, page_quant, n_tokens, n_kv_heads)?;
+        validate_mkkv_layer_in_place(&layer, lq)?;
         layers.push(layer);
     }
     if pos != blob.len() {
@@ -241,7 +700,9 @@ fn verify_generic_global_manifest(
         } else {
             page.quant.as_str()
         };
-        if m.quantization != exp_q {
+        let bf16_none_alias =
+            !page.is_mixed_v2 && page.quant == KvQuantKind::Bf16 && m.quantization == "none";
+        if m.quantization != exp_q && !bf16_none_alias {
             return Err(MongrelError::Security(format!(
                 "manifest quantization '{}' does not match MKKV '{}'",
                 m.quantization, exp_q
@@ -396,7 +857,7 @@ pub enum MongrelError {
 }
 
 /// Server-wide MongrelKV policy configuration (disabled by default).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MongrelConfig {
     pub allowed_dirs: Vec<PathBuf>,
     pub policy: PageSecurityPolicy,
@@ -404,6 +865,27 @@ pub struct MongrelConfig {
     pub rope_base: Option<f64>,
     pub rope_dim: Option<u32>,
     pub rope_style: Option<RopeStyle>,
+    /// Opt-in immutable path cache (default `false`). When `false`, every disk request reads and
+    /// hashes the confined bundle (TOCTOU-safe digest cache). Enable ONLY when page files inside
+    /// `allowed_dirs` are strictly immutable / content-addressed.
+    pub immutable_page_cache: bool,
+    /// Shared bounded verification caches (opaque handle; initialized by [`Default`]).
+    #[doc(hidden)]
+    pub caches: MongrelCacheHandle,
+}
+
+impl std::fmt::Debug for MongrelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongrelConfig")
+            .field("allowed_dirs", &self.allowed_dirs)
+            .field("policy", &self.policy)
+            .field("swa_policy", &self.swa_policy)
+            .field("rope_base", &self.rope_base)
+            .field("rope_dim", &self.rope_dim)
+            .field("rope_style", &self.rope_style)
+            .field("immutable_page_cache", &self.immutable_page_cache)
+            .finish()
+    }
 }
 
 impl Default for MongrelConfig {
@@ -415,6 +897,8 @@ impl Default for MongrelConfig {
             rope_base: None,
             rope_dim: None,
             rope_style: None,
+            immutable_page_cache: false,
+            caches: MongrelCacheHandle::default(),
         }
     }
 }
@@ -423,6 +907,21 @@ impl MongrelConfig {
     /// True when at least one allowed directory is configured.
     pub fn enabled(&self) -> bool {
         !self.allowed_dirs.is_empty()
+    }
+
+    /// Clears the opt-in immutable path cache immediately.
+    pub fn invalidate_immutable_page_cache(&self) {
+        self.caches.0.invalidate_immutable_path();
+    }
+
+    /// Clears the TOCTOU-safe verification digest cache immediately.
+    pub fn invalidate_digest_cache(&self) {
+        self.caches.0.invalidate_digest();
+    }
+
+    /// Returns live verification cache hit/miss and occupancy telemetry.
+    pub fn cache_stats(&self) -> MongrelCacheStats {
+        self.caches.0.stats()
     }
 }
 
@@ -465,7 +964,73 @@ pub struct MongrelPage {
     pub rope_style: Option<RopeStyle>,
     pub swa_policy: SwaPolicy,
     pub manifest: Option<MemoryPageManifest>,
-    pub payload: MongrelPayload,
+    pub payload: Arc<MongrelPayload>,
+}
+
+impl MongrelPage {
+    /// Whether this verified page uses the pure-attention `MKKV` wire format.
+    pub fn is_mkkv(&self) -> bool {
+        self.format == PageFormat::Mkkv
+    }
+
+    /// Cryptographically isolated 70-byte `Kept` prefix cache namespace (`bytes[0] = 2`),
+    /// strictly disjoint from standard (`0`) and steering (`1`) namespaces and automatically
+    /// excluded from shared disk KV persistence (`KvStore::accepts` requires `[0; 70]`).
+    pub fn cache_namespace(&self) -> SteerNamespace {
+        let mut bytes = [0u8; 70];
+        bytes[0] = MONGREL_NAMESPACE_TAG;
+        let salt_hash: [u8; 32] = Sha256::digest(self.isolation_salt.as_bytes()).into();
+        bytes[1..33].copy_from_slice(&salt_hash);
+        bytes[33..37].copy_from_slice(&self.pos_offset.to_le_bytes());
+        bytes[37..41].copy_from_slice(&self.captured_origin.to_le_bytes());
+        bytes[41..45].copy_from_slice(&self.n_tokens.to_le_bytes());
+        bytes[45] = match self.format {
+            PageFormat::Mkkv => 1,
+            PageFormat::Mhsp => 2,
+            PageFormat::Chsp => 3,
+        };
+        bytes[46] = match self.swa_policy {
+            SwaPolicy::CompactSkip => 0,
+            SwaPolicy::Reject => 1,
+        };
+        bytes[47] = match self.rope_style {
+            None => 0,
+            Some(RopeStyle::Gemma4Proportional) => 1,
+            Some(RopeStyle::NeoX) => 2,
+            Some(RopeStyle::Norm) => 3,
+        };
+        if let Some(dim) = self.rope_dim {
+            bytes[48] = 1;
+            bytes[49..53].copy_from_slice(&dim.to_le_bytes());
+        }
+        if let Some(base) = self.rope_base {
+            bytes[53] = 1;
+            bytes[54..62].copy_from_slice(&base.to_bits().to_le_bytes());
+        }
+        SteerNamespace(bytes)
+    }
+
+    /// Builds the isolated `Kept` prefix key for `[0..pos_offset + n_tokens)` followed by
+    /// `suffix_tokens`. Prefix positions use high-bit synthetic sentinels (`bit 127 = 1`) bound
+    /// to `isolation_salt` and `captured_origin` so they can never collide with `u32` text tokens.
+    pub fn cache_key_tokens(&self, suffix_tokens: &[u32]) -> Vec<u128> {
+        let prefix = (self.pos_offset as usize).saturating_add(self.n_tokens as usize);
+        let mut h = Sha256::new();
+        h.update(b"tessera-mongrel-key-v1");
+        h.update(self.isolation_salt.as_bytes());
+        h.update(self.captured_origin.to_le_bytes());
+        let digest = h.finalize();
+        let tag64 = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let base: u128 = (1u128 << 127) | (u128::from(tag64) << 32);
+        let mut key = Vec::with_capacity(prefix.saturating_add(suffix_tokens.len()));
+        for p in 0..prefix {
+            key.push(base | (p as u128));
+        }
+        key.extend(suffix_tokens.iter().copied().map(u128::from));
+        key
+    }
 }
 
 impl PartialEq for MongrelPage {
@@ -534,6 +1099,12 @@ fn merge_policy(
 }
 
 /// Loads and verifies a confined MongrelKV page from disk.
+///
+/// Uses a TOCTOU-safe digest cache by default (re-reading and hashing the confined bundle on
+/// every call so in-place overwrites are always detected, while skipping redundant full-page
+/// decode/validation/cloning on unchanged digests). When `cfg.immutable_page_cache` is
+/// explicitly enabled, hits skip disk I/O while still re-enforcing all per-request security
+/// bindings, wall-clock validity windows, and fresh tenant isolation salts.
 pub fn load_page(req: &MongrelRequest, cfg: &MongrelConfig) -> Result<MongrelPage, MongrelError> {
     if !cfg.enabled() {
         return Err(MongrelError::Disabled);
@@ -543,22 +1114,74 @@ pub fn load_page(req: &MongrelRequest, cfg: &MongrelConfig) -> Result<MongrelPag
             "page_path must not be empty".into(),
         ));
     }
+    let policy = merge_policy(&cfg.policy, req)?;
+    let policy_digest = compute_policy_static_digest(&cfg.policy, cfg.swa_policy);
+    let immutable_key = if cfg.immutable_page_cache {
+        let key = ImmutablePathKey {
+            page_path: req.page_path.clone(),
+            allowed_dirs_digest: compute_allowed_dirs_digest(&cfg.allowed_dirs),
+            policy_digest,
+        };
+        if let Some(cached) = cfg.caches.0.get_immutable_path(&key) {
+            return materialize_cached_page(&cached, req, cfg, &policy);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     let max_blob = MAX_MKKV_BLOB_BYTES.max(MAX_HYBRID_PAGE_BYTES);
     let bundle = read_confined_page_bundle(&req.page_path, &cfg.allowed_dirs, max_blob)?;
+
+    // Compute fresh cryptographic digests over the bytes actually read from disk (TOCTOU-safe).
+    let page_sha256 = sha256_hex(&bundle.page_bytes);
+    let manifest_sha256 = bundle.manifest_json.as_deref().map(sha256_hex);
+    let raw_sha256 = bundle.raw_bytes.as_deref().map(sha256_hex);
+    let digest_key = DigestCacheKey {
+        page_sha256: page_sha256.clone(),
+        manifest_sha256,
+        raw_sha256,
+        policy_digest,
+    };
+
+    if let Some(cached) = cfg.caches.0.get_digest(&digest_key) {
+        let page = materialize_cached_page(&cached, req, cfg, &policy)?;
+        if let Some(imm_key) = immutable_key {
+            cfg.caches.0.put_immutable_path(imm_key, cached);
+        }
+        return Ok(page);
+    }
+
     let manifest = bundle
         .manifest_json
         .as_deref()
         .map(parse_manifest_json)
         .transpose()?;
-    let policy = merge_policy(&cfg.policy, req)?;
-    verify_bytes(
+    let page_crc32 = crc32_ieee(&bundle.page_bytes);
+    let page = verify_bytes_with_prehashed(
         &bundle.page_bytes,
+        Some((page_sha256, page_crc32)),
         manifest,
         bundle.raw_bytes.as_deref(),
         req,
         cfg,
         &policy,
-    )
+    )?;
+
+    let cached = CachedVerifiedPage {
+        format: page.format,
+        page_sha256: page.page_sha256.clone(),
+        page_crc32,
+        n_tokens: page.n_tokens,
+        manifest: page.manifest.clone(),
+        payload: Arc::clone(&page.payload),
+        approx_bytes: estimate_payload_bytes(&page.payload),
+    };
+    cfg.caches.0.put_digest(digest_key, cached.clone());
+    if let Some(imm_key) = immutable_key {
+        cfg.caches.0.put_immutable_path(imm_key, cached);
+    }
+    Ok(page)
 }
 
 /// Verifies an in-memory MongrelKV page against `policy`.
@@ -570,9 +1193,26 @@ pub fn verify_bytes(
     cfg: &MongrelConfig,
     policy: &PageSecurityPolicy,
 ) -> Result<MongrelPage, MongrelError> {
-    let format = PageFormat::detect(blob)?;
+    verify_bytes_with_prehashed(blob, None, manifest, raw_sidecar, req, cfg, policy)
+}
+
+fn verify_bytes_with_prehashed(
+    blob: &[u8],
+    prehashed: Option<(String, u32)>,
+    manifest: Option<MemoryPageManifest>,
+    raw_sidecar: Option<&[u8]>,
+    req: &MongrelRequest,
+    cfg: &MongrelConfig,
+    policy: &PageSecurityPolicy,
+) -> Result<MongrelPage, MongrelError> {
+    // Metadata-only parse runs first so malformed headers/origins/empty pages fail closed
+    // before allocating or decoding multi-megabyte tensor payloads.
+    let meta = inspect_page_metadata(blob)?;
+    let format = meta.format;
     if let Some(exp_crc) = policy.expected_crc32 {
-        let actual_crc = crc32_ieee(blob);
+        let actual_crc = prehashed
+            .as_ref()
+            .map_or_else(|| crc32_ieee(blob), |&(_, c)| c);
         if actual_crc != exp_crc {
             return Err(mongrelkv::Error::Security(format!(
                 "page CRC32 mismatch: actual 0x{actual_crc:08x} != expected 0x{exp_crc:08x}"
@@ -619,6 +1259,16 @@ pub fn verify_bytes(
         )));
     }
     let captured_origin = req.captured_origin.or(man_origin).unwrap_or(0);
+    if matches!(format, PageFormat::Mhsp | PageFormat::Chsp) {
+        check_hybrid_origin(
+            match format {
+                PageFormat::Mhsp => "MHSP",
+                _ => "CHSP",
+            },
+            req.pos_offset,
+            captured_origin,
+        )?;
+    }
     let eff_sys = req
         .system_sha256
         .as_deref()
@@ -650,7 +1300,9 @@ pub fn verify_bytes(
 
     const PARALLEL_HASH_THRESHOLD: usize = 256 * 1024;
     let hash_and_decode = |decode: fn(&[u8]) -> Result<MongrelPayload, MongrelError>| -> Result<(String, MongrelPayload), MongrelError> {
-        let (page_sha256, decoded) = if blob.len() >= PARALLEL_HASH_THRESHOLD {
+        let (page_sha256, decoded) = if let Some((sha, _)) = prehashed.as_ref() {
+            (sha.clone(), decode(blob))
+        } else if blob.len() >= PARALLEL_HASH_THRESHOLD {
             std::thread::scope(|s| {
                 let hash_handle = s.spawn(|| sha256_hex(blob));
                 let decoded = decode(blob);
@@ -676,9 +1328,7 @@ pub fn verify_bytes(
 
     match format {
         PageFormat::Mkkv => {
-            let is_generic_global = blob.len() >= 20
-                && &blob[0..4] == b"MKKV"
-                && blob[6] == MKKV_SCOPE_ID_GENERIC_GLOBAL;
+            let is_generic_global = meta.scope_id == Some(MKKV_SCOPE_ID_GENERIC_GLOBAL);
             let (page_sha256, payload) = hash_and_decode(|b| {
                 let (page, _sid) = decode_mkkv_with_scope8(b, false)?;
                 Ok(MongrelPayload::Mkkv(page))
@@ -721,7 +1371,7 @@ pub fn verify_bytes(
                 rope_style,
                 swa_policy: cfg.swa_policy,
                 manifest,
-                payload: MongrelPayload::Mkkv(page),
+                payload: Arc::new(MongrelPayload::Mkkv(page)),
             })
         }
         PageFormat::Mhsp => {
@@ -764,7 +1414,7 @@ pub fn verify_bytes(
                 rope_style,
                 swa_policy: cfg.swa_policy,
                 manifest,
-                payload: MongrelPayload::Mhsp(page),
+                payload: Arc::new(MongrelPayload::Mhsp(page)),
             })
         }
         PageFormat::Chsp => {
@@ -807,7 +1457,7 @@ pub fn verify_bytes(
                 rope_style,
                 swa_policy: cfg.swa_policy,
                 manifest,
-                payload: MongrelPayload::Chsp(page),
+                payload: Arc::new(MongrelPayload::Chsp(page)),
             })
         }
     }

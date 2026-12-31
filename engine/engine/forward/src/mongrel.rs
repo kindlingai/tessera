@@ -7,13 +7,16 @@ use mongrelkv::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use tessera_engine_hooks::entries::step_entries;
-use tessera_engine_hooks::{MongrelError, MongrelPage, MongrelPayload, SwaPolicy};
+use tessera_engine_hooks::{MongrelError, MongrelPage, MongrelPageMeta, MongrelPayload, SwaPolicy};
 use tessera_graph::{
     DType, DimName, EntryKind, Graph, Mask, Node, NodeId, Op, Pairs, Port, Role, Stage, TensorType,
     VerifyError, infer, verify,
 };
 
-pub use crate::mongrel_io::{hydrate_slot, transpose_state};
+pub use crate::mongrel_io::{
+    MongrelHydratedCache, MongrelHydratedCacheStats, hydrate_slot, hydrate_slot_from,
+    transpose_state, warmup_mongrel_runner,
+};
 
 /// Attention layer geometry discovered from a step graph.
 #[derive(Clone, Debug, PartialEq)]
@@ -636,10 +639,173 @@ pub fn check_page(
             "model has stateful ops unsupported by MongrelKV".into(),
         ));
     }
-    match &page.payload {
+    match &*page.payload {
         MongrelPayload::Mkkv(mkkv) => check_mkkv(plan, page, mkkv),
         MongrelPayload::Mhsp(mhsp) => check_mhsp(plan, mhsp),
         MongrelPayload::Chsp(chsp) => check_chsp(plan, chsp),
+    }
+}
+
+/// Zero-copy metadata-only preflight validation against `plan` (`I6`).
+/// Rejects out-of-range context, layer mismatches, SWA policy violations, and unsupported
+/// hybrid flags without allocating or decoding tensor payloads.
+pub fn check_page_meta(
+    plan: &MongrelPlan,
+    meta: &MongrelPageMeta,
+    pos_offset: u32,
+    captured_origin: u32,
+    swa_policy: SwaPolicy,
+    context: usize,
+) -> Result<(), MongrelError> {
+    let end = (pos_offset as usize)
+        .checked_add(meta.n_tokens as usize)
+        .ok_or_else(|| MongrelError::Validation("pos_offset + n_tokens overflow".into()))?;
+    if end == 0 || end > context || end > plan.context {
+        return Err(MongrelError::Geometry(format!(
+            "page end {end} exceeds model context {}",
+            context.min(plan.context)
+        )));
+    }
+    if plan.has_other_state {
+        return Err(MongrelError::Unsupported(
+            "model has stateful ops unsupported by MongrelKV".into(),
+        ));
+    }
+    match meta.format {
+        mongrelkv::PageFormat::Mkkv => {
+            if !plan.delta.is_empty() || !plan.ssm.is_empty() || plan.has_qsa {
+                return Err(MongrelError::Unsupported(
+                    "MKKV requires pure attention model without recurrent/QSA ops".into(),
+                ));
+            }
+            let by_id: HashMap<u32, &AttnLayer> =
+                plan.attn.iter().map(|l| (l.layer_id, l)).collect();
+            let mut seen = BTreeSet::new();
+            let mut covered_swa = 0usize;
+            let mut omitted_swa = 0usize;
+            for pl in &meta.mkkv_layers {
+                let lid = u32::from(pl.layer_id);
+                let Some(&ml) = by_id.get(&lid) else {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV layer {lid} out of model range"
+                    )));
+                };
+                if ml.shared_from.is_some() {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV layer {lid} targets KV-shared layer"
+                    )));
+                }
+                if !seen.insert(lid) {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV duplicate layer {lid}"
+                    )));
+                }
+                if pl.is_global != ml.is_global {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV layer {lid} is_global={} disagrees with model {}",
+                        pl.is_global, ml.is_global
+                    )));
+                }
+                if !ml.is_global {
+                    covered_swa += 1;
+                }
+                if meta.n_kv_heads as usize != ml.kv_heads {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV layer {lid} kv_heads {} != model {}",
+                        meta.n_kv_heads, ml.kv_heads
+                    )));
+                }
+                let hd = usize::from(pl.head_dim);
+                if hd != ml.k_head_dim || hd != ml.v_head_dim {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV layer {lid} head_dim {hd} != model ({}, {})",
+                        ml.k_head_dim, ml.v_head_dim
+                    )));
+                }
+            }
+            for ml in &plan.attn {
+                if ml.shared_from.is_some() || seen.contains(&ml.layer_id) {
+                    continue;
+                }
+                if ml.is_global {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV omits global layer {}",
+                        ml.layer_id
+                    )));
+                }
+                omitted_swa += 1;
+                if swa_policy == SwaPolicy::Reject {
+                    return Err(MongrelError::Geometry(format!(
+                        "MKKV omits SWA layer {} under Reject policy",
+                        ml.layer_id
+                    )));
+                }
+                if !plan.swa_rewritten {
+                    return Err(MongrelError::Runtime(
+                        "sparse MKKV requires SWA FramePositions rewrite".into(),
+                    ));
+                }
+                if pos_offset != 0 {
+                    return Err(MongrelError::Validation(
+                        "sparse empty-SWA MKKV requires pos_offset == 0".into(),
+                    ));
+                }
+            }
+            if covered_swa > 0 && omitted_swa > 0 {
+                return Err(MongrelError::Geometry(
+                    "MKKV partial SWA layer coverage is unsupported".into(),
+                ));
+            }
+            let _ = captured_origin;
+            Ok(())
+        }
+        mongrelkv::PageFormat::Mhsp => {
+            if pos_offset != 0 || captured_origin != 0 {
+                return Err(MongrelError::Validation(
+                    "MHSP requires pos_offset == 0 and captured_token_origin == 0".into(),
+                ));
+            }
+            if meta.has_mtp != 0 {
+                return Err(MongrelError::Unsupported(
+                    "MHSP carries MTP next-n state unsupported here".into(),
+                ));
+            }
+            if meta.hc > 1 {
+                return Err(MongrelError::Unsupported(format!(
+                    "MHSP hyper-connections hc={} unsupported here",
+                    meta.hc
+                )));
+            }
+            if meta.enable_thinking != 0 {
+                return Err(MongrelError::Validation(
+                    "MHSP enable_thinking must be 0".into(),
+                ));
+            }
+            if meta.n_attn as usize != plan.attn.len()
+                || meta.n_recurrent as usize != plan.delta.len()
+            {
+                return Err(MongrelError::Geometry(
+                    "MHSP layer counts disagree with model topology".into(),
+                ));
+            }
+            Ok(())
+        }
+        mongrelkv::PageFormat::Chsp => {
+            if pos_offset != 0 || captured_origin != 0 {
+                return Err(MongrelError::Validation(
+                    "CHSP requires pos_offset == 0 and captured_token_origin == 0".into(),
+                ));
+            }
+            if meta.n_recurrent as usize != plan.ssm.len()
+                || meta.n_attn as usize
+                    != plan.attn.iter().filter(|l| l.shared_from.is_none()).count()
+            {
+                return Err(MongrelError::Geometry(
+                    "CHSP layer counts disagree with model topology".into(),
+                ));
+            }
+            Ok(())
+        }
     }
 }
 

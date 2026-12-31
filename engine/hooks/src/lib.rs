@@ -24,6 +24,7 @@ pub mod lanes;
 pub mod live;
 pub mod marks;
 pub mod mongrel;
+mod mongrel_cache;
 mod place;
 #[cfg(test)]
 mod place_test;
@@ -62,8 +63,10 @@ pub use lanes::{Lanes, LanesSnapshot};
 pub use live::{Live, LiveBatch, LiveDf, LiveId, LiveMark, check_live_input};
 pub use marks::{Marks, mark_len};
 pub use mongrel::{
-    MongrelConfig, MongrelError, MongrelPage, MongrelPayload, MongrelReport, MongrelRequest,
-    SwaPolicy, decode_hex, escape_salt, load_page, parse_rope, read_key_file, verify_bytes,
+    MKKV_SCOPE_ID_GENERIC_GLOBAL, MONGREL_NAMESPACE_TAG, MkkvLayerMeta, MongrelCacheStats,
+    MongrelConfig, MongrelError, MongrelPage, MongrelPageMeta, MongrelPayload, MongrelReport,
+    MongrelRequest, SwaPolicy, decode_hex, escape_salt, inspect_page_metadata, load_page,
+    parse_rope, read_key_file, verify_bytes,
 };
 pub use place::{
     Place, min_gather_elems, open_rank, own_shared, own_unshard_elems, resolve_activations,

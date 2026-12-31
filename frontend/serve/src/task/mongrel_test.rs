@@ -77,6 +77,10 @@ fn cli_mongrel_policy() {
     assert!(o.flag("--mongrel-kv-hmac-key-file", k).is_some());
     assert!(o.flag("--mongrel-kv-swa-policy", "reject".into()).is_some());
     let cfg = build_config(&o, false, false, false).unwrap().unwrap();
+    assert!(
+        !cfg.immutable_page_cache,
+        "immutable_page_cache must default to false"
+    );
     assert_eq!(cfg.swa_policy, SwaPolicy::Reject);
     assert_eq!(
         cfg.policy.expected_base_fingerprint.as_deref(),
@@ -87,6 +91,17 @@ fn cli_mongrel_policy() {
         cfg.policy.manifest_hmac_key.as_ref().map(Vec::len),
         Some(16)
     );
+
+    // Opt-in --mongrel-kv-immutable-page-cache sets immutable_page_cache = true.
+    let mut o_imm = opts(&model_dir);
+    assert!(
+        o_imm
+            .flag("--enable-mongrel-kv-dir", dir.display().to_string())
+            .is_some()
+    );
+    assert!(o_imm.switch("--mongrel-kv-immutable-page-cache"));
+    let cfg_imm = build_config(&o_imm, false, false, false).unwrap().unwrap();
+    assert!(cfg_imm.immutable_page_cache);
 
     // Conflicting fold flag fails closed.
     assert!(o.switch("--mongrel-kv-require-unfolded-rv"));

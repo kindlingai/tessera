@@ -163,7 +163,16 @@ impl Run for BulkRunner {
             return Ok(false);
         }
         match op {
-            KvBulkOp::ProbeShift => {}
+            KvBulkOp::ProbeShift | KvBulkOp::Warmup | KvBulkOp::CacheClear => {}
+            KvBulkOp::Zero(spans) => {
+                for &(s, off, len) in spans {
+                    if len > 0 {
+                        let zeros = vec![0u8; len];
+                        self.0.held_mut().upload_at(s, off, &zeros)?;
+                    }
+                }
+            }
+            KvBulkOp::CachePut { .. } | KvBulkOp::CacheCopy { .. } => return Ok(false),
             KvBulkOp::Download(spans) => {
                 for (s, off, d) in spans {
                     self.2[1] += d.len();

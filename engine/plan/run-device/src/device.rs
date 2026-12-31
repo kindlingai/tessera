@@ -140,6 +140,8 @@ pub(crate) struct Runner<D: Device> {
     sampler: sample::Samplers<D>,
     /// On-device KV shifter, or `Some(None)` if unavailable.
     kv_shift: Option<Option<kv_shift::KvShifter<D>>>,
+    /// Bounded on-device hydrated MongrelKV LRU cache.
+    pub(crate) mongrel_cache: kv_shift::MongrelDeviceCache<D>,
     /// Per-runner recipe knobs for runtime execution policies.
     knobs: Knobs,
     /// Per-runner chip arch for scoped knob resolution.
@@ -214,6 +216,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             io_stage: RefCell::new(io_stage::IoStage::new(ctx)),
             sampler: sample::Samplers::default(),
             kv_shift: None,
+            mongrel_cache: kv_shift::MongrelDeviceCache::default(),
             knobs: Knobs::default(),
             chip: ctx.platform().arch.clone(),
             swaps: 0,

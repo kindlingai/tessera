@@ -92,6 +92,7 @@ impl<D: Device> Runner<D> {
             self.grid.get_mut().take(),
             replace(self.io_stage.get_mut(), io),
             self.kv_shift.take(),
+            take(&mut self.mongrel_cache),
         ));
     }
 }
@@ -119,7 +120,8 @@ impl<D: Device> Drop for Runner<D> {
             || self.kv.host.is_some()
             || self.grid.get_mut().is_some()
             || self.io_stage.get_mut().has_pin()
-            || self.kv_shift.as_ref().is_some_and(Option::is_some);
+            || self.kv_shift.as_ref().is_some_and(Option::is_some)
+            || !self.mongrel_cache.is_empty();
         if !live {
             return;
         }
@@ -621,6 +623,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
                 self.clear_plans();
                 self.trim_mx4_kn(&mut sum)?;
+                self.mongrel_cache.clear(self.ctx);
                 self.sync_ledger();
                 self.apply_unified_excess(0);
                 tessera_gpukit::heap::trim_heap();

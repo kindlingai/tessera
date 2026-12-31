@@ -519,3 +519,138 @@ fn inflight_batch_coalesce() {
         cold[1]
     );
 }
+
+/// I4 end-to-end: isolated MongrelKV `Kept` prefix reuse skips re-hydration on repeat requests
+/// for the same tenant/page, shares continuation prefixes, and strictly isolates across tenants
+/// and standard non-MongrelKV requests.
+#[test]
+fn wave2_i4_batch_isolated_mongrel_kept_prefix_reuse_and_tenant_isolation() {
+    use std::sync::Arc;
+    use tessera_engine::mongrelkv::{
+        KvQuantKind, MkkvLayer, MkkvPage, MongrelKvScope, PageFormat,
+        try_compute_prefix_cache_isolation_salt,
+    };
+    use tessera_engine::{MongrelPage, MongrelPayload, SwaPolicy};
+
+    let (_g, _w, mut engine) =
+        open_sized(43, [2, 64], Steps::Plain, paged(None), &Settings::default());
+    let plan = engine.mongrel_plan().expect("toy decoder mongrel plan");
+    assert!(!plan.attn.is_empty());
+    let n_tokens = 4u32;
+    let kv_heads = plan.attn[0].kv_heads as u16;
+    let mut layers = Vec::new();
+    for ml in &plan.attn {
+        let hd = ml.k_head_dim as u16;
+        let n_el = (n_tokens as usize) * (kv_heads as usize) * (hd as usize);
+        let k_data: Vec<u8> = (0..n_el).flat_map(|_| 0x3E80u16.to_le_bytes()).collect();
+        let v_data: Vec<u8> = (0..n_el).flat_map(|_| 0xBF00u16.to_le_bytes()).collect();
+        layers.push(MkkvLayer {
+            layer_id: ml.layer_id as u16,
+            head_dim: hd,
+            is_global: true,
+            quant: None,
+            k_data,
+            v_data,
+            k_scales_f16: Vec::new(),
+            v_scales_f16: Vec::new(),
+        });
+    }
+    let mkkv = MkkvPage {
+        scope: MongrelKvScope::Fa5To23GlobalOnly,
+        quant: KvQuantKind::Bf16,
+        group_size: 0,
+        n_tokens,
+        n_kv_heads: kv_heads,
+        is_mixed_v2: false,
+        layers,
+    };
+    let payload = Arc::new(MongrelPayload::Mkkv(mkkv));
+    let page_sha = "a".repeat(64);
+    let make_tenant_page = |tenant: &str| {
+        let salt =
+            try_compute_prefix_cache_isolation_salt(tenant, &[page_sha.as_str()], None, None, 0)
+                .unwrap();
+        Arc::new(MongrelPage {
+            format: PageFormat::Mkkv,
+            page_sha256: page_sha.clone(),
+            isolation_salt: salt,
+            pos_offset: 0,
+            captured_origin: 0,
+            n_tokens,
+            rope_base: None,
+            rope_dim: None,
+            rope_style: None,
+            swa_policy: SwaPolicy::CompactSkip,
+            manifest: None,
+            payload: Arc::clone(&payload),
+        })
+    };
+
+    let page_a = make_tenant_page("tenant-alpha");
+    let page_b = make_tenant_page("tenant-beta");
+
+    let mut batch = reusing(&mut engine, 64);
+
+    // 1. First request for tenant-alpha: cold hydration (miss -> hydrated cache misses == 1).
+    let mut r1 = req(&[3, 5, 7], 2);
+    r1.mongrel = Some(Arc::clone(&page_a));
+    let (ev1, _) = events_of(&mut batch, [r1]);
+    assert_eq!(kept_k(&ev1[0]), None);
+    assert_eq!(ids(&ev1[0]).len(), 2);
+
+    // 2. Second request for tenant-alpha with DIFFERENT continuation: MUST hit isolated `Kept`
+    //    prefix (`Event::Kept(4)`) and skip re-hydration completely!
+    let mut r2 = req(&[9, 11], 2);
+    r2.mongrel = Some(Arc::clone(&page_a));
+    let (ev2, _) = events_of(&mut batch, [r2]);
+    assert_eq!(
+        kept_k(&ev2[0]),
+        Some(n_tokens as usize),
+        "second request for same tenant+page must reuse isolated Kept prefix"
+    );
+    assert_eq!(ids(&ev2[0]).len(), 2);
+
+    // 3. Third request for tenant-alpha sharing continuation prefix `[3, 5]` with Request 1:
+    //    reuses hydrated page + shared continuation prefix (`Event::Kept >= 4`)!
+    let mut r3 = req(&[3, 5, 13], 2);
+    r3.mongrel = Some(Arc::clone(&page_a));
+    let (ev3, _) = events_of(&mut batch, [r3]);
+    assert!(
+        kept_k(&ev3[0]).is_some_and(|k| k >= n_tokens as usize),
+        "same tenant+page must hit isolated Kept prefix (got {:?})",
+        kept_k(&ev3[0])
+    );
+
+    // 4. Request for tenant-beta with IDENTICAL KV bytes MUST NOT hit tenant-alpha's `Kept`!
+    let mut r4 = req(&[3, 5, 7], 2);
+    r4.mongrel = Some(Arc::clone(&page_b));
+    let (ev4, _) = events_of(&mut batch, [r4]);
+    assert_eq!(
+        kept_k(&ev4[0]),
+        None,
+        "different tenant must NEVER hit another tenant's isolated MongrelKV Kept prefix"
+    );
+
+    // 5. Standard non-MongrelKV request MUST NOT hit any MongrelKV `Kept` prefix!
+    let r5 = req(&[3, 5, 7], 2);
+    let (ev5, _) = events_of(&mut batch, [r5]);
+    assert_eq!(
+        kept_k(&ev5[0]),
+        None,
+        "standard request must NEVER hit isolated MongrelKV Kept prefix"
+    );
+
+    drop(batch);
+    // Verify engine's hydrated cache saw only 1 miss (from tenant-alpha's Req 1; tenant-beta
+    // had the same page_sha256 so it hit the bounded hydrated cache without re-dequantizing,
+    // while tenant-alpha's Req 2 & Req 3 skipped hydration completely via `Kept`!).
+    let hstats = engine.mongrel_hydrated_cache_stats();
+    assert_eq!(
+        hstats.misses, 1,
+        "only first hydration should miss hydrated cache"
+    );
+    assert_eq!(
+        hstats.hits, 1,
+        "only tenant-beta should invoke hydration (hitting bounded hydrated cache); tenant-alpha Req 2/3 must skip hydration via Kept"
+    );
+}

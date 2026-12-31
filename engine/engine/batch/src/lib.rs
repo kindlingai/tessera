@@ -488,30 +488,58 @@ impl<'a, H: Host> Batch<'a, H> {
             if self.kept.is_none() && self.free.is_empty() {
                 return Ok(());
             }
-            let (len, has_vis, has_mk, prompt_lp, ns) = (
+            let (len, has_vis, mk_page, prompt_lp, ns) = (
                 front.pending.len(),
                 front.request.visual.is_some(),
-                front.request.mongrel.is_some(),
+                front.request.mongrel.clone(),
                 front.request.prompt_logprobs.is_some(),
                 front.request.steering.namespace,
             );
+            let total_need = mk_page.as_ref().map_or(len, |p| {
+                (p.pos_offset as usize)
+                    .saturating_add(p.n_tokens as usize)
+                    .saturating_add(len)
+            });
             if let Some(n) = self
                 .kept
                 .as_ref()
-                .and_then(|k| k.grow_needed_for_admit(len))
+                .and_then(|k| k.grow_needed_for_admit(total_need))
             {
                 self.best_effort_grow(n)?;
             }
             let exact = self.exact_reuse();
-            let limit = if (self.engine.stateful() && !exact) || has_vis || has_mk || prompt_lp {
-                0
-            } else {
-                len.saturating_sub(1)
-            };
             let tokens = self.paused.front_mut().unwrap().pending.make_contiguous();
-            let placed = match &mut self.kept {
-                Some(kept) => kept.admit_scoped(tokens, limit, (exact, 0), ns),
-                None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
+            let (placed, limit) = if let Some(ref page) = mk_page {
+                let mkkv_reusable = !self.engine.stateful() && !prompt_lp && page.is_mkkv();
+                if mkkv_reusable {
+                    let prefix = (page.pos_offset as usize).saturating_add(page.n_tokens as usize);
+                    let key = page.cache_key_tokens(tokens);
+                    let lim = prefix.saturating_add(tokens.len().saturating_sub(1));
+                    let p = match &mut self.kept {
+                        Some(kept) => {
+                            kept.admit_key_scoped(&key, page.cache_namespace(), lim, (exact, 0))
+                        }
+                        None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
+                    };
+                    (p, lim)
+                } else {
+                    let p = match &mut self.kept {
+                        Some(kept) => kept.admit_scoped(tokens, 0, (exact, 0), ns),
+                        None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
+                    };
+                    (p, 0)
+                }
+            } else {
+                let limit = if (self.engine.stateful() && !exact) || has_vis || prompt_lp {
+                    0
+                } else {
+                    len.saturating_sub(1)
+                };
+                let p = match &mut self.kept {
+                    Some(kept) => kept.admit_scoped(tokens, limit, (exact, 0), ns),
+                    None => self.free.pop().map(|s| ExactAdopt::plain(s, 0)),
+                };
+                (p, limit)
             };
             let Some(ad) = placed else {
                 return Ok(());
@@ -519,7 +547,7 @@ impl<'a, H: Host> Batch<'a, H> {
             let mut seq = self.paused.pop_front().expect("a paused answer");
             if let Some(page) = seq.request.mongrel.clone() {
                 let tokens: Vec<u32> = seq.pending.iter().copied().collect();
-                self.resume_mongrel(ad.slot, seq, tokens, &page);
+                self.resume_mongrel(&ad, seq, tokens, &page);
                 continue;
             }
             let skip = match self.adopt(&ad, &seq.pending.make_contiguous()[..limit], limit) {
@@ -548,7 +576,7 @@ impl<'a, H: Host> Batch<'a, H> {
             self.slot_floor[ad.slot as usize] = 0;
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
             if let Some(page) = request.mongrel.clone() {
-                self.admit_mongrel(ad.slot, request, sink, enqueued, &page)?;
+                self.admit_mongrel(&ad, request, sink, enqueued, &page)?;
                 continue;
             }
             let text_end = visual_cut(request.visual.as_ref(), limit);
@@ -713,8 +741,12 @@ impl<'a, H: Host> Batch<'a, H> {
             return Ok(());
         }
         let written = seq.history.len();
-        if seq.request.mongrel.is_some() {
-            self.release_slot(seq.slot, Vec::new(), Vec::new(), (0, None));
+        if let Some(page) = seq.request.mongrel.clone() {
+            if !self.engine.stateful() && page.is_mkkv() {
+                self.release_mongrel_slot(seq.slot, &page, &seq.history);
+            } else {
+                self.release_slot(seq.slot, Vec::new(), Vec::new(), (0, None));
+            }
         } else {
             self.release_slot(
                 seq.slot,

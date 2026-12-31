@@ -236,7 +236,7 @@ fn make_mkkv_page(
         rope_style: None,
         swa_policy: SwaPolicy::CompactSkip,
         manifest: None,
-        payload: MongrelPayload::Mkkv(mkkv),
+        payload: std::sync::Arc::new(MongrelPayload::Mkkv(mkkv)),
     }
 }
 
@@ -296,7 +296,7 @@ fn mkkv_bit_exact_parity_all_quants_dtypes_and_offsets() {
                     .plan()
                     .table
                     .map(|t| runner.held().read_u32s(t, t.len).unwrap());
-                let MongrelPayload::Mkkv(ref mkkv) = page.payload else {
+                let MongrelPayload::Mkkv(ref mkkv) = *page.payload else {
                     unreachable!();
                 };
                 let delta_pos = i128::from(pos_offset) - i128::from(captured_origin);
@@ -616,7 +616,7 @@ fn mhsp_and_chsp_bit_exact_parity_all_dtypes() {
                 rope_style: None,
                 swa_policy: SwaPolicy::CompactSkip,
                 manifest: None,
-                payload: MongrelPayload::Mhsp(mhsp),
+                payload: std::sync::Arc::new(MongrelPayload::Mhsp(mhsp)),
             };
             let rep = hydrate_slot(runner.as_mut(), &mplan, 0, context, &page).unwrap();
             assert_eq!((rep.delta_layers, rep.attn_layers), (vec![0], vec![1]));
@@ -813,7 +813,7 @@ fn mhsp_and_chsp_bit_exact_parity_all_dtypes() {
                 rope_style: None,
                 swa_policy: SwaPolicy::CompactSkip,
                 manifest: None,
-                payload: MongrelPayload::Chsp(chsp),
+                payload: std::sync::Arc::new(MongrelPayload::Chsp(chsp)),
             };
             let rep = hydrate_slot(runner.as_mut(), &mplan, 0, context, &page).unwrap();
             assert_eq!((rep.ssm_layers, rep.attn_layers), (vec![0], vec![1]));
@@ -896,7 +896,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
     // 1. MKKV BF16 NaN -> BF16 direct path must fail closed and leave runner untouched.
     {
         let mut page = make_mkkv_page(&[KvQuantKind::Bf16; 4], false, 4, 2, 64, 0, 0);
-        if let MongrelPayload::Mkkv(ref mut m) = page.payload {
+        if let MongrelPayload::Mkkv(ref mut m) = *std::sync::Arc::make_mut(&mut page.payload) {
             m.layers[2].v_data[10..12].copy_from_slice(&0x7FC0u16.to_le_bytes());
         }
         let (mut runner, plan) = make_kv_runner(BF16_FORM, context, context, false, 1, &geoms);
@@ -909,7 +909,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
     // 2. MKKV Int8Group32 non-canonical -128, negative scale, and zero-scale-nonzero must fail.
     for case in 0..3 {
         let mut page = make_mkkv_page(&[KvQuantKind::Int8Group32; 4], false, 4, 2, 64, 0, 0);
-        if let MongrelPayload::Mkkv(ref mut m) = page.payload {
+        if let MongrelPayload::Mkkv(ref mut m) = *std::sync::Arc::make_mut(&mut page.payload) {
             match case {
                 0 => m.layers[1].k_data[7] = (-128i8) as u8,
                 1 => m.layers[1].k_scales_f16[0..2].copy_from_slice(&0xBC00u16.to_le_bytes()), // -1.0
@@ -932,7 +932,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
     // 3. MKKV Int4Group32 non-finite FP16 scale must fail.
     {
         let mut page = make_mkkv_page(&[KvQuantKind::Int4Group32; 4], false, 4, 2, 64, 0, 0);
-        if let MongrelPayload::Mkkv(ref mut m) = page.payload {
+        if let MongrelPayload::Mkkv(ref mut m) = *std::sync::Arc::make_mut(&mut page.payload) {
             m.layers[3].v_scales_f16[2..4].copy_from_slice(&0x7C00u16.to_le_bytes()); // +Inf
         }
         let (mut runner, plan) = make_kv_runner(F16_FORM, context, context, false, 1, &geoms);
@@ -949,7 +949,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
     // 5. verify_bytes rejects bad CRC32 and bad SHA-256 fail-closed without double-hashing.
     {
         let page = make_mkkv_page(&[KvQuantKind::Bf16; 4], false, 4, 2, 512, 0, 0);
-        let MongrelPayload::Mkkv(ref m) = page.payload else {
+        let MongrelPayload::Mkkv(ref m) = *page.payload else {
             unreachable!();
         };
         let blob = encode_mkkv_v1(m).unwrap();
@@ -1137,7 +1137,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
                     rope_style: None,
                     swa_policy: SwaPolicy::CompactSkip,
                     manifest: None,
-                    payload: MongrelPayload::Mhsp(mhsp),
+                    payload: std::sync::Arc::new(MongrelPayload::Mhsp(mhsp)),
                 };
                 (mplan, page)
             } else {
@@ -1227,7 +1227,7 @@ fn damaged_non_finite_and_invalid_inputs_fail_closed_atomically() {
                     rope_style: None,
                     swa_policy: SwaPolicy::CompactSkip,
                     manifest: None,
-                    payload: MongrelPayload::Chsp(chsp),
+                    payload: std::sync::Arc::new(MongrelPayload::Chsp(chsp)),
                 };
                 (mplan, page)
             };
@@ -1292,7 +1292,7 @@ fn parallel_threshold_large_mkkv_and_transpose_parity() {
         0,
         0,
     );
-    let MongrelPayload::Mkkv(ref mkkv) = page.payload else {
+    let MongrelPayload::Mkkv(ref mkkv) = *page.payload else {
         unreachable!();
     };
     for form in [F32_FORM, BF16_FORM, F16_FORM, FP8_FORM] {
@@ -1433,12 +1433,12 @@ fn bench_tessera_mongrel_load_and_hydrate_timing() {
         0,
     );
 
-    let MongrelPayload::Mkkv(ref m_bf16) = page_bf16.payload else {
+    let MongrelPayload::Mkkv(ref m_bf16) = *page_bf16.payload else {
         unreachable!();
     };
     let blob_bf16 = encode_mkkv_v1(m_bf16).unwrap();
     let sha_bf16 = sha256_hex(&blob_bf16);
-    let MongrelPayload::Mkkv(ref m_mixed) = page_mixed.payload else {
+    let MongrelPayload::Mkkv(ref m_mixed) = *page_mixed.payload else {
         unreachable!();
     };
     let blob_mixed = encode_mkkv_v2(m_mixed).unwrap();
@@ -1505,4 +1505,261 @@ fn bench_tessera_mongrel_load_and_hydrate_timing() {
     eprintln!(
         "[TESSERA TIMING 4096tok 4L] verify_bf16={verify_bf16_ms:.2}ms hydrate_bf16->bf16={hydrate_bf16_ms:.2}ms hydrate_mixed->bf16={hydrate_mixed_bf16_ms:.2}ms hydrate_mixed->fp8={hydrate_mixed_fp8_ms:.2}ms hydrate_mixed_rebase={hydrate_rebase_ms:.2}ms"
     );
+}
+
+#[test]
+fn wave2_i4_partial_overlap_i7_device_cache_f2_zero_scrub_and_issue11_warmup() {
+    use crate::mongrel_io::{MongrelHydratedCache, hydrate_slot_from, warmup_mongrel_runner};
+    use std::collections::HashMap;
+    use tessera_lower::{Platform, Precision};
+    use tessera_run::{Base, Error as RunError, KvBulkOp, Run};
+
+    struct MockBulkRunner {
+        inner: Box<dyn Run>,
+        warmed_up: bool,
+        fail_upload_once: bool,
+        zero_scrub_calls: usize,
+        dev_cache: HashMap<[u8; 32], Vec<u8>>,
+        dev_copy_calls: usize,
+    }
+
+    impl Run for MockBulkRunner {
+        fn base(&self) -> &Base {
+            self.inner.base()
+        }
+        fn device(&self) -> String {
+            self.inner.device()
+        }
+        fn platform(&self) -> Platform {
+            self.inner.platform()
+        }
+        fn precision(&self) -> Precision {
+            self.inner.precision()
+        }
+        fn base_mut(&mut self) -> &mut Base {
+            self.inner.base_mut()
+        }
+        fn replan(&mut self, plan: &tessera_lower::Plan) -> Result<(), RunError> {
+            self.inner.replan(plan)
+        }
+        fn submit(&mut self, steps: std::ops::Range<usize>) -> Result<(), RunError> {
+            self.inner.submit(steps)
+        }
+        fn repeat(&mut self, step: usize, times: usize) -> Result<f64, RunError> {
+            self.inner.repeat(step, times)
+        }
+        fn kv_bulk(&mut self, op: KvBulkOp<'_, '_>) -> Result<bool, RunError> {
+            match op {
+                KvBulkOp::Warmup => {
+                    self.warmed_up = true;
+                    Ok(true)
+                }
+                KvBulkOp::Upload(spans) => {
+                    if self.fail_upload_once {
+                        self.fail_upload_once = false;
+                        let half = (spans.len() / 2).max(1);
+                        for &(s, off, bytes) in &spans[..half] {
+                            self.inner.held_mut().upload_at(s, off, bytes)?;
+                        }
+                        return Err(RunError::Sizing);
+                    }
+                    for &(s, off, bytes) in spans {
+                        self.inner.held_mut().upload_at(s, off, bytes)?;
+                    }
+                    Ok(true)
+                }
+                KvBulkOp::Zero(spans) => {
+                    self.zero_scrub_calls += 1;
+                    for &(s, off, len) in spans {
+                        let z = vec![0u8; len];
+                        self.inner.held_mut().upload_at(s, off, &z)?;
+                    }
+                    Ok(true)
+                }
+                KvBulkOp::CachePut { key, bytes } => {
+                    self.dev_cache.insert(key, bytes.to_vec());
+                    Ok(true)
+                }
+                KvBulkOp::CacheCopy { key, runs } => {
+                    let Some(buf) = self.dev_cache.get(&key).cloned() else {
+                        return Ok(false);
+                    };
+                    for &(src_off, dst_slot, dst_off, len) in runs {
+                        self.inner.held_mut().upload_at(
+                            dst_slot,
+                            dst_off,
+                            &buf[src_off..src_off + len],
+                        )?;
+                    }
+                    self.dev_copy_calls += 1;
+                    Ok(true)
+                }
+                KvBulkOp::CacheClear => {
+                    self.dev_cache.clear();
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+
+    let geoms = [
+        (5u32, 2usize, 64usize),
+        (11, 2, 64),
+        (17, 2, 64),
+        (23, 2, 64),
+    ];
+    let context = 64usize;
+    let n_tokens = 8usize;
+    let pos_offset = 4u32;
+    let captured_origin = 0u32; // delta_pos = +4
+    let page = make_mkkv_page(
+        &[KvQuantKind::Bf16; 4],
+        false,
+        n_tokens as u32,
+        2,
+        64,
+        pos_offset,
+        captured_origin,
+    );
+
+    let (base_runner, plan) = make_kv_runner(BF16_FORM, context, 4, false, 2, &geoms);
+    let mut mock = MockBulkRunner {
+        inner: base_runner,
+        warmed_up: false,
+        fail_upload_once: false,
+        zero_scrub_calls: 0,
+        dev_cache: HashMap::new(),
+        dev_copy_calls: 0,
+    };
+
+    // 1. Issue 11: startup warmup invokes KvBulkOp::Warmup.
+    assert!(warmup_mongrel_runner(&mut mock).unwrap());
+    assert!(mock.warmed_up);
+
+    // 2. F2: mid-upload failure MUST zero-scrub all partially uploaded KV spans back to 0!
+    mock.fail_upload_once = true;
+    let err = hydrate_slot_from(
+        &mut mock,
+        &plan,
+        0,
+        context,
+        &page,
+        pos_offset as usize,
+        None,
+    );
+    assert!(err.is_err(), "simulated mid-upload error must propagate");
+    assert_eq!(
+        mock.zero_scrub_calls, 1,
+        "mid-upload failure must trigger F2 zero-scrub"
+    );
+    for &(_, slot) in &mock.inner.plan().kept {
+        if slot.len > 0 && mock.inner.plan().table != Some(slot) {
+            assert!(
+                mock.inner
+                    .held()
+                    .bytes(slot)
+                    .unwrap()
+                    .iter()
+                    .all(|&b| b == 0),
+                "F2 zero-scrub must leave zero dirty KV bytes after mid-upload error"
+            );
+        }
+    }
+
+    // 3. Full hydration into slot 0 populates the bounded device hydrated cache (`I7`).
+    let mut hcache = MongrelHydratedCache::default();
+    let rep_full = hydrate_slot_from(
+        &mut mock,
+        &plan,
+        0,
+        context,
+        &page,
+        pos_offset as usize,
+        Some(&mut hcache),
+    )
+    .unwrap();
+    assert_eq!(rep_full.attn_layers, vec![5, 11, 17, 23]);
+    assert_eq!(hcache.stats().misses, 1);
+    assert_eq!(hcache.stats().entries, 1);
+    assert_eq!(mock.dev_cache.len(), 1);
+
+    // 4. I4 partial-overlap slice-injection into slot 1:
+    //    Seed slot 1 with overlapping rows [4..7), then slice-inject ONLY [7..12) from base_pos=7.
+    //    Must preserve delta_pos = pos_offset - captured_origin (+4, NEVER +7) and hit device cache!
+    let (mut ref_runner, _) = make_kv_runner(BF16_FORM, context, 4, false, 2, &geoms);
+    hydrate_slot_from(
+        ref_runner.as_mut(),
+        &plan,
+        1,
+        context,
+        &page,
+        pos_offset as usize,
+        None,
+    )
+    .unwrap();
+    let table = mock
+        .inner
+        .plan()
+        .table
+        .map(|t| mock.inner.held().read_u32s(t, t.len).unwrap());
+    for ml in &plan.attn {
+        for kept_id in [ml.k_kept, ml.v_kept] {
+            let (slot, info, fmt) =
+                crate::bounded_io::kv_slot(mock.inner.as_ref(), kept_id).unwrap();
+            let rb = ml.kv_heads * ml.k_head_dim * fmt.bytes();
+            let ref_bytes = ref_runner.held().bytes(slot).unwrap();
+            for pos in 4..7 {
+                let p = crate::bounded_io::phys_row(1, pos, &info, table.as_deref());
+                let off = p * rb;
+                mock.inner
+                    .held_mut()
+                    .upload_at(slot, off, &ref_bytes[off..off + rb])
+                    .unwrap();
+            }
+        }
+    }
+
+    let rep_part =
+        hydrate_slot_from(&mut mock, &plan, 1, context, &page, 7, Some(&mut hcache)).unwrap();
+    assert_eq!(rep_part.attn_layers, vec![5, 11, 17, 23]);
+    assert_eq!(hcache.stats().device_hits, 1);
+    assert_eq!(mock.dev_copy_calls, 1);
+
+    for ml in &plan.attn {
+        for kept_id in [ml.k_kept, ml.v_kept] {
+            let (slot, info, fmt) =
+                crate::bounded_io::kv_slot(mock.inner.as_ref(), kept_id).unwrap();
+            let rb = ml.kv_heads * ml.k_head_dim * fmt.bytes();
+            let got_bytes = mock.inner.held().bytes(slot).unwrap();
+            let exp_bytes = ref_runner.held().bytes(slot).unwrap();
+            for pos in 4..12 {
+                let p = crate::bounded_io::phys_row(1, pos, &info, table.as_deref());
+                let off = p * rb;
+                assert_eq!(
+                    &got_bytes[off..off + rb],
+                    &exp_bytes[off..off + rb],
+                    "partial-overlap RoPE slice mismatch at kept {kept_id} pos {pos}"
+                );
+            }
+        }
+    }
+
+    // Out-of-slice NaN inside [0..3) MUST still fail closed on uncached partial-overlap!
+    let mut bad_page = page.clone();
+    if let MongrelPayload::Mkkv(ref mut m) = *std::sync::Arc::make_mut(&mut bad_page.payload) {
+        m.layers[0].k_data[0..2].copy_from_slice(&0x7FC0u16.to_le_bytes());
+    }
+    assert!(
+        hydrate_slot_from(&mut mock, &plan, 1, context, &bad_page, 7, None).is_err(),
+        "out-of-slice NaN must still fail closed on uncached partial-overlap slice-injection"
+    );
+
+    // Missing left gap (`base_pos < pos_offset`) must fail closed.
+    assert!(hydrate_slot_from(&mut mock, &plan, 1, context, &page, 2, None).is_err());
+
+    // Cache clear evicts both host metadata and device backing.
+    hcache.clear(Some(&mut mock));
+    assert_eq!(hcache.stats().entries, 0);
+    assert!(mock.dev_cache.is_empty());
 }

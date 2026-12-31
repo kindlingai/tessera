@@ -332,6 +332,24 @@ impl Host for Engine {
     ) -> Result<(), Error> {
         Engine::hydrate_mongrel(self, slot, page).map(|_| ())
     }
+    fn hydrate_mongrel_from(
+        &mut self,
+        slot: u32,
+        page: &tessera_engine_hooks::MongrelPage,
+        base_pos: usize,
+    ) -> Result<bool, Error> {
+        Engine::hydrate_mongrel_from(self, slot, page, base_pos).map(|r| !r.skipped_swa.is_empty())
+    }
+    fn adopt_mongrel_skip(
+        &mut self,
+        slot: u32,
+        page: &tessera_engine_hooks::MongrelPage,
+    ) -> Result<bool, Error> {
+        Engine::adopt_mongrel_skip(self, slot, page)
+    }
+    fn mongrel_swa_skip(&self, slot: u32) -> u32 {
+        Engine::mongrel_swa_skip(self, slot)
+    }
     fn clear_mongrel(&mut self, slot: u32) {
         Engine::clear_mongrel(self, slot)
     }

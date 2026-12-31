@@ -183,24 +183,42 @@ pub fn pick_waiting<S>(
     for (idx, (req, _)) in waiting.iter().enumerate().skip(start) {
         let plen = req.tokens.len();
         let vis = req.visual.is_some();
-        let mk = req.mongrel.is_some();
+        let mk = req.mongrel.as_deref();
         let prompt_lp = req.prompt_logprobs.is_some();
-        let plain = !vis && !mk && req.reads.is_empty() && !prompt_lp;
-        let key = crate::match_key(
-            &req.tokens,
-            req.visual.as_ref().filter(|_| cfg.visual_reuse),
-        );
-        let reuse =
-            allow_reuse && !mk && !prompt_lp && (!vis || (cfg.visual_reuse && key.is_some()));
-        let key = key.unwrap_or_else(|| req.tokens.iter().copied().map(u128::from).collect());
-        let limit = if !reuse {
-            0
-        } else if cfg.drop > 0 {
-            plen.saturating_sub(1)
+        let plain = !vis && mk.is_none() && req.reads.is_empty() && !prompt_lp;
+        let (ns, key, reuse, limit) = if let Some(page) = mk {
+            let prefix = (page.pos_offset as usize).saturating_add(page.n_tokens as usize);
+            let mkkv_reusable = allow_reuse
+                && !cfg.stateful
+                && !prompt_lp
+                && page.format == mongrelkv::PageFormat::Mkkv
+                && req.steering == Default::default();
+            if mkkv_reusable {
+                let ns = page.cache_namespace();
+                let key = page.cache_key_tokens(&req.tokens);
+                let lim = prefix.saturating_add(plen.saturating_sub(1));
+                (ns, key, true, lim)
+            } else {
+                let key = req.tokens.iter().copied().map(u128::from).collect();
+                (req.steering.namespace, key, false, 0)
+            }
         } else {
-            req.reads
-                .first()
-                .map_or(plen.saturating_sub(1), |x| x.row as usize)
+            let key = crate::match_key(
+                &req.tokens,
+                req.visual.as_ref().filter(|_| cfg.visual_reuse),
+            );
+            let reuse = allow_reuse && !prompt_lp && (!vis || (cfg.visual_reuse && key.is_some()));
+            let key = key.unwrap_or_else(|| req.tokens.iter().copied().map(u128::from).collect());
+            let limit = if !reuse {
+                0
+            } else if cfg.drop > 0 {
+                plen.saturating_sub(1)
+            } else {
+                req.reads
+                    .first()
+                    .map_or(plen.saturating_sub(1), |x| x.row as usize)
+            };
+            (req.steering.namespace, key, reuse, limit)
         };
         let Some(k) = kept.as_deref_mut() else {
             return (
@@ -215,7 +233,7 @@ pub fn pick_waiting<S>(
             k,
             leaders,
             cuts,
-            (req, &key),
+            (req, &key, ns),
             limit,
             (cfg, can, reuse),
             |extra| allow(pool, extra),
@@ -249,13 +267,13 @@ fn place_coalesce(
     kept: &mut Kept,
     leaders: &[CoalesceLeader<'_>],
     cuts: &CoalesceCuts,
-    (req, key): (&Request, &[u128]),
+    (req, key, ns): (&Request, &[u128], SteerNamespace),
     limit: usize,
     (cfg, can_coalesce, reuse): (CoalesceCfg, bool, bool),
     mut allow: impl FnMut(usize) -> bool,
 ) -> PlaceResult {
     let page = kept.page;
-    let ns = req.steering.namespace;
+    let prompt_rows = key.len();
     let key = (key, ns);
     let drop = usize::from(reuse) * cfg.drop;
     let plan = if can_coalesce
@@ -300,7 +318,7 @@ fn place_coalesce(
         return PlaceResult::Full;
     }
     if cfg.pregrow
-        && let Some(need) = kept.grow_needed_for_admit(req.tokens.len())
+        && let Some(need) = kept.grow_needed_for_admit(prompt_rows)
     {
         return PlaceResult::Grow(need);
     }

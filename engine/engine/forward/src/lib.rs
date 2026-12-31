@@ -45,7 +45,10 @@ pub use bounded_io::{chunk_picks, global_kept_bytes};
 pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};
-pub use mongrel::{MongrelPlan, check_page, hydrate_slot, inspect_graph, rewrite_swa};
+pub use mongrel::{
+    MongrelHydratedCache, MongrelHydratedCacheStats, MongrelPlan, check_page, check_page_meta,
+    hydrate_slot, hydrate_slot_from, inspect_graph, rewrite_swa, warmup_mongrel_runner,
+};
 pub use offload::diffusers_offload;
 pub use scorer::DenseScorer;
 pub use split::{HALF_ROWS, split_batch};

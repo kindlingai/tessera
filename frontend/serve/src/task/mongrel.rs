@@ -35,6 +35,7 @@ pub(super) const ROPE_BASE: Flag = Flag::text("--mongrel-kv-default-rope-base", 
 pub(super) const ROPE_DIM: Flag = Flag::text("--mongrel-kv-default-rope-dim", "<dim>");
 pub(super) const ROPE_STYLE: Flag =
     Flag::text("--mongrel-kv-default-rope-style", "<gemma4|neox|norm>");
+pub(super) const IMMUTABLE_CACHE: Flag = Flag::switch("--mongrel-kv-immutable-page-cache");
 
 const POLICY_FLAGS: &[&str] = &[
     "--mongrel-kv-require-manifest",
@@ -52,6 +53,7 @@ const POLICY_FLAGS: &[&str] = &[
     "--mongrel-kv-default-rope-base",
     "--mongrel-kv-default-rope-dim",
     "--mongrel-kv-default-rope-style",
+    "--mongrel-kv-immutable-page-cache",
 ];
 
 fn last<'a>(o: &'a Options, flag: &str) -> Option<&'a str> {
@@ -206,6 +208,7 @@ pub(crate) fn build_config(
 
     let mut cfg = MongrelConfig {
         allowed_dirs,
+        immutable_page_cache: o.given.contains_key(IMMUTABLE_CACHE.name),
         ..MongrelConfig::default()
     };
     cfg.policy.require_manifest = o.given.contains_key(REQ_MANIFEST.name);

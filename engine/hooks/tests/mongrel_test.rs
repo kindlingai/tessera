@@ -465,7 +465,7 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_hooks() {
             &pol,
         )
         .expect("scope_id=8 must verify in tessera hooks");
-        let tessera_engine_hooks::MongrelPayload::Mkkv(mkkv) = page.payload else {
+        let tessera_engine_hooks::MongrelPayload::Mkkv(ref mkkv) = *page.payload else {
             panic!("expected MKKV");
         };
         let got: Vec<u16> = mkkv.layers.iter().map(|l| l.layer_id).collect();
@@ -474,7 +474,17 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_hooks() {
 
         let mut bad_man = MemoryPageManifest::default();
         bad_man.layer_set = vec![5, 11];
-        assert!(verify_bytes(&wire, Some(bad_man), None, &MongrelRequest::default(), &cfg, &pol).is_err());
+        assert!(
+            verify_bytes(
+                &wire,
+                Some(bad_man),
+                None,
+                &MongrelRequest::default(),
+                &cfg,
+                &pol
+            )
+            .is_err()
+        );
     }
 
     for bad in [
@@ -486,4 +496,171 @@ fn gemma4_30l_60l_e2b_scope8_generic_global_hooks() {
     ] {
         assert!(verify_bytes(&bad, None, None, &MongrelRequest::default(), &cfg, &pol).is_err());
     }
+}
+
+#[test]
+fn wave2_i6_metadata_parse_digest_immutable_caches_none_alias_and_isolated_namespace() {
+    use std::sync::Arc;
+    use tessera_engine_hooks::{
+        MKKV_SCOPE_ID_GENERIC_GLOBAL, MONGREL_NAMESPACE_TAG, inspect_page_metadata,
+    };
+
+    fn build_scope8_bf16_wire(nkv: u16, ntok: u32, lids: &[u16], hd: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MKKV");
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.push(MKKV_SCOPE_ID_GENERIC_GLOBAL);
+        out.push(0u8); // BF16
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&nkv.to_le_bytes());
+        out.extend_from_slice(&ntok.to_le_bytes());
+        out.extend_from_slice(&(lids.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let dlen = ntok * u32::from(nkv) * u32::from(hd) * 2;
+        for &lid in lids {
+            out.extend_from_slice(&lid.to_le_bytes());
+            out.extend_from_slice(&hd.to_le_bytes());
+            out.push(1u8);
+            out.push(0u8);
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&dlen.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for _ in 0..(dlen / 2) {
+                out.extend_from_slice(&0x3F80u16.to_le_bytes());
+            }
+            for _ in 0..(dlen / 2) {
+                out.extend_from_slice(&0xBF00u16.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    let wire = build_scope8_bf16_wire(2, 4, &[0, 1, 2, 3], 64);
+    // 1. Metadata-only parse extracts full geometry without copying tensor payloads.
+    let meta = inspect_page_metadata(&wire).expect("metadata parse must succeed");
+    assert_eq!(meta.format, PageFormat::Mkkv);
+    assert_eq!(meta.n_tokens, 4);
+    assert_eq!(meta.scope_id, Some(MKKV_SCOPE_ID_GENERIC_GLOBAL));
+    assert_eq!(meta.n_kv_heads, 2);
+    assert_eq!(meta.head_dim, 64);
+    assert_eq!(meta.mkkv_layers.len(), 4);
+
+    // 2. scope_id=8 in-place validation still rejects BF16 NaN without throwaway FP32 dequant.
+    let mut bad_nan = wire.clone();
+    let k0_off = mongrelkv::MKKV_HEADER_BYTES + mongrelkv::MKKV_V1_LAYER_DESC_BYTES;
+    bad_nan[k0_off..k0_off + 2].copy_from_slice(&0x7FC0u16.to_le_bytes());
+    assert!(
+        verify_bytes(
+            &bad_nan,
+            None,
+            None,
+            &MongrelRequest::default(),
+            &MongrelConfig::default(),
+            &PageSecurityPolicy::default(),
+        )
+        .is_err(),
+        "scope_id=8 BF16 NaN must still fail closed"
+    );
+
+    // 3. scope_id=8 `"none"` quant alias on BF16 manifest + TOCTOU-safe digest cache (default)
+    //    + opt-in immutable path cache (`immutable_page_cache = true`).
+    let dir = scratch("w2_cache");
+    let page_path = dir.join("scope8_none.mkkv");
+    let manifest_path = dir.join("scope8_none.manifest.json");
+    fs::write(&page_path, &wire).unwrap();
+    let mut man = MemoryPageManifest::default();
+    man.representation_kind = "mongrel_kv".into();
+    man.dtype = "bf16".into();
+    man.quantization = "none".into();
+    man.layer_set = vec![0, 1, 2, 3];
+    man.shape = vec![4, 2, 64];
+    man.payload_reference = "scope8_none.mkkv".into();
+    man.valid_from_ts = 0;
+    man.valid_to_ts = i64::MAX;
+    fs::write(&manifest_path, serde_json::to_vec(&man).unwrap()).unwrap();
+
+    let page_crc = crc32_ieee(&wire);
+    let page_sha = sha256_hex(&wire);
+
+    let mut cfg = MongrelConfig {
+        allowed_dirs: vec![dir.clone()],
+        ..MongrelConfig::default()
+    };
+    cfg.policy.require_manifest = true;
+    assert!(
+        !cfg.immutable_page_cache,
+        "immutable_page_cache must default to false"
+    );
+
+    let req = MongrelRequest {
+        page_path: page_path.clone(),
+        pos_offset: 0,
+        captured_origin: Some(0),
+        expected_crc32: Some(page_crc),
+        expected_sha256: Some(page_sha.clone()),
+        tenant_id: Some("tenant-a".into()),
+        ..MongrelRequest::default()
+    };
+    let p1 = load_page(&req, &cfg).expect("scope_id=8 quant='none' manifest must verify");
+    assert_eq!(cfg.cache_stats().digest_misses, 1);
+    assert_eq!(cfg.cache_stats().digest_hits, 0);
+
+    let p2 = load_page(&req, &cfg).unwrap();
+    assert_eq!(cfg.cache_stats().digest_hits, 1);
+    assert!(
+        Arc::ptr_eq(&p1.payload, &p2.payload),
+        "digest cache hit must share Arc<MongrelPayload> with zero buffer copy"
+    );
+
+    // Tamper on disk in place -> TOCTOU-safe digest cache MUST detect and fail closed!
+    let mut tampered = wire.clone();
+    *tampered.last_mut().unwrap() ^= 0xFF;
+    fs::write(&page_path, &tampered).unwrap();
+    assert!(
+        load_page(&req, &cfg).is_err(),
+        "default TOCTOU-safe digest cache must catch in-place disk tamper"
+    );
+    fs::write(&page_path, &wire).unwrap();
+
+    // Opt-in immutable path cache skips disk I/O after unlink while enforcing per-request checks.
+    let mut imm_cfg = MongrelConfig {
+        allowed_dirs: vec![dir.clone()],
+        immutable_page_cache: true,
+        ..MongrelConfig::default()
+    };
+    imm_cfg.policy.require_manifest = true;
+    let pi1 = load_page(&req, &imm_cfg).unwrap();
+    assert_eq!(imm_cfg.cache_stats().immutable_path_misses, 1);
+    fs::remove_file(&page_path).unwrap();
+    fs::remove_file(&manifest_path).unwrap();
+
+    let pi2 = load_page(&req, &imm_cfg).unwrap();
+    assert_eq!(imm_cfg.cache_stats().immutable_path_hits, 1);
+    assert!(Arc::ptr_eq(&pi1.payload, &pi2.payload));
+
+    // Per-request tenant isolation and CRC32 checks still enforced on immutable cache hit!
+    let req_b = MongrelRequest {
+        tenant_id: Some("tenant-b".into()),
+        ..req.clone()
+    };
+    let pb = load_page(&req_b, &imm_cfg).unwrap();
+    assert_ne!(pi2.isolation_salt, pb.isolation_salt);
+    assert_eq!(pi2.cache_namespace().0[0], MONGREL_NAMESPACE_TAG);
+    assert_ne!(pi2.cache_namespace(), pb.cache_namespace());
+    assert_ne!(
+        pi2.cache_key_tokens(&[10, 20]),
+        pb.cache_key_tokens(&[10, 20])
+    );
+
+    let req_bad_crc = MongrelRequest {
+        expected_crc32: Some(page_crc ^ 1),
+        ..req.clone()
+    };
+    assert!(load_page(&req_bad_crc, &imm_cfg).is_err());
+
+    // Explicit invalidation clears immutable cache -> deleted file now fails closed.
+    imm_cfg.invalidate_immutable_page_cache();
+    assert!(load_page(&req, &imm_cfg).is_err());
+    let _ = fs::remove_dir_all(&dir);
 }

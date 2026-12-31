@@ -150,6 +150,35 @@ pub trait Host: Hooks {
         )
         .into())
     }
+    /// Hydrates a verified MongrelKV page into `slot` starting at logical `base_pos`
+    /// (`I4` partial-overlap slice-injection). Returns `Ok(true)` when sparse SWA skip is active.
+    fn hydrate_mongrel_from(
+        &mut self,
+        slot: u32,
+        page: &tessera_engine_hooks::MongrelPage,
+        base_pos: usize,
+    ) -> Result<bool, Error> {
+        if base_pos != page.pos_offset as usize {
+            return Err(tessera_engine_hooks::MongrelError::Unsupported(
+                "partial-overlap MongrelKV hydration is not supported by this host".into(),
+            )
+            .into());
+        }
+        self.hydrate_mongrel(slot, page).map(|()| false)
+    }
+    /// Applies MongrelKV SWA skip state to `slot` when an isolated `Kept` prefix hit already
+    /// covers `[0..pos_offset + n_tokens)` (`I4`).
+    fn adopt_mongrel_skip(
+        &mut self,
+        _slot: u32,
+        _page: &tessera_engine_hooks::MongrelPage,
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+    /// Returns the shifted SWA skip count currently active on `slot`.
+    fn mongrel_swa_skip(&self, _slot: u32) -> u32 {
+        0
+    }
     /// Clears shifted SWA position state for `slot`.
     fn clear_mongrel(&mut self, _slot: u32) {}
     /// Waits for every rank.

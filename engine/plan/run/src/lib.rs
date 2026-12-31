@@ -139,12 +139,30 @@ pub type KvShiftOp<'a> = (
     &'a [u32],
     &'a [u32],
 );
-/// Bulk device operations for bounded-KV compaction.
+/// Bulk device operations for bounded-KV compaction and MongrelKV hydration.
 pub enum KvBulkOp<'a, 'b> {
     ProbeShift,
+    /// Pre-compiles runtime GPU kernels (`kv_shift` NVRTC/hiprtc) and warms pinned DMA staging
+    /// during engine init so Request 0 does not incur cold-start JIT or pin setup latency.
+    Warmup,
     Shift(&'a [KvShiftOp<'b>]),
     Download(&'a mut [(tessera_lower::Slot, usize, &'b mut [u8])]),
     Upload(&'a [(tessera_lower::Slot, usize, &'b [u8])]),
+    /// Zero-scrubs `(slot, byte_off, byte_len)` device spans (fail-closed rollback on error).
+    Zero(&'a [(tessera_lower::Slot, usize, usize)]),
+    /// Stores a packed hydrated MongrelKV page in the runner's bounded device LRU cache.
+    CachePut {
+        key: [u8; 32],
+        bytes: &'a [u8],
+    },
+    /// Copies `(src_byte_off, dst_slot, dst_byte_off, byte_len)` directly via GPU D2D from a
+    /// cached device buffer into target KV/state slots. Returns `Ok(false)` on cache miss.
+    CacheCopy {
+        key: [u8; 32],
+        runs: &'a [(usize, tessera_lower::Slot, usize, usize)],
+    },
+    /// Evicts all entries from the runner's bounded device hydrated cache.
+    CacheClear,
 }
 
 /// A failure while loading or running a plan.

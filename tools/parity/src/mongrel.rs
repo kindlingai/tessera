@@ -146,7 +146,7 @@ pub fn gemma4_sparse(g: Graph) {
         rope_style: None,
         swa_policy: SwaPolicy::Reject,
         manifest: None,
-        payload: MongrelPayload::Mkkv(mkkv),
+        payload: std::sync::Arc::new(MongrelPayload::Mkkv(mkkv)),
     };
     assert!(mk_eng.hydrate_mongrel(0, &reject_page).is_err());
     let ok_page = MongrelPage {

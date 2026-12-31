@@ -2,6 +2,7 @@
 
 use super::{Runner, device_buf};
 use crate::{Grid, pause_grid};
+use std::collections::{HashMap, VecDeque};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_gpukit::{Error as GpuError, backend::Backend};
@@ -9,6 +10,102 @@ use tessera_mem::DType;
 use tessera_run::{Error, KvBulkOp, KvShiftOp, held::Held};
 const SOURCE: &str = include_str!("shift.cu");
 const THREADS: u32 = 256;
+const MONGREL_DEV_CACHE_MAX_ENTRIES: usize = 4;
+const MONGREL_DEV_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Bounded true-LRU on-device `DeviceBuffer<D>` cache for hydrated MongrelKV pages.
+pub(crate) struct MongrelDeviceCache<D: Device> {
+    max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+    order: VecDeque<[u8; 32]>,
+    entries: HashMap<[u8; 32], (DeviceBuffer<D>, usize)>,
+}
+
+impl<D: Device> Default for MongrelDeviceCache<D> {
+    fn default() -> Self {
+        Self {
+            max_entries: MONGREL_DEV_CACHE_MAX_ENTRIES,
+            max_bytes: MONGREL_DEV_CACHE_MAX_BYTES,
+            current_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<D: Device> MongrelDeviceCache<D> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self, ctx: &D) {
+        if !self.entries.is_empty() {
+            let _ = ctx.finish();
+            self.order.clear();
+            self.entries.clear();
+            self.current_bytes = 0;
+        }
+    }
+
+    fn get_ptr(&mut self, key: &[u8; 32]) -> Option<(u64, usize)> {
+        let (ptr, len) = self
+            .entries
+            .get(key)
+            .map(|(buf, len)| (buf.device_ptr(), *len))?;
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(*key);
+        }
+        Some((ptr, len))
+    }
+
+    fn put(
+        &mut self,
+        ctx: &D,
+        key: [u8; 32],
+        bytes: &[u8],
+        sum: &mut Grid<'_>,
+    ) -> Result<bool, Error> {
+        let len = bytes.len();
+        if len == 0 || len > self.max_bytes {
+            return Ok(false);
+        }
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            return Ok(true);
+        }
+        let mut need_sync = false;
+        while self.entries.len() >= self.max_entries
+            || self.current_bytes.saturating_add(len) > self.max_bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if !need_sync {
+                pause_grid(sum)?;
+                ctx.finish()?;
+                need_sync = true;
+            }
+            if let Some((_, ev_len)) = self.entries.remove(&oldest) {
+                self.current_bytes = self.current_bytes.saturating_sub(ev_len);
+            }
+        }
+        let Ok(buf) = DeviceBuffer::alloc(ctx, len.max(16)) else {
+            return Ok(false);
+        };
+        if buf.write_bytes(bytes).is_err() {
+            return Ok(false);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, (buf, len));
+        self.current_bytes = self.current_bytes.saturating_add(len);
+        Ok(true)
+    }
+}
 
 /// Cached GPU shift kernels and reusable scratch buffers.
 pub(super) struct KvShifter<D: Device> {
@@ -134,6 +231,22 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let (held, io) = (&mut self.base.held, &self.io_stage);
         match op {
             KvBulkOp::ProbeShift => Ok(can && !matches!(self.kv_shift, Some(None))),
+            KvBulkOp::Warmup => {
+                if can && self.kv_shift.is_none() {
+                    pause_grid(&mut sum)?;
+                    self.kv_shift = Some(
+                        KvShifter::open()
+                            .inspect_err(|e| eprintln!("tessera: kv shift warmup on host: {e}"))
+                            .ok(),
+                    );
+                }
+                if !self.ctx.capturing() && !self.ctx.unified() {
+                    let _ = io
+                        .borrow_mut()
+                        .ensure(super::io_stage::MIN_STAGE_BYTES, sum);
+                }
+                Ok(true)
+            }
             KvBulkOp::Download(s) => io.borrow_mut().download_spans(held, s, sum),
             KvBulkOp::Upload(s) => {
                 let ok = io.borrow_mut().upload_spans(held, s, sum)?;
@@ -142,6 +255,67 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                     self.fence.mark(self.ctx, self.ctx.note_queued());
                 }
                 Ok(ok)
+            }
+            KvBulkOp::Zero(spans) => {
+                if self.ctx.capturing() {
+                    return Ok(false);
+                }
+                if io.borrow().has_pending() {
+                    io.borrow_mut().drain()?;
+                }
+                for &(slot, off, len) in spans {
+                    if len == 0 {
+                        continue;
+                    }
+                    let span = held.span(slot);
+                    if off.checked_add(len).is_none_or(|e| e > span) {
+                        return Err(Error::Sizing);
+                    }
+                    let buf = device_buf::<D>(held.get(slot));
+                    let ptr = buf.device_ptr() + slot.start() as u64 + off as u64;
+                    self.ctx.zero(ptr, len)?;
+                    held.mark_slot_written(slot);
+                }
+                self.fence.mark(self.ctx, self.ctx.note_queued());
+                Ok(true)
+            }
+            KvBulkOp::CachePut { key, bytes } => {
+                if self.ctx.capturing() {
+                    return Ok(false);
+                }
+                self.mongrel_cache.put(self.ctx, key, bytes, &mut sum)
+            }
+            KvBulkOp::CacheCopy { key, runs } => {
+                if self.ctx.capturing() {
+                    return Ok(false);
+                }
+                let Some((src_base, src_len)) = self.mongrel_cache.get_ptr(&key) else {
+                    return Ok(false);
+                };
+                if io.borrow().has_pending() {
+                    io.borrow_mut().drain()?;
+                }
+                for &(src_off, dst_slot, dst_off, len) in runs {
+                    if len == 0 {
+                        continue;
+                    }
+                    let dst_span = held.span(dst_slot);
+                    if src_off.checked_add(len).is_none_or(|e| e > src_len)
+                        || dst_off.checked_add(len).is_none_or(|e| e > dst_span)
+                    {
+                        return Err(Error::Sizing);
+                    }
+                    let dst_buf = device_buf::<D>(held.get(dst_slot));
+                    let dst_ptr = dst_buf.device_ptr() + dst_slot.start() as u64 + dst_off as u64;
+                    self.ctx.copy_d2d(dst_ptr, src_base + src_off as u64, len)?;
+                    held.mark_slot_written(dst_slot);
+                }
+                self.fence.mark(self.ctx, self.ctx.note_queued());
+                Ok(true)
+            }
+            KvBulkOp::CacheClear => {
+                self.mongrel_cache.clear(self.ctx);
+                Ok(true)
             }
             KvBulkOp::Shift([]) => Ok(true),
             KvBulkOp::Shift(_) if !can => Ok(false),
