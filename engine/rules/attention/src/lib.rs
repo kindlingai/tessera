@@ -80,7 +80,6 @@ pub struct RaggedF32 {
     pub slots: T,
     pub positions: T,
     pub scale: f32,
-    pub back: usize,
     pub rows: usize,
     pub heads: usize,
     pub width: usize,
@@ -89,16 +88,10 @@ pub struct RaggedF32 {
     pub kv_form: &'static dyn Stored,
     pub kept: &'static dyn Layout,
     pub context: usize,
-    pub slot_bias_arg: Option<usize>,
 }
 
 /// Matches a ragged f32-query attention site.
-pub fn ragged_f32(
-    tree: &Tree,
-    at: T,
-    allow_back: bool,
-    allow_slot_bias: bool,
-) -> Option<RaggedF32> {
+pub fn ragged_f32(tree: &Tree, at: T) -> Option<RaggedF32> {
     let node = tree.node(at);
     let Term::Op(Op::Attend(a)) = &node.term else {
         return None;
@@ -108,16 +101,14 @@ pub fn ragged_f32(
         || a.picked
         || a.sinks
         || a.rel_bias
-        || (!allow_slot_bias && a.slot_bias)
+        || a.slot_bias
         || node.form.name() != "f32"
     {
         return None;
     }
-    let back = match a.mask {
-        Mask::Causal => u32::MAX as usize,
-        Mask::Back(n) if allow_back => n.min(u32::MAX as u64) as usize,
-        _ => return None,
-    };
+    if a.mask != Mask::Causal {
+        return None;
+    }
     let (q, k, v, slots, positions) = (
         node.args[0],
         node.args[1],
@@ -158,7 +149,6 @@ pub fn ragged_f32(
         slots,
         positions,
         scale: a.scale,
-        back,
         rows,
         heads,
         width,
@@ -167,6 +157,5 @@ pub fn ragged_f32(
         kv_form,
         kept,
         context,
-        slot_bias_arg: a.slot_bias_arg(),
     })
 }
