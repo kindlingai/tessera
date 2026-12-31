@@ -74,14 +74,13 @@ struct alignas(128) Nv4LmConvSmem {
     u32 b[3][128][16];
     u32 sb[3][128][2];
     u32 tmp[4][16][28];
-    uint4 cw[2][64];
     u32 h[2][3][64];
-    float ss[2][8][8];
+    float2 ss[2][8][8];
     u32 flags[8];
     u64 full[3];
     u64 empty[3];
 };
-static_assert(sizeof(Nv4LmConvSmem) == 94336u, "Nv4LmConvSmem size mismatch");
+static_assert(sizeof(Nv4LmConvSmem) == 92800u, "Nv4LmConvSmem size mismatch");
 
 struct Nv4LmGeom {
     u32 ns;
@@ -148,7 +147,6 @@ TESSERA_FN void nv4lm_ldg_row(
     u64 bp, u64 gn, u32 nt, u64 s_off, u32 q, bool full_b,
     const u8* wt, const u8* w_end, uint4& va, uint4& vb) {
     u64 rp = bp + s_off;
-    u32 o = static_cast<u32>(rp) & 15u;
     const u8* aln = reinterpret_cast<const u8*>(rp & ~15ull);
     if (FP || full_b) {
         va = nv4lm_ld_u4_w(aln + (u64(q) << 4u));
@@ -157,7 +155,7 @@ TESSERA_FN void nv4lm_ldg_row(
         }
     } else {
         va = (gn < nt) ? nv4_ld_u4_safe(aln + (u64(q) << 4u), wt, w_end) : make_uint4(0u, 0u, 0u, 0u);
-        vb = (gn < nt && (q == 0u || (q == 1u && o == 12u)))
+        vb = (gn < nt && q < 2u)
                  ? nv4_ld_u4_safe(aln + (u64(4u + q) << 4u), wt, w_end)
                  : make_uint4(0u, 0u, 0u, 0u);
     }
@@ -482,7 +480,11 @@ TESSERA_FN void nv4lm_drive_12w(
     u32 sw = nv4lm_sw(k, st.mb);
 
     if (st.warp >= 8u) {
+#if NV4LM_CONV
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 88;\n");
+#else
         asm volatile("setmaxnreg.dec.sync.aligned.u32 96;\n");
+#endif
         Nv4LmProdIds pid = nv4lm_prod_ids(st.tid, st.warp, st.lane, 8u);
         Nv4LmRing<3u> ring;
 #pragma unroll 1
@@ -500,7 +502,11 @@ TESSERA_FN void nv4lm_drive_12w(
         return;
     }
 
+#if NV4LM_CONV
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 208;\n");
+#else
     asm volatile("setmaxnreg.inc.sync.aligned.u32 200;\n");
+#endif
     Nv4LmConsIds cid = nv4lm_cons_ids<2u, 128u>(st.warp, st.lane, st.gm);
     init_cons(st.tid, st.warp, st.lane);
     Nv4LmRing<3u> ring;
@@ -681,7 +687,7 @@ extern "C" __global__ __launch_bounds__(NV4LM_T12, NV4LM_ONE) void tessera_nvfp4
                     f_cnt = first_clean ? 3u : 4u;
                 }
                 nv4c_conv_epilogue(
-                    acc, sm.h[tile_buf], sm.cw[tile_buf], sm.ss, y, halo_u16, conv_w,
+                    acc, sm.h[tile_buf], sm.ss, y, halo_u16, conv_w,
                     m, n, r0, col, by, f_cnt, w_head, static_head, dyn_sc, cid.row_scales,
                     io, eps, conv_scale, warp, lane, cid.r, cid.q);
                 tile_buf ^= 1u;

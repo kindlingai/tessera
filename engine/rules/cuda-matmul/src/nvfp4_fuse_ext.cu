@@ -824,10 +824,10 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
         Nv4eVec gp = nv4e_load_w<(NV4W_DUAL ? GBB_B : GBA_B)>(NV4W_DUAL ? gain_b : gain_a, col);
         Nv4eVec y = nv4e_scale(raw_p, NV4W_DUAL ? inv_b : inv_a, gp);
         if constexpr (OB_P) {
-            return nv4e_round_bf16<(NV4W_KEEP_NORM != 0), CS_OUT>(out_norm, row_u + col, y);
+            return nv4e_round_bf16<(NV4W_KEEP_NORM != 0), true>(out_norm, row_u + col, y);
         } else {
 #if NV4W_KEEP_NORM
-            nv4e_store<false, CS_OUT>(out_norm, row_u + col, y);
+            nv4e_store<false, true>(out_norm, row_u + col, y);
 #endif
             return y;
         }
@@ -845,7 +845,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
         if (col < k) {
 #if NV4W_DUAL
             Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
-            nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
+            nv4e_store<OB_A, true>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
             Nv4eVec y = finish_primary(col, vb[t]);
             vb[t] = y;
 #else
@@ -865,7 +865,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
             else nv4w_eval<SB, UB, SOB>(rw_no, col, a, b);
 #if NV4W_DUAL
             Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
-            nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
+            nv4e_store<OB_A, true>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
             Nv4eVec y = finish_primary(col, b);
 #else
             Nv4eVec y = finish_primary(col, a);
@@ -898,7 +898,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
             } else {
 #if NV4W_DUAL
                 Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
-                nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
+                nv4e_store<OB_A, true>(out_a, row_u + col, nv4e_scale(va[t], inv_a, ga));
                 y = finish_primary(col, vb[t]);
 #else
                 y = finish_primary(col, va[t]);
@@ -930,7 +930,7 @@ extern "C" __global__ __launch_bounds__(NV4E_THREADS) void tessera_nvfp4_pack_wi
             } else {
 #if NV4W_DUAL
                 Nv4eVec ga = nv4e_load_w<GBA_B>(gain_a, col);
-                nv4e_store<OB_A, CS_OUT>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
+                nv4e_store<OB_A, true>(out_a, row_u + col, nv4e_scale(a, inv_a, ga));
                 y = finish_primary(col, b);
 #else
                 y = finish_primary(col, a);

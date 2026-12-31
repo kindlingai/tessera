@@ -29,7 +29,7 @@ pub(crate) const MIN_TAIL_TILES: usize = 32;
 /// Dynamic SMEM sizes matching `static_assert(sizeof(...))` in `nvfp4_large_m.cu`.
 pub(crate) const SMEM_STD: usize = 90_752;
 pub(crate) const SMEM_STREAM: usize = 94_336;
-pub(crate) const SMEM_CONV: usize = 94_336;
+pub(crate) const SMEM_CONV: usize = 92_800;
 pub(crate) const SMEM_TAIL: usize = 47_232;
 pub(crate) const SMEM_GLU_PACK: usize = 99_456;
 pub(crate) const THREADS: usize = 384;
@@ -92,7 +92,7 @@ pub(crate) fn stream_weights(m: usize, k: usize, units: usize) -> bool {
 
 /// Launch parameters for persistent NVFP4 large-M GEMM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LargeMCfg {
+pub(crate) struct LargeMCfg {
     pub stream_w: bool,
     pub tail: bool,
     pub ctas: usize,
