@@ -2684,6 +2684,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tessera-ax8860-rt"
+version = "0.1.0"
+dependencies = [
+ "open-ax8860-tinyc",
+ "tessera-dl",
+]
+
+[[package]]
 name = "tessera-bundle"
 version = "0.1.0"
 dependencies = [
@@ -3901,8 +3909,8 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
- "open-ax8860-tinyc",
  "serde_json",
+ "tessera-ax8860-rt",
  "tessera-dl",
  "tessera-platform",
  "tessera-registry",
