@@ -57,7 +57,7 @@ fn ref_forward(
     merged: usize,
 ) -> Vec<f32> {
     let (area, h, f) = (
-        c.merge_area() as usize,
+        (c.merge_size * c.merge_size) as usize,
         c.hidden as usize,
         c.intermediate as usize,
     );
