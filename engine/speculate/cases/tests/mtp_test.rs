@@ -679,12 +679,19 @@ fn yoco_spec_parity() {
     tessera_speculate_cases::testing::mtp_reuse::yoco_spec_parity();
 }
 
-#[test]
-fn mtp_packed_suite() {
-    use tessera_speculate_cases::testing::mtp_packed;
-    mtp_packed::paged_staggered();
-    mtp_packed::tp_packed_sync();
-    mtp_packed::packed_reuse_handoff();
-    mtp_packed::packed_decode_interleave();
-    mtp_packed::packed_no_room();
+macro_rules! mtp_packed_tests {
+    ($($name:ident),* $(,)?) => {$(
+        #[test]
+        fn $name() {
+            tessera_speculate_cases::testing::mtp_packed::$name();
+        }
+    )*};
+}
+
+mtp_packed_tests! {
+    paged_staggered,
+    tp_packed_sync,
+    packed_reuse_handoff,
+    packed_decode_interleave,
+    packed_no_room,
 }
