@@ -1,5 +1,6 @@
 //! Softmax-gated KV pooling lowering rule for the NPU.
 
+use crate::cache_comp::ramp_words;
 use crate::{ATTEND_INCLUDES, BEAT_BYTES};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
@@ -14,10 +15,40 @@ tessera_lower::knob_table! {
     kernel "ax8860_pool_kv" as PoolTune;
     // Rows of one pass.
     row_tile = 64, knob 1..=u32::MAX as u64;
+    // Rows batched per pooled RMSNorm step.
+    chunk_rows = 8, knob 1..=8;
+    // Forward groups batched per segment.
+    group_batch = 8, knob 1..=8;
     // Minimum work units to split across cores.
     core_rows = 4, knob 1..=1024;
     // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
+}
+
+fn compile_pool(
+    tree: &Tree,
+    base: &[(&'static str, usize)],
+    inv_dim: f32,
+    eps: f32,
+    min_ramp: usize,
+    max_tile: usize,
+) -> Option<(&'static str, usize)> {
+    let mut tile = max_tile.max(1);
+    while tile > 0 {
+        let ramp_n = min_ramp.max(tile).max(8).div_ceil(8) * 8;
+        let mut params = base.to_vec();
+        params.push(("ramp_n", ramp_n));
+        let consts = [
+            ("inv_dim", Const::Value(inv_dim)),
+            ("eps_val", Const::Value(eps)),
+            ("ramp_words", Const::Words(ramp_words(ramp_n))),
+        ];
+        if let Some(hit) = KERNEL.largest_with(tree, &params, &consts, "row_tile", tile) {
+            return Some(hit);
+        }
+        tile /= 2;
+    }
+    None
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -65,19 +96,20 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let tune = PoolTune::at(&tree.knobs, plan_target(tree, batch));
-    let work_units = if ragged {
-        batch
+    let mut cores = if ragged {
+        if seqs >= 2 && tune.max_cores() >= 4 && batch >= tune.core_rows() {
+            4
+        } else {
+            1
+        }
     } else {
-        seqs * (batch / ratio)
+        pick_cores(seqs * (batch / ratio), tune.core_rows(), tune.max_cores())
     };
-    let mut cores = pick_cores(work_units, tune.core_rows(), tune.max_cores());
     let keeping = state_idx.map(|_| tree.keeping());
     let copy_state = usize::from(keeping == Some(Keeping::Peeks));
-    let consts = [
-        ("inv_dim", Const::Value(1.0 / dim as f32)),
-        ("eps_val", Const::Value(cfg.eps)),
-    ];
-    let max_tile = tune.row_tile().min(batch);
+    let inv_dim = 1.0 / dim as f32;
+    let min_ramp = if ragged { seqs.max(ratio) } else { 8 };
+    let max_tile = tune.row_tile().min(batch).max(1);
     let make_base = |nc: usize, cs: usize| {
         [
             ("n_cores", nc),
@@ -90,23 +122,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("fp32_norm", fnm),
             ("fp32_out", fo),
             ("copy_state", cs),
+            ("chunk_rows", tune.chunk_rows()),
+            ("group_batch", tune.group_batch()),
         ]
     };
-    let (text, tile_used) = if let Some(hit) = KERNEL.largest_with(
+    let (text, tile_used) = if let Some(hit) = compile_pool(
         tree,
         &make_base(cores, copy_state),
-        &consts,
-        "row_tile",
+        inv_dim,
+        cfg.eps,
+        min_ramp,
         max_tile,
     ) {
         hit
     } else if cores > 1 {
         cores = 1;
-        KERNEL.largest_with(
+        compile_pool(
             tree,
             &make_base(1, copy_state),
-            &consts,
-            "row_tile",
+            inv_dim,
+            cfg.eps,
+            min_ramp,
             max_tile,
         )?
     } else {
@@ -114,9 +150,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let commit_text = if keeping == Some(Keeping::Peeks) {
         Some(
-            KERNEL
-                .largest_with(tree, &make_base(cores, 0), &consts, "row_tile", tile_used)?
-                .0,
+            compile_pool(
+                tree,
+                &make_base(cores, 0),
+                inv_dim,
+                cfg.eps,
+                min_ramp,
+                tile_used,
+            )?
+            .0,
         )
     } else {
         None
