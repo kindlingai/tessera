@@ -1,10 +1,9 @@
 //! Causal depthwise Conv1D lowering rule for AX8860P.
 
-use crate::{BEAT_BYTES, MAX_SLOTS, WIDTH_STEP, kept_kernel};
-use tessera_ax8860_axk::{AxKernel, Axk, IDS_AXK, LACKS, fp32_flag, pick_cores};
+use crate::{MAX_SLOTS, Stream, WIDTH_STEP, stream_draft};
+use tessera_ax8860_axk::{Axk, IDS_AXK, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
-use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Keeping, Load, Ops, Read, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("conv.axk"), &[("ids.axk", IDS_AXK)]);
 
@@ -125,55 +124,28 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         None
     };
 
-    let mut reads = vec![Read::Node(x), Read::Node(w)];
-    let mut read_forms = vec![xn.form, wn.form];
-    if let (Some([sl, pos]), Some(idx)) = (extra, state_idx) {
-        reads.extend([Read::Node(sl), Read::Node(pos), Read::Kept(idx)]);
-        read_forms.extend([tree.node(sl).form, tree.node(pos).form, F32_FORM]);
-    }
     let total = if ragged { batch } else { seqs * batch } * width;
     let hist = (taps - 1) * dilation;
-    let state_bytes = if ragged {
-        F32_FORM.bytes(seqs * hist * width)
-    } else {
-        0
-    };
-    let load = Load {
-        flight: BEAT_BYTES as f64,
-        reads: vec![
-            xn.form.bytes(total) as f64,
-            wn.form.bytes(tree.elements(w)) as f64,
-            state_bytes as f64,
-        ],
-        trip: Ops {
-            float: (2 * taps * 8) as f64,
-            loads: 1.0,
-            width: BEAT_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
+    Some(stream_draft(
+        tree,
+        Stream {
+            name: "ax8860_conv",
+            text,
+            commit_text,
+            keeping,
+            sizes: vec![seqs, batch, width, taps, dilation],
+            work: total * taps * 2,
+            inputs: vec![x, w],
+            streamed: vec![xn.form.bytes(total), wn.form.bytes(tree.elements(w))],
+            state: state_idx.zip(extra),
+            state_elems: seqs * hist * width,
+            trip_float: 2 * taps * 8,
+            lane_work: total * taps,
+            cores,
+            out: node.form,
+            out_len: total,
         },
-        trips: (total * taps).div_ceil(8 * cores) as f64,
-        group: 1,
-        threads: cores,
-        written: (node.form.bytes(total) + state_bytes) as f64,
-        ..Load::default()
-    };
-    let writes = if ragged {
-        vec![node.form, F32_FORM]
-    } else {
-        vec![node.form]
-    };
-    let base = AxKernel {
-        name: "ax8860_conv",
-        text,
-        sizes: vec![seqs, batch, width, taps, dilation],
-        work: total * taps * 2,
-        reads: read_forms,
-        writes,
-        load,
-    };
-    let kernel = kept_kernel(base, keeping, commit_text);
-    Some(vec![Draft::new(kernel, reads, total)])
+    ))
 }
 
 tessera_lower::rule!("ax8860_conv", propose, lacks = LACKS);
