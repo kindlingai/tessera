@@ -905,9 +905,9 @@ extern "C" __global__ WR_BOUNDS void WR_READ_NORM_SYM(
 ) {
     WR_ENTER();
 #if defined(TESSERA_CUDA) && WR_CACHE_SLOTS > 0 && !WR_REG_CACHE
-    __shared__ float sm_c[WR_CACHE_SLOTS * WR_VEC * WR_THREADS];
+    extern __shared__ float sm_dyn[];
     constexpr bool USE_SMEM = true;
-    float* sm_ptr = sm_c;
+    float* sm_ptr = sm_dyn;
 #else
     constexpr bool USE_SMEM = false;
     float* sm_ptr = nullptr;
@@ -935,8 +935,11 @@ extern "C" __global__ WR_BOUNDS void WR_WR_NORM_SYM(
     u32 emit_out, u32 mask
 ) {
     WR_ENTER();
-#if (defined(TESSERA_CUDA) && WR_CACHE_SLOTS > 0 && !WR_REG_CACHE) \
-    || (defined(TESSERA_HIP) && WR_CACHE_SLOTS > 0)
+#if defined(TESSERA_CUDA) && WR_CACHE_SLOTS > 0 && !WR_REG_CACHE
+    extern __shared__ float sm_dyn[];
+    constexpr bool USE_SMEM = true;
+    float* sm_ptr = sm_dyn;
+#elif defined(TESSERA_HIP) && WR_CACHE_SLOTS > 0
     __shared__ float sm_c[WR_CACHE_SLOTS * WR_VEC * WR_THREADS];
     constexpr bool USE_SMEM = true;
     float* sm_ptr = sm_c;

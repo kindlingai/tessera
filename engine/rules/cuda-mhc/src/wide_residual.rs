@@ -155,10 +155,6 @@ impl WideSpec {
         )
     }
 
-    fn tu_smem(&self) -> usize {
-        tu_smem_for(self.threads, self.cache_slots, self.vec)
-    }
-
     fn rocm_smem(&self) -> usize {
         rocm_smem_for(self.threads, self.cache_slots)
     }
@@ -166,22 +162,20 @@ impl WideSpec {
     fn smem(&self) -> usize {
         match self.kind {
             WideKind::Read => MAX_STREAMS * 4,
-            WideKind::ReadNorm(_) => {
-                (self.threads / 32
-                    + MAX_STREAMS
-                    + cuda_cache_floats(self.threads, self.cache_slots, self.vec))
-                    * 4
-            }
+            WideKind::ReadNorm(_) => (self.threads / 32 + MAX_STREAMS) * 4,
             WideKind::Write(_) => MAX_STREAMS * 2 * 4,
-            WideKind::WriteReadNorm(..) => self.tu_smem(),
+            WideKind::WriteReadNorm(..) => (self.threads / 32 + MAX_STREAMS * 3) * 4,
             WideKind::WriteReadNorm2(..) => 0,
         }
     }
 
     fn dynamic_smem(&self) -> usize {
         match self.kind {
+            WideKind::Read | WideKind::Write(_) => 0,
+            WideKind::ReadNorm(_) | WideKind::WriteReadNorm(..) => {
+                cuda_cache_floats(self.threads, self.cache_slots, self.vec) * 4
+            }
             WideKind::WriteReadNorm2(..) => dyn_smem2_for(self.threads, self.cache_slots, self.vec),
-            _ => 0,
         }
     }
 

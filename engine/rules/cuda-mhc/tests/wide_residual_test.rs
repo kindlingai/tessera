@@ -177,7 +177,7 @@ fn wide_residual_plans() {
         (1, 5632, Fused(true), &dev, 3, [704, 1, 0, 184, 0]),
         (1, 5632, ReadNorm, &dev, 1, [704, 1, 0, 120, 0]),
         (4, 12_288, ReadNorm, &dev, 1, [512, 0, 0, 96, 0]),
-        (4, 8192, Fused(true), &dev, 3, [512, 2, 0, 32_928, 0]),
+        (4, 8192, Fused(true), &dev, 3, [512, 2, 0, 160, 32_768]),
         (4, 12_288, Fused(true), &dev, 3, [512, 0, 0, 160, 0]),
         (1, 5632, Fused(true), &d768, 3, [768, 1, 0, 192, 0]),
         (4, 3072, Fused(true), &d0, 3, [384, 0, 0, 144, 0]),
@@ -198,6 +198,7 @@ fn wide_residual_plans() {
         (1, 5632, Dual(true), &s2, 4, [704, 1, 2, 0, 304]),
         (512, 3072, Fused(true), &dev, 3, [384, 1, 1, 144, 0]),
         (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0]),
+        (4, 8192, ReadNorm, &dev, 1, [512, 2, 0, 96, 32_768]),
     ] {
         let g = wide_graph(r, 3, d, m);
         keys.push(check_cuda(&g, dv, CUDA_KS[ki], cfg));
@@ -212,7 +213,15 @@ fn wide_residual_plans() {
         (8192, 3072, Dual(true), &f32, 4, [768, 1, 1, 0, 320], true),
         (4096, 5632, Fused(true), &f32, 3, [704, 2, 1, 184, 0], true),
         (4096, 5632, Dual(true), &f32, 4, [704, 2, 1, 0, 304], true),
-        (4, 8192, Fused(true), &f32, 3, [512, 4, 0, 32_928, 0], true),
+        (
+            4,
+            8192,
+            Fused(true),
+            &f32,
+            3,
+            [512, 4, 0, 160, 32_768],
+            true,
+        ),
         (512, 3072, Fused(true), &mix, 3, [768, 1, 1, 192, 0], true),
         (512, 3072, Fused(false), &mix, 3, [384, 1, 1, 144, 0], false),
         (3, 5636, Fused(true), &dev, 3, [736, 2, 0, 188, 0], true),
