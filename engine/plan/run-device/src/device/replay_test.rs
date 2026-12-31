@@ -654,35 +654,21 @@ fn mx4_kn_cache_dirty() {
 #[test]
 fn mx4_kn_reuse() {
     let (_guard, ctx) = lock_ctx();
-    let form = tessera_lower::form::named("mxfp4").unwrap();
-    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], 4 * 768 * 1024);
-    let w0 = Slot {
-        buffer: 1,
-        offset: 512,
-        len: 4 * 768 * 1024,
-        form,
-        dims,
-        shape,
-    };
+    let len = 4 * 768 * 1024;
+    let (dims, shape) = tessera_steps::pack_shape(&[4, 768, 1024], len);
+    let mut w0 = Slot::floats(1, len / 4);
+    (w0.offset, w0.len, w0.dims, w0.shape) = (512, len, dims, shape);
+    w0.form = tessera_lower::form::named("mxfp4").unwrap();
     let wb = w0.bytes();
     let mk = |idx: usize| {
-        let w = Slot {
-            offset: 512 + idx * wb,
-            ..w0
-        };
-        let step = step_of(
-            0,
-            KernelRef::new(OneLaunch("kn")),
-            vec![w, w],
-            Slot::floats(2, 768),
-        );
-        Plan {
-            id: Plan::fresh(),
-            steps: vec![step],
-            buffers: vec![64, 512 + 3 * wb, 768 * 4],
-            zones: vec![0; 3],
-            ..Default::default()
-        }
+        let mut w = w0;
+        w.offset = 512 + idx * wb;
+        let k = KernelRef::new(OneLaunch("kn"));
+        let step = step_of(0, k, vec![w, w], Slot::floats(2, 768));
+        let mut p = Plan::default();
+        (p.id, p.steps) = (Plan::fresh(), vec![step]);
+        (p.buffers, p.zones) = (vec![64, 512 + 3 * wb, 768 * 4], vec![0; 3]);
+        p
     };
     let (pa, pb, pc) = (mk(0), mk(1), mk(2));
     let mut r = Runner::<TinyDevice>::new(pa.clone(), &Settings::default()).unwrap();
@@ -697,22 +683,16 @@ fn mx4_kn_reuse() {
     assert_eq!((r.mx4_kn.bytes(), snap()), (wb as u64, (1, 1)));
     r.replan(&pb).unwrap();
     r.submit(0..1).unwrap();
-    assert_eq!(
-        (r.mx4_kn.bytes(), r.graphs.len(), snap()),
-        (2 * wb as u64, 2, (2, 2))
-    );
-    // Returning to plan A keeps repacks and replays its graph.
+    assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (2 * wb as u64, 2));
+    assert_eq!(snap(), (2, 2));
     r.replan(&pa).unwrap();
     r.submit(0..1).unwrap();
     assert_eq!((r.mx4_kn.bytes(), snap()), (2 * wb as u64, (2, 3)));
-    // Tight budget trims idle repacks and clears stale graphs.
     r.base.budget = Some(base + wb as u64);
     r.replan(&pc).unwrap();
     r.submit(0..1).unwrap();
-    assert_eq!(
-        (r.mx4_kn.bytes(), r.graphs.len(), snap()),
-        (wb as u64, 1, (3, 4))
-    );
+    assert_eq!((r.mx4_kn.bytes(), r.graphs.len()), (wb as u64, 1));
+    assert_eq!(snap(), (3, 4));
 }
 /// Plan with `experts` pageable experts and extra scratch.
 fn expert_plan(id: u64, experts: u32, stride: usize, extra: usize) -> Plan {

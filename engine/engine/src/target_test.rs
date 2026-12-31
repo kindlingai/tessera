@@ -321,26 +321,31 @@ fn warm_deep_contexts() {
 
 #[test]
 fn warm_spec_decode() {
-    use tessera_models::{decoder, shared::Swiglu};
-    let mut cfg = decoder::Config::toy(4, 131_072);
+    let mut cfg = tessera_models::decoder::Config::toy(4, 131_072);
     cfg.stack.taps = vec![1];
-    let g = decoder::stepper::<tessera_trace::Norm, Swiglu>(&cfg);
+    let g = tessera_models::decoder::stepper::<tessera_trace::Norm, tessera_models::shared::Swiglu>(
+        &cfg,
+    );
     let host = tessera_run::testing::host();
     let full = [1, 4096, 8192, 16384, 32768, 65536, 131_072];
     let shallow = [1, 8192, 32768, 65536];
-    let e = Engine::open(g.clone(), 131_072, &Recipe::default(), &host).unwrap();
-    for r in [2, 4, 7, 9, 16, 24, 32] {
-        assert_eq!(e.warm_contexts(r, false, 1), full, "rows={r}");
-    }
+    let open = |k: &[&str]| {
+        let r = crate::testing::knob_recipe(k);
+        Engine::open(g.clone(), 131_072, &r, &host).unwrap()
+    };
+    let e = open(&[]);
+    assert!(
+        [2, 4, 7, 9, 16, 24, 32]
+            .into_iter()
+            .all(|r| e.warm_contexts(r, false, 1) == full)
+    );
     assert_eq!(e.warm_contexts(40, false, 1), shallow);
     assert_eq!(e.warm_contexts(4, false, 8192), [8192]);
-    // Explicit warm:per_slot_cap bounds deep verify expansion.
-    let cap = crate::testing::knob_recipe(&["warm:per_slot_cap=8"]);
-    let ec = Engine::open(g.clone(), 131_072, &cap, &host).unwrap();
+    let ec = open(&["warm:per_slot_cap=8"]);
     assert_eq!(ec.warm_contexts(8, false, 1), full);
     assert_eq!(ec.warm_contexts(12, false, 1), shallow);
-    // Disabling suffix still warms speculative verify rows deeply.
-    let nosuf = crate::testing::knob_recipe(&["spec:suffix_min=0"]);
-    let es = Engine::open(g, 131_072, &nosuf, &host).unwrap();
-    assert_eq!(es.warm_contexts(4, false, 1), full);
+    assert_eq!(
+        open(&["spec:suffix_min=0"]).warm_contexts(4, false, 1),
+        full
+    );
 }
