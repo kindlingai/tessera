@@ -393,7 +393,7 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda_pre) else {
         return Dense::find_cuda_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
-    if shadow::yields_w4a16(tree, at, &d, epi) {
+    if shadow::yields(tree, at, &d) {
         return None;
     }
     trellis_drafts(tree, at, &d, epi)

@@ -88,4 +88,25 @@ fn moe_shadow_dispatch() {
             assert!(e.contains(&gu) && e.contains(&dn), "{k}: {e:?}");
         }
     }
+    // Qwen4 E=256 top_k=8 Int8 lowers across sm_120a and sm_121a.
+    (sp.experts, sp.top_k) = (256, 8);
+    let q4 = moe_graph(sp, None);
+    let q4f = [
+        "trellis_k2p5_pmul1x_f16",
+        "trellis_k3_pmul1x_f16",
+        "trellis_mix_pmul1x_f16",
+    ];
+    for plat in [gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9)] {
+        let mut dev = dev_for(&plat, q4f, PrefillShadow::Moe);
+        dev.pins.act_dtypes.moe = ActDtype::Int8;
+        for rows in [256u64, 1024, 4096] {
+            assert_eq!(
+                shadow_args(&low(&q4, rows, &dev)),
+                vec![ShadowFormat::Mxfp4p; 4]
+            );
+        }
+        assert!(shadow_args(&low(&q4, 16, &dev)).is_empty());
+        let fav = dev.favoring("picked_trellis_moe_prefill");
+        assert!(shadow_args(&low(&q4, 1024, &fav)).is_empty());
+    }
 }

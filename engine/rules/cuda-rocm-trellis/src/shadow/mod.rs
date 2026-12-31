@@ -1,9 +1,10 @@
 //! Opt-in Blackwell boot-time NVFP4 shadow prefill rule for dense trellis.
 
 use crate::{Backend, cuda_rule, dense_pick_cuda_pre, find_matmul, needs, plan_target, sm_arch};
+use std::fmt;
 use tessera_graph::Order;
 use tessera_linear::io::x_accepts;
-use tessera_linear::{Dense, Epi, match_trellis_site};
+use tessera_linear::{Dense, match_trellis_site};
 use tessera_lower::form::{Load as Stored, PrefillShadow};
 use tessera_lower::{
     Arg, Compute, Draft, Fp4ShadowArg, GUESS, Kernel, Launch, Load, Needs, Read, ShadowFormat,
@@ -17,16 +18,25 @@ tessera_lower::knob_table! {
     a4 = 2, knob 0..=2;
 }
 
-fn nvfp4_text() -> Option<&'static str> {
+#[derive(Clone, Copy)]
+struct Nv4Text(&'static str);
+
+impl fmt::Debug for Nv4Text {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nvfp4.cu")
+    }
+}
+
+fn nvfp4_text() -> Option<Nv4Text> {
     let m = tessera_lower::module::MODULES
         .iter()
         .find(|m| m.krate == "cuda-matmul" && m.file == "nvfp4.cu")?;
-    Some(tessera_device::module_text(m))
+    Some(Nv4Text(tessera_device::module_text(m)))
 }
 
-fn nv4_source(text: &'static str, entry: &'static str, mode: usize, a4: usize) -> Source {
+fn nv4_source(text: Nv4Text, entry: &'static str, mode: usize, a4: usize) -> Source {
     tessera_device::cuda_source_with(
-        text,
+        text.0,
         entry,
         [("NV4_MULTI", 0), ("NV4_A4", a4), ("NV4_MODE", mode)],
     )
@@ -50,6 +60,7 @@ fn scale_ok(form: &dyn Stored) -> bool {
     launches = pack_launches,
     load = Some(pack_load(self)),
     load_key = load_key((self.m, self.k, self.words, self.x_bf16, self.a4)),
+    shared,
 )]
 struct Nv4ShadowPack {
     m: usize,
@@ -57,7 +68,7 @@ struct Nv4ShadowPack {
     words: usize,
     x_bf16: bool,
     a4: bool,
-    text: &'static str,
+    text: Nv4Text,
 }
 
 fn pack_launches(k: &Nv4ShadowPack, step: &Step) -> Vec<Launch> {
@@ -113,7 +124,7 @@ struct Nv4ShadowMm {
     a4: bool,
     turned: bool,
     form: &'static dyn Stored,
-    text: &'static str,
+    text: Nv4Text,
 }
 
 fn mm_accepts(k: &Nv4ShadowMm, input: usize, form: &dyn Stored) -> bool {
@@ -197,10 +208,26 @@ fn mm_load(k: &Nv4ShadowMm) -> Load {
     }
 }
 
-fn eligible(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<(&'static str, bool)> {
+fn shadow_words(m: usize, k: usize, a4: bool) -> Option<usize> {
+    let w = if a4 {
+        let ns = k.div_ceil(128);
+        let m_blk = m.div_ceil(256).checked_mul(2)?;
+        m_blk
+            .checked_mul(ns)?
+            .checked_mul(2304)?
+            .checked_add(m_blk.checked_mul(128)?)?
+    } else {
+        let nc = k / 64;
+        let m_blk = m.div_ceil(128);
+        m_blk.checked_mul(nc)?.checked_mul(4096)?
+    };
+    w.checked_mul(4)?;
+    Some(w)
+}
+
+fn eligible_site(tree: &Tree, at: T, d: &Dense) -> Option<(Nv4Text, bool, usize)> {
     if tree.prefill_shadow != PrefillShadow::All
         || !sm_arch(&tree.chip).is_some_and(|v| v >= 120)
-        || epi.mode != 0
         || d.pre_rotated
         || !d.k.is_multiple_of(128)
         || !d.n.is_multiple_of(128)
@@ -215,13 +242,15 @@ fn eligible(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<(&'static str, bo
     if tune.enabled() == 0 || d.m < tune.min_rows() {
         return None;
     }
-    Some((nvfp4_text()?, tune.a4() != 0))
+    let a4 = tune.a4() != 0;
+    Some((nvfp4_text()?, a4, shadow_words(d.m, d.k, a4)?))
 }
 
-/// Yields `trellis_mma` when explicit `a4=0` W4A16 shadow is requested.
-pub(crate) fn yields_w4a16(tree: &Tree, at: T, d: &Dense, epi: Epi) -> bool {
-    eligible(tree, at, d, epi).is_some_and(|(_, a4)| !a4)
+/// Yields dense trellis rules when NVFP4 shadow is eligible.
+pub(crate) fn yields(tree: &Tree, at: T, d: &Dense) -> bool {
+    eligible_site(tree, at, d).is_some()
         && !tree.favors("trellis_mma")
+        && !tree.favors("trellis_geglu")
         && !tree.bars("trellis_nvfp4_shadow_pack")
         && !tree.bars("trellis_nvfp4_shadow_mm")
 }
@@ -229,23 +258,10 @@ pub(crate) fn yields_w4a16(tree: &Tree, at: T, d: &Dense, epi: Epi) -> bool {
 /// Lowers dense trellis prefill onto boot-time `nvfp4` shadows.
 fn eval_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let (d, epi) = match_trellis_site(tree, at, dense_pick_cuda_pre)?;
-    let (text, a4) = eligible(tree, at, &d, epi)?;
-    let words = if a4 {
-        let ns = d.k.div_ceil(128);
-        let m_blk = d.m.div_ceil(256).checked_mul(2)?;
-        let w = m_blk
-            .checked_mul(ns)?
-            .checked_mul(2304)?
-            .checked_add(m_blk.checked_mul(128)?)?;
-        w.checked_mul(4)?;
-        w
-    } else {
-        let nc = d.k / 64;
-        let m_blk = d.m.div_ceil(128);
-        let w = m_blk.checked_mul(nc)?.checked_mul(4096)?;
-        w.checked_mul(4)?;
-        w
-    };
+    if epi.mode != 0 {
+        return None;
+    }
+    let (text, a4, words) = eligible_site(tree, at, &d)?;
     let pack = Nv4ShadowPack {
         m: d.m,
         k: d.k,
