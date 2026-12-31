@@ -563,6 +563,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Drops inactive cached plans and forgets their pager metadata.
     pub(super) fn clear_plans(&mut self) {
         for old in self.plans.drain_if(|_| true) {
+            self.mx4_kn.forget_plan(old.plan.id);
             if let Some(p) = &mut self.pager {
                 p.forget(old.plan.id);
             }
@@ -576,6 +577,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut gone = HashSet::new();
         for old in self.plans.trim_to(PRESSURE_KEEP_PLANS, PRESSURE_KEEP_STEPS) {
             gone.insert(old.plan.id);
+            self.mx4_kn.forget_plan(old.plan.id);
             if let Some(p) = &mut self.pager {
                 p.forget(old.plan.id);
             }

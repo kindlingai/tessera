@@ -47,7 +47,8 @@ fn dense_nvfp4_shadow_dispatch() {
         for rows in [1u64, 16, 64] {
             let dec = low(&g, rows, &all);
             assert!(
-                shadow_args(&dec).is_empty(),
+                shadow_args(&dec).is_empty()
+                    && tessera_lower::fp4_shadow::plan_reqs(&dec).is_empty(),
                 "decode rows={rows} must not use NVFP4 shadow"
             );
         }
@@ -57,6 +58,7 @@ fn dense_nvfp4_shadow_dispatch() {
         assert!(ents.contains(&"tessera_nvfp4_pack_dyn"), "{ents:?}");
         assert!(ents.contains(&"tessera_nvfp4_a4"), "{ents:?}");
         assert_eq!(shadow_args(&pf), vec![ShadowFormat::Nvfp4]);
+        assert_eq!(tessera_lower::fp4_shadow::plan_reqs(&pf).len(), 1);
         let a4_launch = pf
             .steps
             .iter()

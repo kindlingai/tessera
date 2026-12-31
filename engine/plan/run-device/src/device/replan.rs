@@ -96,6 +96,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
             self.invalidate_mx4_kn(None, &mut sum)?;
+        } else if !self.mx4_kn.shadows.is_empty()
+            && tessera_steps::fp4_shadow::source_form(slot.form.name())
+        {
+            self.remove_caches(|_| false, |_, _| true, &mut sum)?;
         }
         self.base.held.mark_weights_loaded();
         if part.is_none() && is_var_weight(slot.form.name()) {
@@ -220,6 +224,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let mut gone = Vec::new();
         for old in self.plans.insert_weighted(id, saved, weight) {
             gone.push(old.plan.id);
+            self.mx4_kn.forget_plan(old.plan.id);
             if let Some(pager) = &mut self.pager {
                 pager.forget(old.plan.id);
             }
@@ -386,7 +391,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if !self.base.plan.kept.is_empty() {
                 self.kv.bind(&self.base.plan);
             }
-            self.mx4_kn.bind_plan(&self.base.plan);
+            self.mx4_kn.bind_cached_plan(&self.base.plan);
             if stale {
                 self.apply();
                 if self.overrides.is_some() {

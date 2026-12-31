@@ -73,12 +73,9 @@ pub fn scale_mode(name: &str) -> Option<u32> {
     }
 }
 
-/// True when `name` feeds an MX4 or shadow entry.
+/// True when `name` can feed an FP4 shadow entry.
 pub fn source_form(name: &str) -> bool {
-    matches!(
-        name,
-        "mxfp4" | "mxfp4p" | "mxfp8" | "mxfp8p" | "f32" | "f16" | "bf16" | "b128_f16"
-    ) || name.starts_with("trellis")
+    matches!(name, "f32" | "f16" | "bf16" | "b128_f16") || name.starts_with("trellis")
 }
 
 /// Exact output byte size for an FP4 shadow tensor.
@@ -176,6 +173,14 @@ pub fn plan_reqs(plan: &Plan) -> Vec<ShadowReq> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for step in &plan.steps {
+        if !step.kernel.name().contains("fp4_shadow")
+            || !step
+                .reads
+                .iter()
+                .any(|r| matches!(r.dims, 2 | 3) && parse_trellis(r.form.name()).is_some())
+        {
+            continue;
+        }
         for launch in step.launches() {
             for arg in &launch.args {
                 let Arg::Fp4Shadow(spec) = arg else {

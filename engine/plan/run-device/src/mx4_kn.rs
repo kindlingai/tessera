@@ -34,7 +34,7 @@ type ShadowKey = (
     u32,
 );
 
-struct ShadowEntry<D: Device> {
+pub(crate) struct ShadowEntry<D: Device> {
     buf: DeviceBuffer<D>,
     spans: [(u64, usize); 4],
 }
@@ -48,10 +48,12 @@ pub(crate) struct Mx4KnCache<D: Device> {
     sh_nv4_max_k: Option<D::Kernel>,
     sh_nv4_pack_k: Option<D::Kernel>,
     pub(crate) entries: HashMap<Key, Option<DeviceBuffer<D>>>,
-    shadows: HashMap<ShadowKey, ShadowEntry<D>>,
+    pub(crate) shadows: HashMap<ShadowKey, ShadowEntry<D>>,
     reqs: Vec<Mx4KnReq>,
     pub(crate) shadow_reqs: Vec<ShadowReq>,
+    by_plan: HashMap<u64, (Vec<Mx4KnReq>, Vec<ShadowReq>)>,
     pub(crate) mx4_gen: u64,
+    pub(crate) shadow_gen: u64,
 }
 
 crate::device_default!(
@@ -66,7 +68,9 @@ crate::device_default!(
     shadows,
     reqs,
     shadow_reqs,
-    mx4_gen
+    by_plan,
+    mx4_gen,
+    shadow_gen
 );
 
 fn slot_offset(slot: Slot, skip: usize) -> usize {
@@ -123,8 +127,22 @@ impl<D: Device> Mx4KnCache<D> {
         self.entries.is_empty() && self.shadows.is_empty()
     }
     pub(crate) fn bind_plan(&mut self, plan: &Plan) {
-        self.reqs = plan_reqs(plan);
-        self.shadow_reqs = shadow_plan_reqs(plan);
+        (self.reqs, self.shadow_reqs) = (plan_reqs(plan), shadow_plan_reqs(plan));
+        if plan.id != 0 {
+            self.by_plan
+                .insert(plan.id, (self.reqs.clone(), self.shadow_reqs.clone()));
+        }
+    }
+    pub(crate) fn bind_cached_plan(&mut self, plan: &Plan) {
+        if let Some((r, s)) = (plan.id != 0).then(|| self.by_plan.get(&plan.id)).flatten() {
+            self.reqs.clone_from(r);
+            self.shadow_reqs.clone_from(s);
+        } else {
+            self.bind_plan(plan);
+        }
+    }
+    pub(crate) fn forget_plan(&mut self, id: u64) {
+        self.by_plan.remove(&id);
     }
     pub(crate) fn ptr_kind(&self, kind: Mx4Kind, src_ptr: u64, slot: Slot) -> u64 {
         let req = match kind {
@@ -472,8 +490,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub(crate) fn ensure_mx4_kn(&mut self, mut sum: Grid<'_>) -> Result<(), Error> {
         let epoch = self.base.held.mx4_gen();
         if epoch != self.mx4_kn.mx4_gen {
-            self.invalidate_mx4_kn(None, &mut sum)?;
+            self.remove_caches(|_| true, |_, _| false, &mut sum)?;
             self.mx4_kn.mx4_gen = epoch;
+        }
+        let sh_epoch = self.base.held.shadow_gen();
+        if sh_epoch != self.mx4_kn.shadow_gen {
+            self.remove_caches(|_| false, |_, _| true, &mut sum)?;
+            self.mx4_kn.shadow_gen = sh_epoch;
         }
         let mut delta_kn = 0u64;
         let mut delta_sh = 0u64;
@@ -600,6 +623,29 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sum,
         )
     }
+    pub(crate) fn invalidate_slot(
+        &mut self,
+        slot: Slot,
+        off: usize,
+        len: usize,
+        sum: &mut Grid<'_>,
+    ) -> Result<(), Error> {
+        let name = slot.form.name();
+        let kn = !self.mx4_kn.entries.is_empty() && matches!(name, "mxfp4" | "mxfp4p");
+        let sh = !self.mx4_kn.shadows.is_empty()
+            && self.base.held.is_weight_slot(slot)
+            && tessera_steps::fp4_shadow::source_form(name);
+        if kn || sh {
+            let p = device_buf::<D>(self.base.held.get(slot)).device_ptr()
+                + (slot.start() + off) as u64;
+            self.remove_caches(
+                |&(_, s, b, ..)| kn && spans_overlap(s, b, p, len),
+                |_, e| sh && any_overlap(&e.spans, p, len),
+                sum,
+            )?;
+        }
+        Ok(())
+    }
     pub(crate) fn invalidate_mx4_kn(
         &mut self,
         span: Option<(u64, usize)>,
@@ -611,7 +657,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             sum,
         )
     }
-    fn remove_caches(
+    pub(crate) fn remove_caches(
         &mut self,
         drop_kn: impl Fn(&Key) -> bool,
         drop_sh: impl Fn(&ShadowKey, &ShadowEntry<D>) -> bool,

@@ -189,4 +189,28 @@ fn cpu_pack_parity() {
             4096 + packed.len() as u64 + 128 + 1024 + 512 + 256
         );
     }
+    let (w, a) = (slot(0, form, &[128, 128]), slot(1, F32_FORM, &[128]));
+    let ld = tessera_steps::Loaded {
+        weight: 0,
+        slot: w,
+        share: None,
+        part: None,
+        bytes: None,
+    };
+    let plan = tessera_steps::Plan {
+        buffers: vec![w.bytes(), a.bytes()],
+        zones: vec![0; 2],
+        inputs: vec![a],
+        weights: vec![ld],
+        ..Default::default()
+    };
+    let mut held = tessera_run::held::Held::default();
+    held.bind(&plan, |z, n, _| Ok(tessera_mem::Buffer::host(z, n)))
+        .unwrap();
+    assert!(held.is_weight_slot(w) && !held.is_weight_slot(a));
+    let g0 = (held.mx4_gen(), held.shadow_gen());
+    held.upload_at(a, 0, &[0u8; 512]).unwrap();
+    assert_eq!((held.mx4_gen(), held.shadow_gen()), g0);
+    held.upload_at(w, 0, &vec![0u8; w.bytes()]).unwrap();
+    assert_eq!((held.mx4_gen(), held.shadow_gen()), (g0.0, g0.1 + 1));
 }
