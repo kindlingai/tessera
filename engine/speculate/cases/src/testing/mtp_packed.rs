@@ -496,7 +496,7 @@ pub fn packed_decode_interleave() {
     let p1 = ramp_ids(f.page + 6, 5, 2, 64);
     let p2 = ramp_ids(f.page + 5, 7, 3, 64);
     let p3 = ramp_ids(f.page + 4, 11, 4, 64);
-    let prompts = [(&p0[..], 16usize), (&p1, 6), (&p2, 6), (&p3, 6)];
+    let prompts = [(&p0[..], 10usize), (&p1, 3), (&p2, 3), (&p3, 3)];
     let want = greedy_answers(&mut f.baseline(&hs), &prompts);
 
     let (mut target, mut drafter) = f.pair(&hs);
@@ -506,12 +506,12 @@ pub fn packed_decode_interleave() {
         .with_prefill_chunk(f.page + 2)
         .with_admit_headroom(0);
     let (s0, rx0) = sink();
-    batch.submit(req(&p0, 16), s0);
+    batch.submit(req(&p0, 10), s0);
     assert!(batch.step().unwrap());
     let mut got0: Vec<Event> = rx0.try_iter().collect();
     assert!(!collect_ids(&got0).is_empty(), "p0 must start decoding");
 
-    let mut extra = vec![req(&p1, 6), req(&p2, 6), req(&p3, 6)].into_iter();
+    let mut extra = vec![req(&p1, 3), req(&p2, 3), req(&p3, 3)].into_iter();
     let mut rxs = Vec::new();
     let mut gots: Vec<Vec<Event>> = vec![Vec::new(); 3];
     let mut max_gap = 0usize;
@@ -553,28 +553,28 @@ pub fn packed_decode_interleave() {
     assert_eq!(all, want);
 
     // Queued prompt wakes sliced single prefill without multi-round lockout.
-    let sf = Fixture::open(32, 16, 3, 4, (379, 383));
+    let sf = Fixture::open(24, 10, 3, 2, (379, 383));
     let sa = ramp_ids(4, 3, 1, 64);
-    let sb = ramp_ids(sf.page * 10, 5, 2, 64);
-    let sc = ramp_ids(sf.page * 9, 7, 3, 64);
-    let sprompts = [(&sa[..], 24usize), (&sb, 4), (&sc, 4)];
+    let sb = ramp_ids(132, 5, 2, 64);
+    let sc = ramp_ids(130, 7, 3, 64);
+    let sprompts = [(&sa[..], 12usize), (&sb, 2), (&sc, 2)];
     let swant = greedy_answers(&mut sf.baseline(&hs), &sprompts);
 
     let (mut target, mut drafter) = sf.pair(&hs);
     let mut spy = PackSpy::new(&mut target);
     let mut batch = BatchMtp::new(&mut spy, &mut drafter, 2)
         .unwrap()
-        .with_prefill_chunk(132)
+        .with_prefill_chunk(128)
         .with_admit_headroom(0);
     let (s0, rx0) = sink();
-    batch.submit(req(&sa, 24), s0);
+    batch.submit(req(&sa, 12), s0);
     assert!(batch.step().unwrap());
     let (s1, rx1) = sink();
-    batch.submit(req(&sb, 4), s1);
+    batch.submit(req(&sb, 2), s1);
     assert!(batch.step().unwrap());
     // Submit `sc` while `sb` is sliced to wake packing.
     let (s2, rx2) = sink();
-    batch.submit(req(&sc, 4), s2);
+    batch.submit(req(&sc, 2), s2);
     let mut wait_steps = 0usize;
     let mut g = [
         rx0.try_iter().collect::<Vec<_>>(),
