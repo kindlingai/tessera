@@ -11,7 +11,7 @@ pub(crate) const BEAT_BYTES: usize = 32;
 pub(crate) const WIDTH_STEP: usize = 16;
 pub(crate) const MAX_SLOTS: usize = 1 << 23;
 
-/// Halves a width tile and a segment count until `fit` builds a kernel.
+/// Halves tile and segment sizes until `fit` builds.
 pub(crate) fn shrink_fit(
     tile: usize,
     seg: usize,
