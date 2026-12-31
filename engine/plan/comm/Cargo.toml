@@ -7,7 +7,6 @@ publish.workspace = true
 description = "Moves bytes between ranks over sockets, shared memory or RDMA"
 
 [dependencies]
-thiserror = "2"
 tessera-dl = { workspace = true }
 tessera-hostmem = { workspace = true }
 tessera-ibv = { workspace = true }

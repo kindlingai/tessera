@@ -3775,7 +3775,6 @@ dependencies = [
  "tessera-ibv",
  "tessera-mem",
  "tessera-testkit",
- "thiserror",
 ]
 
 [[package]]
