@@ -16,7 +16,7 @@ mod recipe;
 pub mod rule;
 mod select;
 pub mod sites;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod tree;
 
