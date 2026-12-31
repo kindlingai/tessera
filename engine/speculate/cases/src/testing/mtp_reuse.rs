@@ -561,7 +561,35 @@ pub fn stateful_dual_parity() {
         );
     }
 
-    // 4. Dense & paged BatchMtp::new_dual exact reuse + TP=2 ranked reuse parity.
+    // 4. Solo verify_solo timers + packed C=4 stateful dual parity.
+    {
+        let (mut t, mut d, mut m) = stateful_dual_triple(4, 4, 48, &Recipe::default(), None);
+        let mut b = BatchMtp::new_dual(&mut t, &mut d, &mut m, 2, sel())
+            .unwrap()
+            .with_prefill_chunk(16);
+        let win = tessera_speculate::SpecStats::metrics_window();
+        let evs = super::run_all(&mut b, vec![req(&p1, 10)]).remove(0);
+        let metrics = win.finish();
+        assert_eq!(collect_ids(&evs), w1[..10], "solo dual batch parity");
+        assert!(
+            metrics["tessera:spec_verify_us_total"] > 0
+                && metrics["tessera:spec_draft_us_total"] > 0,
+            "solo dual verify/draft timers: {metrics:?}"
+        );
+        let ps = [
+            vec![1u32, 3, 5, 2, 7],
+            vec![2u32, 4, 6, 8, 1],
+            vec![3u32, 1, 4, 1, 5, 9],
+            vec![7u32, 6, 5, 4, 3],
+        ];
+        let wants: Vec<Vec<u32>> = ps.iter().map(|p| gen_ids(&mut base, req(p, 8))).collect();
+        let got = super::run_all(&mut b, ps.iter().map(|p| req(p, 8)).collect());
+        for (i, (evs, want)) in got.iter().zip(&wants).enumerate() {
+            assert_eq!(collect_ids(evs), *want, "packed dual slot {i}");
+        }
+    }
+
+    // 5. Dense & paged BatchMtp::new_dual exact reuse + TP=2 ranked reuse parity.
     let turn2 = cat(&cat(&p1, &w1[..6]), &[9]);
     let w_p1_6 = w1[..6].to_vec();
     let w_turn2 = gen_ids(&mut base, req(&turn2, 5));
