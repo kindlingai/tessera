@@ -249,6 +249,17 @@ TESSERA_FN void nv4lm_mma_slice(
     }
 }
 
+template <u32 MI>
+TESSERA_FN void nv4lm_arrive_empty(u64* bar, const float (&acc)[MI][4][4], u32 lane) {
+    u32 dep = __float_as_uint(acc[MI - 1u][1][0]) ^ __float_as_uint(acc[MI - 1u][2][0])
+            ^ __float_as_uint(acc[MI - 1u][3][0]);
+#pragma unroll
+    for (u32 j = 0u; j < MI; j++) dep ^= __float_as_uint(acc[j][0][0]);
+    u32 addr = nv4_sm_ptr(bar) + (dep & lane);
+    __syncwarp();
+    if (lane == 0u) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(addr) : "memory");
+}
+
 template <u32 MI, bool PIPE_A, typename Smem>
 TESSERA_FN void nv4lm_accum_k(
     float (&acc)[MI][4][4], Smem& sm, Nv4LmRing<3u>& ring, u32 ns, bool has_k64_tail,
@@ -261,8 +272,7 @@ TESSERA_FN void nv4lm_accum_k(
         nv4lm_mma_slice<MI, PIPE_A, true>(
             acc, sm.a[st], sm.sa[st], sm.b[st], sm.sb[st],
             m_base, n_base, sa_r, r, lr, lhalf, blr, bhalf);
-        __syncwarp();
-        if (lane == 0u) Nv4Bar::arrive(&sm.empty[st]);
+        nv4lm_arrive_empty<MI>(&sm.empty[st], acc, lane);
         ring.next();
     }
     if (has_k64_tail) {
@@ -271,8 +281,7 @@ TESSERA_FN void nv4lm_accum_k(
         nv4lm_mma_slice<MI, PIPE_A, false>(
             acc, sm.a[st], sm.sa[st], sm.b[st], sm.sb[st],
             m_base, n_base, sa_r, r, lr, lhalf, blr, bhalf);
-        __syncwarp();
-        if (lane == 0u) Nv4Bar::arrive(&sm.empty[st]);
+        nv4lm_arrive_empty<MI>(&sm.empty[st], acc, lane);
         ring.next();
     }
 }
