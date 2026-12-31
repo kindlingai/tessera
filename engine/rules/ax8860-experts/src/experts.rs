@@ -3,7 +3,7 @@
 use crate::site::{Experts, Set};
 use tessera_ax8860_axk::{AxKernel, Axk, LACKS, is_bf16};
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Load, Ops, T, Tree};
+use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
 
 static KERNEL: Axk = Axk::new(include_str!("experts.axk"));
 /// Inputs and outputs are multiples of this.
@@ -16,8 +16,14 @@ const LEAST_SCALED: usize = 512;
 const JOB_OUTPUTS: usize = 128;
 /// Bytes of one OCM line.
 const LINE_BYTES: usize = 128;
-/// Weight tensors in OCM, and groups with own buffers.
-const BUFFERS: [[usize; 2]; 3] = [[4, 2], [2, 2], [2, 1]];
+
+tessera_lower::knob_table! {
+    kernel "ax8860_experts" as ExpertsTune;
+    // Weight tensors in OCM, if it has space.
+    buffers = 8, knob 1..=1024;
+    // Groups of 8 picks with own buffers.
+    turns = 1, knob 1..=1024;
+}
 
 /// The kernel's number for the weight form of all sets.
 fn format(tree: &Tree, sets: &[(Set, usize, usize)]) -> Option<usize> {
@@ -81,12 +87,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         params.extend([("mixed", 1), ("fp32_gates", fp32(gates)?)]);
         reads.push(gates);
     }
-    let mut built = None;
-    for [buffers, turns] in BUFFERS {
+    let tune = ExpertsTune::at(&tree.knobs, plan_target(tree, site.rows));
+    params.push(("turns", tune.turns()));
+    let halves = std::iter::successors(Some(tune.buffers()), |n| (*n > 1).then_some(n / 2));
+    let built = halves.into_iter().find_map(|buffers| {
         let mut params = params.clone();
-        params.extend([("buffers", buffers), ("turns", turns)]);
-        built = built.or_else(|| KERNEL.largest(tree, &params, "rows", site.rows));
-    }
+        params.push(("buffers", buffers));
+        KERNEL.largest(tree, &params, "rows", site.rows)
+    });
     let (text, rows) = built?;
 
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
