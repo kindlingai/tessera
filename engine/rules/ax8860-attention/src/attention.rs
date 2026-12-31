@@ -21,6 +21,8 @@ tessera_lower::knob_table! {
     slot_rows = 1, knob 0..=1024;
     // Lines with the cost of one segment.
     pass_lines = 80, knob 0..=65536;
+    // Most rows of one pass.
+    max_rows = u32::MAX as usize, knob 1..=u32::MAX as u64;
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -67,7 +69,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     // More rows share reads, but leave less OCM.
     let heads = if by_row { a.heads } else { a.heads / cores };
     let mut best: Option<(f64, &'static str)> = None;
-    let mut rows = own_rows;
+    let mut rows = own_rows.min(tune.max_rows());
     while rows > 0 {
         let pass = tune.pass_lines() as f64 / (rows * heads) as f64;
         if best.is_some_and(|(cost, _)| cost <= pass) {
