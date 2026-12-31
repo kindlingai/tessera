@@ -2668,6 +2668,7 @@ dependencies = [
  "tessera-ax8860-axk",
  "tessera-graph",
  "tessera-lower",
+ "tessera-sites",
  "tessera-testkit",
 ]
 
