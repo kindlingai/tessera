@@ -30,8 +30,12 @@ static __device__ __forceinline__ void i4_r32_load_x(
 }
 
 static __device__ __forceinline__ void i4_r32_mma_sub(
-    const u8* sb0[2], const u8* sb1[2], const u32 (*sx_st)[32], float acc[2][4][4],
-    u32 sub, u32 bl, u32 ks_i, u32 wk, u32 mr0, u32 mr2, u32 lb_half, u32 t) {
+    const u32 (*sw)[148], const u32 (*sx_st)[32], float acc[2][4][4],
+    u32 sub, u32 n_base, u32 g, u32 bl, u32 ks_i, u32 wk, u32 mr0, u32 mr2, u32 lb_half, u32 t) {
+    const u8* sb0[2] = {reinterpret_cast<const u8*>(sw[n_base + g]),
+                        reinterpret_cast<const u8*>(sw[n_base + 16u + g])};
+    const u8* sb1[2] = {reinterpret_cast<const u8*>(sw[n_base + g + 8u]),
+                        reinterpret_cast<const u8*>(sw[n_base + 24u + g])};
     u32 b_off = ((sub << 1u) + bl) * I4G_BLK_B, sc0_h[2], sc1_h[2];
 #pragma unroll
     for (u32 ni = 0u; ni < 2u; ni++) {
@@ -79,14 +83,7 @@ static __device__ __forceinline__ void fg_int4_r32(
             acc[ni][mi][0] = acc[ni][mi][1] = acc[ni][mi][2] = acc[ni][mi][3] = 0.0f;
 
     u64 w_pol = MM_I4_R64_EVICT ? i4_r64_pol(mb == 1u) : 0ull;
-#if !defined(Y_BF16) && !defined(Y_F16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    u64 ef_pol = MM_I4_R64_EVICT ? i4_r64_pol(true) : 0ull;
-#endif
     const u8* w_warp = w + u64(n0 + w_row0) * row_bytes;
-    const u8* sb0[2] = {reinterpret_cast<const u8*>(sm.k.sw[n_base + g]),
-                        reinterpret_cast<const u8*>(sm.k.sw[n_base + 16u + g])};
-    const u8* sb1[2] = {reinterpret_cast<const u8*>(sm.k.sw[n_base + g + 8u]),
-                        reinterpret_cast<const u8*>(sm.k.sw[n_base + 24u + g])};
 
     for (u32 ch = 0u; ch < chunks; ch += 4u) {
         u32 rem = min(4u, chunks - ch), k_base = ch << 8u;
@@ -94,33 +91,51 @@ static __device__ __forceinline__ void fg_int4_r32(
         if (rem == 4u) {
 #pragma unroll
             for (u32 h = 0u; h < 2u; h++) {
-                uint4 c0[4], c1[4];
+                uint4 c0[4];
 #pragma unroll
                 for (u32 lr = 0u; lr < 4u; lr++) {
                     u32 rr = (h << 2u) + lr;
-                    const u8* rp = w_warp + u64(rr) * row_bytes;
-                    bool ok = (n0 + w_row0 + rr < n);
-                    c0[lr] = ok ? i4_r64_ld4(rp + u64(lane << 4u), w_pol) : make_uint4(0u, 0u, 0u, 0u);
-                    if (lane < 4u) {
-                        c1[lr] = ok ? i4_r64_ld4(rp + 512ull + u64(lane << 4u), w_pol)
-                                    : make_uint4(0u, 0u, 0u, 0u);
-                    }
+                    c0[lr] = (n0 + w_row0 + rr < n)
+                        ? i4_r64_ld4(w_warp + u64(rr) * row_bytes + u64(lane << 4u), w_pol)
+                        : make_uint4(0u, 0u, 0u, 0u);
                 }
 #pragma unroll
                 for (u32 lr = 0u; lr < 4u; lr++) {
-                    u32 rr = (h << 2u) + lr;
-                    *reinterpret_cast<uint4*>(&sm.k.sw[w_row0 + rr][lane << 2u]) = c0[lr];
-                    if (lane < 4u) *reinterpret_cast<uint4*>(&sm.k.sw[w_row0 + rr][128u + (lane << 2u)]) = c1[lr];
+                    *reinterpret_cast<uint4*>(&sm.k.sw[w_row0 + (h << 2u) + lr][lane << 2u]) = c0[lr];
+                }
+                if (lane < 4u) {
+                    uint4 c1[4];
+#pragma unroll
+                    for (u32 lr = 0u; lr < 4u; lr++) {
+                        u32 rr = (h << 2u) + lr;
+                        c1[lr] = (n0 + w_row0 + rr < n)
+                            ? i4_r64_ld4(w_warp + u64(rr) * row_bytes + 512ull + u64(lane << 4u), w_pol)
+                            : make_uint4(0u, 0u, 0u, 0u);
+                    }
+#pragma unroll
+                    for (u32 lr = 0u; lr < 4u; lr++) {
+                        *reinterpret_cast<uint4*>(&sm.k.sw[w_row0 + (h << 2u) + lr][128u + (lane << 2u)]) = c1[lr];
+                    }
                 }
             }
             i4_r32_load_x(sm.k.sx[0], x, r0, k_base, m, k, r0_t, col16);
             prim::block_sync();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            if (ch + 8u <= chunks) {
+                u32 pf_r = lane >> 2u, pf_c = lane & 3u;
+                if (n0 + w_row0 + pf_r < n) {
+                    const u8* pf_p = w_warp + u64(pf_r) * row_bytes + u64(I4G_CH1024_B) + u64(pf_c << 7u);
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(pf_p));
+                    if (pf_c == 3u) asm volatile("prefetch.global.L2 [%0];" :: "l"(pf_p + 128u));
+                }
+            }
+#endif
 #pragma unroll
             for (u32 sub = 0u; sub < 16u; sub += 2u) {
-                i4_r32_mma_sub(sb0, sb1, sm.k.sx[0], acc, sub, bl, ks_i, wk, mr0, mr2, lb_half, t);
+                i4_r32_mma_sub(sm.k.sw, sm.k.sx[0], acc, sub, n_base, g, bl, ks_i, wk, mr0, mr2, lb_half, t);
                 i4_r32_load_x(sm.k.sx[1], x, r0, k_base + ((sub + 1u) << 6u), m, k, r0_t, col16);
                 prim::block_sync();
-                i4_r32_mma_sub(sb0, sb1, sm.k.sx[1], acc, sub + 1u, bl, ks_i, wk, mr0, mr2, lb_half, t);
+                i4_r32_mma_sub(sm.k.sw, sm.k.sx[1], acc, sub + 1u, n_base, g, bl, ks_i, wk, mr0, mr2, lb_half, t);
                 if (sub + 2u < 16u) {
                     i4_r32_load_x(sm.k.sx[0], x, r0, k_base + ((sub + 2u) << 6u), m, k, r0_t, col16);
                     prim::block_sync();
@@ -139,10 +154,10 @@ static __device__ __forceinline__ void fg_int4_r32(
             prim::block_sync();
 #pragma unroll 1
             for (u32 sub = 0u; sub < n_subs; sub += 2u) {
-                i4_r32_mma_sub(sb0, sb1, sm.k.sx[0], acc, sub, bl, ks_i, wk, mr0, mr2, lb_half, t);
+                i4_r32_mma_sub(sm.k.sw, sm.k.sx[0], acc, sub, n_base, g, bl, ks_i, wk, mr0, mr2, lb_half, t);
                 i4_r32_load_x(sm.k.sx[1], x, r0, k_base + ((sub + 1u) << 6u), m, k, r0_t, col16);
                 prim::block_sync();
-                i4_r32_mma_sub(sb0, sb1, sm.k.sx[1], acc, sub + 1u, bl, ks_i, wk, mr0, mr2, lb_half, t);
+                i4_r32_mma_sub(sm.k.sw, sm.k.sx[1], acc, sub + 1u, n_base, g, bl, ks_i, wk, mr0, mr2, lb_half, t);
                 if (sub + 2u < n_subs) {
                     i4_r32_load_x(sm.k.sx[0], x, r0, k_base + ((sub + 2u) << 6u), m, k, r0_t, col16);
                     prim::block_sync();
@@ -161,6 +176,9 @@ static __device__ __forceinline__ void fg_int4_r32(
         }
     }
     prim::block_sync();
+#if !defined(Y_BF16) && !defined(Y_F16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    u64 ef_pol = MM_I4_R64_EVICT ? i4_r64_pol(true) : 0ull;
+#endif
     u32 sr = tid >> 4u, sc4 = (tid & 15u) << 2u, col = n0 + sc4;
     for (u32 dr = 0u; dr < 32u; dr += 16u) {
         u32 row = r0 + sr + dr;

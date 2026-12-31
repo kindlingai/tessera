@@ -171,6 +171,7 @@ fn common_defs(
             defs.push(("MX4_K768_XROWS", k.k768_xrows()));
             if k.grp_bm > 8 {
                 defs.push(("MX4_K768_HYB", 1));
+                defs.push(("MX4_K768_HYB_TILES", if k.grp_bm <= 16 { 2 } else { 4 }));
             }
             if k.grp_bn128 {
                 defs.push(("MX4_K768_BN128", 1));

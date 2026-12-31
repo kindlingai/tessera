@@ -247,11 +247,15 @@ TESSERA_FN void k768_tc_nr1(
 
 #if defined(MX4_K768_HYB) && MX4_K768_HYB == 1
 
+#ifndef MX4_K768_HYB_TILES
+#define MX4_K768_HYB_TILES 4
+#endif
+
 // Hybrid step: tile 0 from smem, higher from L1.
 template <u32 NT, bool USE_SMX>
 TESSERA_FN void k768_hyb_step(
     const u32* sm_w, const u16 (&sm_x)[8][768], const mma::x_t* __restrict__ x,
-    const u64 xoff_r[4], u32 rem_rows, u32 slab_nr, u32 warp, u32 lane, float acc[NT][4]) {
+    const u64* xoff_r, u32 rem_rows, u32 slab_nr, u32 warp, u32 lane, float acc[NT][4]) {
     const u8* sm_w8 = reinterpret_cast<const u8*>(sm_w);
     u32 g = lane >> 2u, t = lane & 3u, lr = lane & 7u, lq = lane & 24u;
     u32 blk0 = warp * 6u;
@@ -278,14 +282,15 @@ TESSERA_FN void k768_hyb_step(
                 u32 tr = (lr < slab_nr) ? lr : 0u;
                 mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
             } else {
+                u64 xo = USE_SMX ? xoff_r[(ti > 0u) ? (ti - 1u) : 0u] : xoff_r[ti];
 #if defined(X_BF16)
-                const u32* xp = reinterpret_cast<const u32*>(x + xoff_r[ti] + u64(k0));
+                const u32* xp = reinterpret_cast<const u32*>(x + xo + u64(k0));
                 bx[0] = __ldg(xp + t);
                 bx[1] = __ldg(xp + 4u + t);
                 bx[2] = __ldg(xp + 8u + t);
                 bx[3] = __ldg(xp + 12u + t);
 #else
-                const float* xp = x + xoff_r[ti] + u64(k0) + u64(t << 1u);
+                const float* xp = x + xo + u64(k0) + u64(t << 1u);
                 float2 v0 = __ldg(reinterpret_cast<const float2*>(xp));
                 float2 v1 = __ldg(reinterpret_cast<const float2*>(xp + 8u));
                 float2 v2 = __ldg(reinterpret_cast<const float2*>(xp + 16u));
@@ -324,14 +329,35 @@ TESSERA_FN void k768_hyb_step(
     }
 }
 
-// 16-row warp reduction using sm.red[4][16][16].
-template <u32 NT>
+// Warp reduction using sm.red[4][16][16].
+template <u32 NT, bool FROM_SM_RID>
 TESSERA_FN void k768_hyb_emit(
     float (&sm_red)[4][16][16], const u32* sm_rid, const u32* order, u32 start,
     mma::y_t* __restrict__ out, const float acc[NT][4], u32 row_base, u32 slab_nr,
     u32 burst_col0, u32 rem_rows, u32 n, u32 tid, u32 warp, u32 lane) {
     u32 g = lane >> 2u, t = lane & 3u, t0 = t << 1u;
     u32 rr0 = tid >> 4u, cc = tid & 15u;
+    if constexpr (NT == 1u) {
+        sm_red[warp][t0][g] = acc[0][0];
+        sm_red[warp][t0 + 1u][g] = acc[0][1];
+        sm_red[warp][t0][g + 8u] = acc[0][2];
+        sm_red[warp][t0 + 1u][g + 8u] = acc[0][3];
+        prim::block_sync();
+        float y = 0.0f;
+        if (rr0 < slab_nr && cc < rem_rows) {
+            float s = (sm_red[0][rr0][cc] + sm_red[1][rr0][cc]) +
+                      (sm_red[2][rr0][cc] + sm_red[3][rr0][cc]);
+            y = mx4_finish(s);
+        }
+        float y1 = __shfl_down_sync(0xFFFFFFFFu, y, 1u);
+        if (rr0 < slab_nr && (cc & 1u) == 0u && cc < rem_rows) {
+            u32 rid = FROM_SM_RID ? sm_rid[rr0] : __ldg(order + start + row_base + rr0);
+            u64 out_off = u64(rid) * u64(n) + u64(burst_col0 + cc);
+            if (cc + 1u < rem_rows) mx4_store_pair(out, out_off, y, y1);
+            else mma::store_y(out, out_off, y);
+        }
+        return;
+    }
     constexpr u32 GROUPS = (NT + 1u) >> 1u;
 #pragma unroll
     for (u32 grp = 0u; grp < GROUPS; grp++) {
@@ -343,13 +369,11 @@ TESSERA_FN void k768_hyb_emit(
         sm_red[warp][t0 + 1u][g] = acc[ti0][1];
         sm_red[warp][t0][g + 8u] = acc[ti0][2];
         sm_red[warp][t0 + 1u][g + 8u] = acc[ti0][3];
-        if constexpr (NT > 1u) {
-            if (ti0 + 1u < NT && base_r + 8u < slab_nr) {
-                sm_red[warp][8u + t0][g] = acc[ti0 + 1u][0];
-                sm_red[warp][8u + t0 + 1u][g] = acc[ti0 + 1u][1];
-                sm_red[warp][8u + t0][g + 8u] = acc[ti0 + 1u][2];
-                sm_red[warp][8u + t0 + 1u][g + 8u] = acc[ti0 + 1u][3];
-            }
+        if (ti0 + 1u < NT && base_r + 8u < slab_nr) {
+            sm_red[warp][8u + t0][g] = acc[ti0 + 1u][0];
+            sm_red[warp][8u + t0 + 1u][g] = acc[ti0 + 1u][1];
+            sm_red[warp][8u + t0][g + 8u] = acc[ti0 + 1u][2];
+            sm_red[warp][8u + t0 + 1u][g + 8u] = acc[ti0 + 1u][3];
         }
         prim::block_sync();
         u32 passes = (r_end > 8u) ? 2u : 1u;
@@ -363,45 +387,14 @@ TESSERA_FN void k768_hyb_emit(
             }
             float y1 = __shfl_down_sync(0xFFFFFFFFu, y, 1u);
             if (rr < r_end && (cc & 1u) == 0u && cc < rem_rows) {
-                u32 idx = row_base + base_r + rr;
-                u32 rid = (row_base == 0u) ? sm_rid[idx] : __ldg(order + start + idx);
+                u32 idx = base_r + rr;
+                u32 rid = FROM_SM_RID ? sm_rid[idx] : __ldg(order + start + row_base + idx);
                 u64 out_off = u64(rid) * u64(n) + u64(burst_col0 + cc);
-                if (cc + 1u < rem_rows) {
-                    mx4_store_pair(out, out_off, y, y1);
-                } else {
-                    mma::store_y(out, out_off, y);
-                }
+                if (cc + 1u < rem_rows) mx4_store_pair(out, out_off, y, y1);
+                else mma::store_y(out, out_off, y);
             }
         }
         if (grp + 1u < GROUPS && base_r + 16u < slab_nr) prim::block_sync();
-    }
-}
-
-template <bool USE_SMX>
-TESSERA_FN void k768_hyb_slab(
-    K768HybSmem& sm, const mma::x_t* __restrict__ x, const u32* __restrict__ order, u32 start,
-    mma::y_t* __restrict__ out, const u32* sm_w, const u64 xoff_r[4], u32 row_base, u32 slab_nr,
-    u32 burst_col0, u32 rem_rows, u32 n, u32 tid, u32 warp, u32 lane) {
-    if (slab_nr <= 8u) {
-        float acc[1][4];
-        k768_hyb_step<1u, USE_SMX>(sm_w, sm.x, x, xoff_r, rem_rows, slab_nr, warp, lane, acc);
-        k768_hyb_emit<1u>(sm.red, sm.rid, order, start, out, acc, row_base, slab_nr, burst_col0,
-                          rem_rows, n, tid, warp, lane);
-    } else if (slab_nr <= 16u) {
-        float acc[2][4];
-        k768_hyb_step<2u, USE_SMX>(sm_w, sm.x, x, xoff_r, rem_rows, slab_nr, warp, lane, acc);
-        k768_hyb_emit<2u>(sm.red, sm.rid, order, start, out, acc, row_base, slab_nr, burst_col0,
-                          rem_rows, n, tid, warp, lane);
-    } else if (slab_nr <= 24u) {
-        float acc[3][4];
-        k768_hyb_step<3u, USE_SMX>(sm_w, sm.x, x, xoff_r, rem_rows, slab_nr, warp, lane, acc);
-        k768_hyb_emit<3u>(sm.red, sm.rid, order, start, out, acc, row_base, slab_nr, burst_col0,
-                          rem_rows, n, tid, warp, lane);
-    } else {
-        float acc[4][4];
-        k768_hyb_step<4u, USE_SMX>(sm_w, sm.x, x, xoff_r, rem_rows, slab_nr, warp, lane, acc);
-        k768_hyb_emit<4u>(sm.red, sm.rid, order, start, out, acc, row_base, slab_nr, burst_col0,
-                          rem_rows, n, tid, warp, lane);
     }
 }
 
@@ -416,46 +409,68 @@ TESSERA_FN void k768_hyb_run(
                                  cta_col0, tid, warp, lane, pol);
         return;
     }
-    u32 first32 = min(nr, 32u);
+    constexpr u32 FAST_MAX = (MX4_K768_HYB_TILES <= 2) ? 16u : 32u;
+    constexpr u32 HI_N = (MX4_K768_HYB_TILES <= 2) ? 1u : 3u;
+    u32 first = min(nr, FAST_MAX);
     u32 g = lane >> 2u;
-    u64 xoff_hi[4] = {0ull, 0ull, 0ull, 0ull};
+    u64 xoff_hi[HI_N];
+#pragma unroll
+    for (u32 hi = 0u; hi < HI_N; hi++) xoff_hi[hi] = 0ull;
     auto prep = [&](bool) {
-        if (tid < first32) {
+        if (tid < first) {
             u32 row = __ldg(order + start + tid);
             sm.rid[tid] = row;
             sm.xoff[tid] = u64(row / repeat) * 768ull;
         }
         prim::block_sync();
-        if (first32 > 8u) {
+        if (first > 8u) {
 #pragma unroll
-            for (u32 ti = 1u; ti < 4u; ti++) {
-                u32 tr = (ti << 3u) + g;
-                xoff_hi[ti] = sm.xoff[(tr < first32) ? tr : 0u];
+            for (u32 hi = 0u; hi < HI_N; hi++) {
+                u32 tr = ((hi + 1u) << 3u) + g;
+                xoff_hi[hi] = sm.xoff[(tr < first) ? tr : 0u];
             }
         }
-        k768_load_x<8u>(sm.x, x, sm.xoff, 0u, min(first32, 8u), tid);
+        k768_load_x<8u>(sm.x, x, sm.xoff, 0u, min(first, 8u), tid);
         prim::block_sync();
     };
     auto body = [&](u32, const u32* sm_w, u32 burst_col0, u32 rem_rows) {
-        k768_hyb_slab<true>(sm, x, order, start, out, sm_w, xoff_hi, 0u, first32, burst_col0,
-                            rem_rows, n, tid, warp, lane);
-        for (u32 rb = 32u; rb < nr; rb += 32u) {
+        if (first <= 8u) {
+            float acc[1][4];
+            k768_hyb_step<1u, true>(sm_w, sm.x, x, xoff_hi, rem_rows, first, warp, lane, acc);
+            k768_hyb_emit<1u, true>(sm.red, sm.rid, order, start, out, acc, 0u, first, burst_col0,
+                                    rem_rows, n, tid, warp, lane);
+        } else if (MX4_K768_HYB_TILES <= 2 || first <= 16u) {
+            float acc[2][4];
+            k768_hyb_step<2u, true>(sm_w, sm.x, x, xoff_hi, rem_rows, first, warp, lane, acc);
+            k768_hyb_emit<2u, true>(sm.red, sm.rid, order, start, out, acc, 0u, first, burst_col0,
+                                    rem_rows, n, tid, warp, lane);
+        }
+#if MX4_K768_HYB_TILES > 2
+        else if (first <= 24u) {
+            float acc[3][4];
+            k768_hyb_step<3u, true>(sm_w, sm.x, x, xoff_hi, rem_rows, first, warp, lane, acc);
+            k768_hyb_emit<3u, true>(sm.red, sm.rid, order, start, out, acc, 0u, first, burst_col0,
+                                    rem_rows, n, tid, warp, lane);
+        } else {
+            float acc[4][4];
+            k768_hyb_step<4u, true>(sm_w, sm.x, x, xoff_hi, rem_rows, first, warp, lane, acc);
+            k768_hyb_emit<4u, true>(sm.red, sm.rid, order, start, out, acc, 0u, first, burst_col0,
+                                    rem_rows, n, tid, warp, lane);
+        }
+#endif
+        for (u32 rb = FAST_MAX; rb < nr; rb += 8u) {
             prim::block_sync();
-            u32 c_nr = min(32u, nr - rb);
-            u64 xo[4];
-#pragma unroll
-            for (u32 ti = 0u; ti < 4u; ti++) {
-                u32 tr = (ti << 3u) + g;
-                u32 row = __ldg(order + start + rb + ((tr < c_nr) ? tr : 0u));
-                xo[ti] = u64(row / repeat) * 768ull;
-            }
-            k768_hyb_slab<false>(sm, x, order, start, out, sm_w, xo, rb, c_nr, burst_col0,
-                                 rem_rows, n, tid, warp, lane);
+            u32 c_nr = min(8u, nr - rb);
+            u32 row = __ldg(order + start + rb + ((g < c_nr) ? g : 0u));
+            u64 xo1[1] = {u64(row / repeat) * 768ull};
+            float acc[1][4];
+            k768_hyb_step<1u, false>(sm_w, sm.x, x, xo1, rem_rows, c_nr, warp, lane, acc);
+            k768_hyb_emit<1u, false>(sm.red, sm.rid, order, start, out, acc, rb, c_nr, burst_col0,
+                                     rem_rows, n, tid, warp, lane);
         }
     };
     k768_burst_loop<K768HybSmem>(sm, cta_wp, n_bursts, n, cta_col0, tid, pol, prep, body);
 }
-
 #else
 
 template <u32 NT, u32 X_ROWS>
