@@ -60,3 +60,43 @@ fn concurrent_drain_waits() {
     assert_eq!(q.drain_failures(), 1);
     assert!(q.drain(false, |_| {}, |_| {}).is_ok());
 }
+
+#[test]
+fn plans_take_turns() {
+    simulate();
+    let driver = Driver::open(0).unwrap();
+    let [a, b] = [(); 2].map(|()| driver.alloc_cmm(256, false).unwrap());
+    let [(double, doubles), (_, squares)] = ["add", "mul"].map(|op| {
+        let load = "input x bf16[8, 16]\noutput y bf16[8, 16]\nsegment {\na = load x[:]";
+        let text = format!("kernel {op}\n{load}\ny[:] = store teng.{op}(a, a)\n}}\n");
+        let kernel = driver.compile(&text).unwrap();
+        let steps = [(a, b), (b, a)].map(|(x, y)| (kernel.clone(), vec![x], vec![y]));
+        (kernel, driver.graph(steps.to_vec()))
+    });
+    let set = |value: f32| driver.upload(a, &value.to_le_bytes()[2..].repeat(128));
+    let is = |at, value: f32| {
+        let mut bytes = [0; 256];
+        driver.download(at, &mut bytes)?;
+        Ok::<_, String>(bytes[..] == value.to_le_bytes()[2..].repeat(128))
+    };
+    set(1.0).unwrap();
+    driver.replay(&doubles).unwrap();
+    driver.replay(&squares).unwrap();
+    driver.enqueue(&double, &[a], &[b]).unwrap();
+    assert_eq!((is(a, 256.0), is(b, 512.0)), (Ok(true), Ok(true)));
+    assert!(driver.replay(&doubles).is_ok() && is(a, 1024.0).unwrap());
+
+    let stuck = Arc::<CompletionToken>::default();
+    driver.add_stuck(stuck.clone());
+    drop(doubles);
+    assert!(driver.replay(&squares).is_err() && is(a, 1024.0).is_err());
+    assert!(driver.enqueue(&double, &[a], &[b]).is_err());
+    stuck.complete(0);
+    set(2.0).unwrap();
+    assert!(driver.replay(&squares).is_ok() && is(a, 16.0).unwrap());
+
+    let session = &squares.1.as_ref().unwrap().session;
+    assert!(!session.is_idle());
+    driver.drain(true).unwrap();
+    assert!(session.is_idle() && driver.replay(&squares).is_err());
+}

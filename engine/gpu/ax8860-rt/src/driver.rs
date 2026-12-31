@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::session::{Block, Host, Session, Stay, Task};
+use crate::graph::LaunchOf;
+use crate::program::{Program, Programs, layout};
+use crate::session::{Block, Entry, Host, Session, Stay, Task};
 use npu_tinyc::compile::{Commands, Source};
 use tessera_dl::Library;
 
@@ -202,7 +204,7 @@ fn api() -> Result<&'static Api, String> {
 }
 
 /// Routes driver calls to an in-process simulator server.
-#[cfg(feature = "testutil")]
+#[cfg(any(test, feature = "testutil"))]
 pub fn simulate() {
     API.get_or_init(|| {
         use npu_client::{interpreter as npu, sys};
@@ -265,7 +267,14 @@ pub struct IoSpec {
     pub shape: Vec<i32>,
 }
 
-struct ModelInner(Option<&'static Api>, u32, Specs, Specs, Vec<Slot>);
+struct ModelInner(
+    Option<&'static Api>,
+    u32,
+    Specs,
+    Specs,
+    Vec<Slot>,
+    Option<Source>,
+);
 
 impl Drop for ModelInner {
     fn drop(&mut self) {
@@ -365,6 +374,7 @@ struct State {
     queue: PendingQueue<PendingItem>,
     /// Cancelled tasks that still run and use memory.
     stuck: Mutex<Vec<Arc<CompletionToken>>>,
+    programs: Mutex<Programs>,
 }
 
 impl State {
@@ -372,6 +382,11 @@ impl State {
         let mut stuck = lock(&self.stuck);
         stuck.retain(|task| task.0.load(Ordering::Acquire) == 0);
         !stuck.is_empty()
+    }
+
+    fn ready(&self) -> Result<(), String> {
+        let ready = !self.is_stuck();
+        need(ready, "a cancelled kernel still runs on the device")
     }
 
     fn drain(&self, close: bool) -> Result<(), String> {
@@ -383,7 +398,8 @@ impl State {
             |sid| {
                 let _ = unsafe { (self.api.destroy_stream)(sid) };
             },
-        )
+        )?;
+        if close { Ok(()) } else { self.ready() }
     }
 }
 
@@ -454,6 +470,7 @@ impl Host for ResidentKernel {
     fn launch(&self, inputs: &[Block], outputs: &[Block]) -> Result<Box<dyn Task>, String> {
         let hosts = |blocks: &[Block]| blocks.iter().map(|b| b.host).collect::<Vec<_>>();
         let (ins, outs) = (hosts(inputs), hosts(outputs));
+        self.driver.0.ready()?;
         let bufs = self.driver.resolve_io(&self.kernel, &ins, &outs)?;
         let attr = AxNpuTaskAttr(0, 0, self.stream, 0);
         let (id, token) = create_task(self.driver.0.api, &self.kernel, &bufs, &attr)?;
@@ -488,7 +505,7 @@ impl Task for ResidentTask {
         if !self.is_done() {
             let _ = unsafe { (self.driver.0.api.cancel_task)(self.id) };
             if self.token.wait(0, CANCEL_MS).is_err() && !self.is_done() {
-                lock(&self.driver.0.stuck).push(self.token.clone());
+                self.driver.add_stuck(self.token.clone());
             }
         }
         ended
@@ -515,7 +532,13 @@ impl Driver {
             zero: (zv, zp),
             queue: PendingQueue::new(Some(sid), 200, 30_000),
             stuck: Mutex::default(),
+            programs: Mutex::default(),
         })))
+    }
+
+    /// `task` did not end after its cancel.
+    pub(crate) fn add_stuck(&self, task: Arc<CompletionToken>) {
+        lock(&self.0.stuck).push(task);
     }
 
     pub fn set_wait_tuning(&self, spin_us: u64, timeout_ms: u64) {
@@ -571,7 +594,7 @@ impl Driver {
     }
 
     pub fn load_neu(&self, neu: &[u8]) -> Result<KernelHandle, String> {
-        self.load_neu_shaped(neu, None)
+        self.load_neu_shaped(neu, None, None)
     }
 
     pub fn load_axmodel(&self, bytes: &[u8]) -> Result<KernelHandle, String> {
@@ -580,19 +603,83 @@ impl Driver {
         self.load_neu(&bytes[s.offset..s.offset + s.len])
     }
 
-    fn load_module(&self, module: &npu_tinyc::asm::Module) -> Result<KernelHandle, String> {
+    fn load_module(
+        &self,
+        module: &npu_tinyc::asm::Module,
+        source: Option<Source>,
+    ) -> Result<KernelHandle, String> {
         let c = npu_tinyc::asm::write_axmodel(module)?;
         let s = npu_tinyc::axmodel::find_dot_neu_span(&c)?;
         let mut shapes = ShapeMap::new();
         for a in module.inputs.iter().chain(&module.outputs) {
             shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
         }
-        self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes))
+        self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes), source)
     }
 
-    /// Compiles a `.axk` kernel with `name=value` definitions.
-    pub fn compile_axk(&self, kernel: &Source, defines: &[&str]) -> Result<KernelHandle, String> {
-        self.load_module(&kernel.module(defines)?)
+    /// Puts `launches` in one resident kernel. Assembly gives `None`.
+    pub(crate) fn program(&self, launches: &[LaunchOf]) -> Result<Option<Program>, String> {
+        let mut sources: Vec<&Source> = Vec::new();
+        let mut kernels = Vec::with_capacity(launches.len());
+        for (kernel, ..) in launches {
+            let Some(source) = &kernel.0.5 else {
+                return Ok(None);
+            };
+            let known = sources.iter().position(|s| std::ptr::eq(*s, source));
+            kernels.push(known.unwrap_or(sources.len()));
+            if known.is_none() {
+                sources.push(source);
+            }
+        }
+        let layout = layout(&kernels);
+        let block: Vec<&Source> = layout.block.iter().map(|&k| sources[k]).collect();
+        let source = Source::resident("plan", &block)?;
+        let session = Arc::new(self.resident(&source, &[], Stay::default())?);
+        let names: Vec<String> = (0..block.len()).map(|i| format!("k{i}")).collect();
+        let mut steps = Vec::with_capacity(layout.steps.len());
+        for step in &layout.steps {
+            let mut entries = Vec::with_capacity(step.len());
+            for &(command, launch) in step {
+                let (kernel, ins, outs) = &launches[launch];
+                let bufs = self.resolve_io(kernel, ins, outs)?;
+                let slots = bufs.iter().zip(&kernel.0.4);
+                let slots = slots.filter_map(|(buf, slot)| slot.map(|s| (s, buf.0)));
+                let mut tensors: Vec<_> = slots.collect();
+                // A command has its inputs first.
+                tensors.sort_by_key(|((is_in, at, _), _)| (!is_in, *at));
+                entries.push(Entry {
+                    name: &names[command],
+                    tensors: tensors.into_iter().map(|(_, device)| device).collect(),
+                    flags: Vec::new(),
+                });
+            }
+            steps.push(entries);
+        }
+        let chain = session.chain(&steps)?;
+        Ok(Some(Program {
+            session,
+            chain,
+            driver: self.clone(),
+        }))
+    }
+
+    /// Runs `program` to its end, after all queued launches.
+    pub(crate) fn run_program(&self, program: &Program) -> Result<(), String> {
+        let mut programs = lock(&self.0.programs);
+        let open = lock(&self.0.queue.inner).stream.is_some();
+        need(open, "stream closed")?;
+        self.0.drain(false)?;
+        programs.run(program)
+    }
+
+    /// Stops `program` if it is on the device.
+    pub(crate) fn forget(&self, program: &Program) {
+        let mut programs = lock(&self.0.programs);
+        if programs.is_current(program)
+            && let Err(e) = programs.stop()
+        {
+            eprintln!("warning: an NPU plan did not stop: {e}");
+        }
     }
 
     /// Keeps a kernel with a `resident` block on the device.
@@ -615,29 +702,34 @@ impl Driver {
         stay: Stay,
     ) -> Result<Session, String> {
         let host = ResidentKernel {
-            kernel: self.load_module(module)?,
+            kernel: self.load_module(module, None)?,
             stream: create_stream(self.0.api)?,
             driver: self.clone(),
         };
         Session::new(Arc::new(host), commands, module.cores.len(), stay)
     }
 
-    pub fn compile_asm(&self, source: &str) -> Result<KernelHandle, String> {
-        let m = npu_tinyc::asm::parse(source)?;
-        self.load_module(&m)
+    /// Compiles a complete kernel or assembly.
+    pub fn compile(&self, text: &str) -> Result<KernelHandle, String> {
+        if text.starts_with(".axasm") {
+            return self.load_module(&npu_tinyc::asm::parse(text)?, None);
+        }
+        let source = Source::parse(text)?;
+        self.load_module(&source.module(&[])?, Some(source))
     }
 
     fn load_neu_shaped(
         &self,
         neu: &[u8],
         shapes: Option<&ShapeMap>,
+        source: Option<Source>,
     ) -> Result<KernelHandle, String> {
         need(!neu.is_empty(), "neu payload empty")?;
         let (api, mut h) = (self.0.api, 0u32);
         let len = u32::try_from(neu.len()).map_err(|_| "neu > u32".to_string())?;
         let rc = unsafe { (api.create_handle)(&mut h, neu.as_ptr().cast(), len, null()) };
         check(rc, "Create_handle")?;
-        let mut model = ModelInner(Some(api), h, vec![], vec![], vec![]);
+        let mut model = ModelInner(Some(api), h, vec![], vec![], vec![], source);
         let ip = unsafe { (api.get_io_info)(h) };
         need(!ip.is_null(), "Get_io_info null")?;
         let (mp, n) = unsafe { ((*ip).0, (*ip).1 as usize) };
@@ -699,6 +791,9 @@ impl Driver {
         if steps.is_empty() {
             return Ok(());
         }
+        let mut programs = lock(&self.0.programs);
+        programs.stop()?;
+        self.0.ready()?;
         let mut q = lock(&self.0.queue.inner);
         let attr = AxNpuTaskAttr(
             0,
@@ -720,7 +815,12 @@ impl Driver {
     }
 
     pub fn drain(&self, close: bool) -> Result<(), String> {
-        self.0.drain(close)
+        if !close {
+            return self.0.drain(false);
+        }
+        let mut programs = lock(&self.0.programs);
+        let stopped = programs.stop();
+        self.0.drain(true).and(stopped)
     }
 
     pub fn drain_failures(&self) -> u64 {

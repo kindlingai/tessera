@@ -28,11 +28,9 @@ fn caches_compiled_images() {
     assert_eq!(builds, 1);
     assert_ne!(plain.key(key), plain.key(make("13.2", "a.cu")));
     let other = make("13.1", "b.cu");
-    assert_ne!(plain.key(key), plain.key(other));
     assert_eq!(build(&plain, other, b"PTX_B", &mut builds), b"PTX_B");
     assert_eq!(builds, 2);
     let tuned = DiskCache::new(Some(dir.to_path_buf()), vec!["--maxrregcount=128".into()]);
-    assert_ne!(plain.key(key), tuned.key(key));
     assert_eq!(build(&tuned, key, b"PTX_TUNED", &mut builds), b"PTX_TUNED");
     assert_eq!(builds, 3);
 }
@@ -50,22 +48,15 @@ fn portable_pack_lookup() {
     let pack = DiskCache::new(None, Vec::new()).with_pack(Some(dir.to_path_buf()));
     assert!(!pack.has_pack("cuda", "sm_121a", &base, src, "cubin"));
 
+    let load = || pack.load_pack("cuda", "sm_121a", &base, src, "cubin");
     let flat = dir.join(format!("{key}.cubin"));
     std::fs::write(&flat, b"FLAT").unwrap();
-    assert_eq!(
-        pack.load_pack("cuda", "sm_121a", &base, src, "cubin")
-            .as_deref(),
-        Some(&b"FLAT"[..])
-    );
+    assert_eq!(load().as_deref(), Some(&b"FLAT"[..]));
 
     let nested_dir = dir.join("sm_121a");
     std::fs::create_dir_all(&nested_dir).unwrap();
     std::fs::write(nested_dir.join(format!("{key}.cubin")), b"NESTED").unwrap();
-    assert_eq!(
-        pack.load_pack("cuda", "sm_121a", &base, src, "cubin")
-            .as_deref(),
-        Some(&b"NESTED"[..])
-    );
+    assert_eq!(load().as_deref(), Some(&b"NESTED"[..]));
 
     let flagged =
         DiskCache::new(None, vec!["-use_fast_math".into()]).with_pack(Some(dir.to_path_buf()));

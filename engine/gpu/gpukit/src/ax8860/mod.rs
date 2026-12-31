@@ -4,11 +4,11 @@ use crate::backend::Backend;
 use crate::device::{Caches, Device};
 use crate::launch::{Bound, KernelArgs, Launch};
 use crate::{Error, Limits, Platform, platform::Asked};
-use std::cell::RefCell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use tessera_ax8860_rt::driver::Driver;
 pub use tessera_ax8860_rt::driver::{IoSpec, KernelHandle as Kernel};
+use tessera_ax8860_rt::graph::{Graph, Recording};
 
 /// Hardware limits reported for one AX8860P Neutron v7 cluster.
 pub(super) const LIMITS: Limits = Limits {
@@ -33,45 +33,6 @@ struct State {
 /// Handle to the AX8860P async NPU runtime and CMM allocator.
 #[derive(Clone)]
 pub struct Context(Arc<State>);
-
-pub(super) type GraphStep = (Kernel, Vec<u64>, Vec<u64>);
-
-/// Captured AX8860P kernel dispatches for pipelined async replay.
-#[derive(Clone, Default)]
-pub struct Graph(pub(super) Vec<GraphStep>);
-
-thread_local! {
-    static CAPTURING: RefCell<Option<Vec<GraphStep>>> = const { RefCell::new(None) };
-}
-
-struct CaptureGuard;
-impl Drop for CaptureGuard {
-    fn drop(&mut self) {
-        CAPTURING.with(|c| c.borrow_mut().take());
-    }
-}
-
-fn push_captured(k: &Kernel, ins: &[u64], outs: &[u64]) -> bool {
-    CAPTURING.with(|c| {
-        c.borrow_mut().as_mut().is_some_and(|v| {
-            v.push((k.clone(), ins.to_vec(), outs.to_vec()));
-            true
-        })
-    })
-}
-
-fn capture_graph<E: From<Error>>(f: impl FnOnce() -> Result<(), E>) -> Result<Graph, E> {
-    if CAPTURING.with(|c| c.borrow().is_some()) {
-        return Err(err("capture active").into());
-    }
-    CAPTURING.with(|c| *c.borrow_mut() = Some(Vec::new()));
-    let _g = CaptureGuard;
-    f()?;
-    let v = CAPTURING
-        .with(|c| c.borrow_mut().take())
-        .unwrap_or_default();
-    Ok(Graph(v))
-}
 
 impl Context {
     pub fn new(ordinal: usize) -> Result<Self, Error> {
@@ -132,7 +93,7 @@ impl Context {
 
     /// Asynchronously enqueues `kernel` on the default stream.
     pub fn enqueue(&self, k: &Kernel, ins: &[u64], outs: &[u64]) -> Result<(), Error> {
-        if !push_captured(k, ins, outs) {
+        if !Recording::add(k, ins, outs) {
             self.0.drv.enqueue(k, ins, outs).map_err(err)?;
         }
         Ok(())
@@ -212,7 +173,7 @@ impl Device for Context {
     }
 
     fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
-        self.0.drv.compile_asm(source).map_err(err)
+        self.0.drv.compile(source).map_err(err)
     }
 
     fn finish(&self) -> Result<Option<f64>, Error> {
@@ -232,19 +193,16 @@ impl Device for Context {
     }
 
     fn capturing(&self) -> bool {
-        CAPTURING.with(|c| c.borrow().is_some())
+        Recording::is_on()
     }
 
     fn capture<E: From<Error>>(&self, f: impl FnOnce() -> Result<(), E>) -> Result<Self::Graph, E> {
-        capture_graph(f)
+        let recording = Recording::start().map_err(err)?;
+        f()?;
+        Ok(self.0.drv.graph(recording.end()))
     }
 
     fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
-        let mut steps = Vec::with_capacity(graph.0.len());
-        for (k, ins, outs) in &graph.0 {
-            let bufs = self.0.drv.resolve_io(k, ins, outs).map_err(err)?;
-            steps.push((k.clone(), bufs));
-        }
-        self.0.drv.submit_batch(steps).map_err(err)
+        self.0.drv.replay(graph).map_err(err)
     }
 }

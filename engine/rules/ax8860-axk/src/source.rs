@@ -1,7 +1,7 @@
 //! Kernel files, compiled once for each set of parameters.
 
 use crate::kernel::LANES;
-use npu_tinyc::{asm::print, compile::Source};
+use npu_tinyc::compile::{Source, flatten};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use tessera_lower::Tree;
@@ -61,7 +61,7 @@ impl Axk {
         }
     }
 
-    /// The assembly for `params` and `consts`, if it can compile.
+    /// The kernel for `params` and `consts`, if it can compile.
     fn build_with(
         &self,
         params: &[(&'static str, usize)],
@@ -81,17 +81,16 @@ impl Axk {
             file.map(|(_, text)| (*text).to_string())
                 .ok_or_else(|| format!("{name} is not a file of the kernel"))
         };
-        let source = Source::with_files(self.text, &read).expect("the kernel file parses");
         let mut defines = Vec::with_capacity(params.len());
         for (name, value) in params {
             defines.push(format!("{name}={value}"));
         }
         let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
+        let text = flatten(self.text, &read, &defines).expect("the kernel file parses");
+        let source = Source::parse(&text).expect("the kernel file parses");
         // Too large for OCM is an error here.
-        let text = source.module(&defines).ok().map(|module| {
-            let asm = print(&module).expect("a compiled module prints");
-            &*Box::leak(asm.into_boxed_str())
-        });
+        let fits = source.module(&[]).is_ok();
+        let text = fits.then(|| &*Box::leak(text.into_boxed_str()));
         built.insert(key, text);
         text
     }

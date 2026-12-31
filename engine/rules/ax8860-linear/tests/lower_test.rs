@@ -1,7 +1,7 @@
 use npu_sim::timing::{Costs, simulate};
-use npu_tinyc::asm::{parse, write_axmodel};
+use npu_tinyc::asm::write_axmodel;
 use npu_tinyc::compile::{Format, MatMul};
-use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
+use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device, model};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
     DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
@@ -24,8 +24,9 @@ fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
     let Source::Fixed { text, .. } = plan.steps[0].kernel.source() else {
         panic!("expected fixed ax8860 kernel text");
     };
-    let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
-    simulate(&model, &Costs::MAIX2027).unwrap().total
+    simulate(&model(text[Backend::Ax8860]), &Costs::MAIX2027)
+        .unwrap()
+        .total
 }
 
 fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {

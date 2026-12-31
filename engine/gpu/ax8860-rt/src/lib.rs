@@ -3,9 +3,15 @@
 #[cfg(feature = "ax8860")]
 pub mod driver;
 #[cfg(feature = "ax8860")]
+pub mod graph;
+#[cfg(feature = "ax8860")]
+pub mod program;
+#[cfg(feature = "ax8860")]
 pub mod session;
 
 #[cfg(all(test, feature = "ax8860"))]
 mod driver_test;
+#[cfg(all(test, feature = "ax8860"))]
+mod program_test;
 #[cfg(all(test, feature = "ax8860"))]
 mod session_test;

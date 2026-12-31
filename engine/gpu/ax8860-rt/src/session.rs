@@ -201,6 +201,7 @@ impl Shared {
     fn start(&self, state: &mut State) -> Result<()> {
         if state.running.is_none() {
             self.command.store(START, 0);
+            barrier();
             let outputs = [self.command, self.shared, self.done];
             let task = self.host.launch(&[self.unused], &outputs)?;
             let start = Instant::now();

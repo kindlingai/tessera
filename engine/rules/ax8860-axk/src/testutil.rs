@@ -1,7 +1,7 @@
 //! Runs plans on the simulated chip against the reference.
 
 use npu_sim::exec::{ADDRESS_UNIT, Chip, Kernel, Memory};
-use npu_tinyc::asm::{parse, write_axmodel};
+use npu_tinyc::{asm::write_axmodel, compile::Source as AxSource};
 use std::collections::HashMap;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};
@@ -47,6 +47,11 @@ fn rounded(t: &Tensor, form: &'static dyn Stored) -> Tensor {
         Ok(values) => Tensor::f32(t.shape.clone(), form.unpack_all(&form.pack(values))),
         Err(_) => t.clone(),
     }
+}
+
+/// The container of a kernel text.
+pub fn model(text: &str) -> Vec<u8> {
+    write_axmodel(&AxSource::parse(text).unwrap().module(&[]).unwrap()).unwrap()
 }
 
 /// Chip memory, with kept rows that stay between plans.
@@ -96,7 +101,7 @@ impl Board {
             let Source::Fixed { text, .. } = step.kernel.source() else {
                 panic!("{} has no text", step.rule)
             };
-            let model = write_axmodel(&parse(text[Backend::Ax8860]).unwrap()).unwrap();
+            let model = model(text[Backend::Ax8860]);
             let kernel = Kernel::from_axmodel(&model).unwrap();
             for launch in step.launches() {
                 let mut tensors = launch.args.iter().map(|arg| match arg {
