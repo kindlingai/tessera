@@ -1,5 +1,6 @@
 // tessera:metal4
 #include <metal_stdlib>
+#if __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 
@@ -645,3 +646,4 @@ kernel void am_pf_g16_bf16(ATX_ARGS) {
             atx_out4_t(float4(o0[i1], o0[i1 + 1], o0[i1 + 2], o0[i1 + 3]) * inv[1]);
     }
 }
+#endif
