@@ -151,7 +151,11 @@ impl<H: Host> Batch<'_, H> {
         if request.steering != Default::default() {
             return Err(Error::Live("cannot steer a stock live sequence"));
         }
-        if !(request.tokens.is_empty() && request.reads.is_empty() && request.visual.is_none()) {
+        if !(request.tokens.is_empty()
+            && request.reads.is_empty()
+            && request.visual.is_none()
+            && request.mongrel.is_none())
+        {
             return Err(Error::Live("the request brings rows of its own"));
         }
         self.with_live(id, |b, live| {
@@ -222,12 +226,20 @@ impl<H: Host> Batch<'_, H> {
         }
     }
 
-    /// The answer `preempt` may pause, never a live one.
+    /// The answer `preempt` may pause, never live or MongrelKV.
     pub(super) fn paused_victim(&mut self) -> Option<usize> {
         let victim = self.policy.victim(&self.active);
-        let free = |at: &usize| self.active.get(*at).is_some_and(|s| s.live.is_none());
+        let free = |at: &usize| {
+            self.active
+                .get(*at)
+                .is_some_and(|s| s.live.is_none() && s.request.mongrel.is_none())
+        };
         let first = victim.filter(free);
-        first.or_else(|| self.active.iter().rposition(|s| s.live.is_none()))
+        first.or_else(|| {
+            self.active
+                .iter()
+                .rposition(|s| s.live.is_none() && s.request.mongrel.is_none())
+        })
     }
 }
 

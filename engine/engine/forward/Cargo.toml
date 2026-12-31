@@ -14,6 +14,7 @@ tessera-graph-passes = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-run = { workspace = true }
+mongrelkv = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]

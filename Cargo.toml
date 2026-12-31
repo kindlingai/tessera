@@ -219,6 +219,7 @@ tessera-tree-kda = { path = "engine/rules/tree-kda" }
 tessera-turns = { path = "engine/ir/turns" }
 tessera-wasm = { path = "engine/rules/wasm" }
 tessera-publish = { path = "tools/publish" }
+mongrelkv = { git = "https://github.com/visorcraft/MongrelKV", tag = "v1.0.0" }
 
 # Line tables keep backtraces readable and keep target/ small.
 [profile.dev]

@@ -589,6 +589,7 @@ pub(super) fn open_dflash(
     mtp_cap: Option<usize>,
 ) -> Result<(), String> {
     let o = load.options;
+    super::mongrel::forbid(o, "--draft")?;
     let raw = o.knobs().get("spec", "tree_budget").unwrap_or(0).min(64);
     let tree_budget = if raw > 1 {
         tessera_engine::row_bucket(raw)

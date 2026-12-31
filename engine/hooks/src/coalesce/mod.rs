@@ -183,13 +183,15 @@ pub fn pick_waiting<S>(
     for (idx, (req, _)) in waiting.iter().enumerate().skip(start) {
         let plen = req.tokens.len();
         let vis = req.visual.is_some();
+        let mk = req.mongrel.is_some();
         let prompt_lp = req.prompt_logprobs.is_some();
-        let plain = !vis && req.reads.is_empty() && !prompt_lp;
+        let plain = !vis && !mk && req.reads.is_empty() && !prompt_lp;
         let key = crate::match_key(
             &req.tokens,
             req.visual.as_ref().filter(|_| cfg.visual_reuse),
         );
-        let reuse = allow_reuse && !prompt_lp && (!vis || (cfg.visual_reuse && key.is_some()));
+        let reuse =
+            allow_reuse && !mk && !prompt_lp && (!vis || (cfg.visual_reuse && key.is_some()));
         let key = key.unwrap_or_else(|| req.tokens.iter().copied().map(u128::from).collect());
         let limit = if !reuse {
             0

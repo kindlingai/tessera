@@ -404,6 +404,7 @@ pub(crate) struct Completion {
     pub(crate) prompt: Prompt,
     pub(crate) echo: Option<bool>,
     pub(crate) prompt_logprobs: Option<Value>,
+    pub(crate) mongrel_kv: Option<crate::mongrel::MongrelAsk>,
     #[serde(flatten)]
     pub(crate) common: Common,
     #[serde(flatten)]
@@ -707,6 +708,7 @@ pub(crate) struct Chat {
     pub(crate) max_completion_tokens: Option<usize>,
     #[serde(default, deserialize_with = "thinking_budget")]
     pub(crate) thinking_budget: Option<u32>,
+    pub(crate) mongrel_kv: Option<crate::mongrel::MongrelAsk>,
     #[serde(flatten)]
     pub(crate) common: Common,
     #[serde(flatten)]

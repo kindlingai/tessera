@@ -20,6 +20,9 @@ mod images_test;
 mod lib_test;
 mod messages;
 mod metrics;
+pub mod mongrel;
+#[cfg(test)]
+mod mongrel_test;
 mod steps;
 #[cfg(test)]
 mod tools_test;
@@ -175,8 +178,8 @@ pub(crate) fn unframe_guided(
     }
 }
 
-/// A prompt, its images, and its thinking budget.
-type Rendered = (String, Vec<Vec<u8>>, Option<u32>);
+/// A prompt, its images, thinking budget, and leading system text.
+type Rendered = (String, Vec<Vec<u8>>, Option<u32>, String);
 
 /// The messages as one prompt, by the model's template.
 fn render(
@@ -186,6 +189,7 @@ fn render(
     choice: &ToolChoice,
     asked: Option<u32>,
     parser: &mut Option<tessera_chat::ResponseParser>,
+    mk_on: bool,
 ) -> Result<Rendered, Refusal> {
     let chat = model
         .chat
@@ -198,9 +202,14 @@ fn render(
         messages.push(msg);
         images.extend(imgs);
     }
-    if let Some(rec) = &model.recall {
-        rec.augment_messages(&mut messages);
-    }
+    let sys_text = if mk_on {
+        mongrel::extract_sys(&messages)?
+    } else {
+        if let Some(rec) = &model.recall {
+            rec.augment_messages(&mut messages);
+        }
+        String::new()
+    };
     let mut tools = Vec::new();
     if allow_tools && let Some(given) = m.tools {
         for tool in given {
@@ -211,10 +220,19 @@ fn render(
     let effort = m.reasoning_effort.as_deref();
     let effort = effort.or(kwargs.reasoning_effort.as_deref());
     let switch = kwargs.enable_thinking.or(kwargs.thinking);
-    let (mut think, mut effort) =
-        tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
-    unframe_guided(guided_format, parser, &mut think, &mut effort);
-    starve_think(model, asked, &mut think, &mut effort);
+    let (mut think, mut effort) = if mk_on {
+        mongrel::check_chat_think(effort, kwargs, asked)?;
+        (Some(false), None)
+    } else {
+        let (mut t, mut e) =
+            tessera_chat::choose_effort(switch, effort, model.default_effort.as_deref());
+        unframe_guided(guided_format, parser, &mut t, &mut e);
+        starve_think(model, asked, &mut t, &mut e);
+        (t, e)
+    };
+    if mk_on {
+        unframe_guided(guided_format, parser, &mut think, &mut effort);
+    }
     let clear_thinking = match (kwargs.clear_thinking, kwargs.preserve_thinking) {
         (Some(c), Some(p)) if c == p => {
             return Err(bad(
@@ -222,6 +240,7 @@ fn render(
                 "chat_template_kwargs",
             ));
         }
+        _ if mk_on => None,
         (Some(c), _) => Some(c),
         (None, p) => p.map(|p| !p),
     };
@@ -238,8 +257,8 @@ fn render(
     *parser = parser.take().map(|p| p.with_tools(&tools));
     let off = think == Some(false) && *choice == ToolChoice::Auto;
     let off = (off, !tools.is_empty() && !guided_format);
-    let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format);
-    Ok((prompt, images, budget))
+    let budget = skip_thinking(model, off, &mut prompt, asked).filter(|_| !guided_format && !mk_on);
+    Ok((prompt, images, budget, sys_text))
 }
 
 /// Thinking off when its budget is zero tokens.
@@ -562,7 +581,7 @@ fn tokenize(slot: &Slot, request: &Request) -> Response {
             Tokenize::Prompt { prompt, .. } => m.tokens.encode_prompt(&prompt),
             Tokenize::Chat { messages, .. } => {
                 let auto = &ToolChoice::Auto;
-                let text = render(m, messages, (true, false), auto, None, &mut None)?.0;
+                let text = render(m, messages, (true, false), auto, None, &mut None, false)?.0;
                 m.tokens.encode_chat(&text)
             }
         };

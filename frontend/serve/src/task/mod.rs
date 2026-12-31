@@ -17,6 +17,7 @@ pub(crate) mod embed;
 pub(crate) mod generate;
 pub(crate) mod klein;
 pub(crate) mod live;
+pub(crate) mod mongrel;
 pub(crate) mod mtp;
 pub(crate) mod priority;
 pub(crate) mod speech;
@@ -33,6 +34,8 @@ mod generate_test;
 pub(crate) mod intake;
 #[cfg(test)]
 mod intake_test;
+#[cfg(test)]
+mod mongrel_test;
 #[cfg(test)]
 mod priority_test;
 #[cfg(test)]

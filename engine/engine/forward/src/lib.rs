@@ -16,6 +16,10 @@ mod lower;
 #[cfg(test)]
 mod lower_test;
 mod model;
+pub mod mongrel;
+mod mongrel_io;
+#[cfg(test)]
+mod mongrel_io_test;
 mod offload;
 #[cfg(test)]
 mod offload_test;
@@ -41,6 +45,7 @@ pub use bounded_io::{chunk_picks, global_kept_bytes};
 pub use bounded_kv::{BoundedKvConfig, BoundedKvMode, BoundedKvPlan};
 pub use lower::Lower;
 pub use model::{Model, ModelInput};
+pub use mongrel::{MongrelPlan, check_page, hydrate_slot, inspect_graph, rewrite_swa};
 pub use offload::diffusers_offload;
 pub use scorer::DenseScorer;
 pub use split::{HALF_ROWS, split_batch};

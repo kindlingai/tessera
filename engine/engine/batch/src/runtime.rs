@@ -369,6 +369,7 @@ impl<H: Host> Batch<'_, H> {
         self.coalesce_cuts[slot as usize].clear();
         let floor = std::mem::take(&mut self.slot_floor[slot as usize]);
         self.engine.set_slot_visual(slot, None);
+        self.engine.clear_mongrel(slot);
         self.engine.reset_slot(slot);
         let exact = self.exact_reuse();
         let text_end = super::visual_cut(visual, history.len());

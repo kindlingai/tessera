@@ -5,7 +5,8 @@ use crate::wire::{Refusal, bad, refuse};
 use crate::{Usage, take_meta};
 use serde_json::{Map, Value, json};
 use std::sync::mpsc;
-use tessera_tasks::api::{Finish, Step, StepLogprob};
+use tessera_chat::ToolCall;
+use tessera_tasks::api::{Finish, Step, StepLogprob, ToolChoice};
 
 pub(crate) fn completion_usage(prompt: usize, counts: &Usage) -> Value {
     let (tokens, reasoning, cached, spec) = counts;
@@ -371,4 +372,69 @@ pub(crate) fn insert_spec(usage: &mut Value, spec: Option<&tessera_engine::SpecS
             "accepted_hist": s.accepted_hist,
         });
     }
+}
+
+/// Error when a required tool call is absent.
+pub(crate) fn missing_call(choice: &ToolChoice) -> Refusal {
+    let msg = match choice {
+        ToolChoice::Function(name) => format!("model did not call required tool `{name}`"),
+        _ => "model did not produce the required tool call".into(),
+    };
+    refuse(500, msg, None)
+}
+
+/// Validates one called tool name against `choice`.
+pub(crate) fn check_call_name(
+    choice: &ToolChoice,
+    allowed: &[String],
+    name: &str,
+) -> Result<(), Refusal> {
+    match choice {
+        ToolChoice::Auto => Ok(()),
+        ToolChoice::Required if allowed.iter().any(|t| t == name) => Ok(()),
+        ToolChoice::Required => Err(refuse(
+            500,
+            format!("model called undeclared tool `{name}`"),
+            None,
+        )),
+        ToolChoice::Function(want) if name == want => Ok(()),
+        ToolChoice::Function(want) => {
+            let msg = format!("model called `{name}` instead of required tool `{want}`");
+            Err(refuse(500, msg, None))
+        }
+    }
+}
+
+/// True to drop a refused call after `calls` allowed ones.
+pub(crate) fn drop_call(
+    choice: &ToolChoice,
+    allowed: &[String],
+    name: &str,
+    calls: usize,
+) -> Result<bool, Refusal> {
+    match check_call_name(choice, allowed, name) {
+        Ok(()) => Ok(false),
+        Err(_) if calls > 0 => Ok(true),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// The calls `choice` allows. A `cut` answer may lack one.
+pub(crate) fn check_calls(
+    choice: &ToolChoice,
+    allowed: &[String],
+    calls: &[ToolCall],
+    cut: bool,
+) -> Result<Vec<ToolCall>, Refusal> {
+    let mut kept = Vec::new();
+    for call in calls {
+        let auto = *choice == ToolChoice::Auto;
+        if auto || !drop_call(choice, allowed, &call.function.name, kept.len())? {
+            kept.push(call.clone());
+        }
+    }
+    if *choice != ToolChoice::Auto && kept.is_empty() && !cut {
+        return Err(missing_call(choice));
+    }
+    Ok(kept)
 }

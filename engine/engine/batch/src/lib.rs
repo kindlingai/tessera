@@ -15,6 +15,7 @@ mod budget;
 mod host;
 mod live;
 mod marks;
+mod mongrel;
 mod runtime;
 
 pub use host::{Host, capacity_err, ends};
@@ -391,7 +392,7 @@ impl<'a, H: Host> Batch<'a, H> {
         if request.is_cancelled() {
             return;
         }
-        let long = request.tokens.len() > self.engine.context();
+        let long = request.tokens.len() > self.engine.context() || self.bad_mongrel(&request);
         let rows = request.reads.iter().map(|r| r.row);
         let past = rows.clone().any(|r| r as usize >= request.tokens.len());
         let sorted = rows.clone().zip(rows.skip(1)).all(|(a, b)| a < b);
@@ -426,6 +427,7 @@ impl<'a, H: Host> Batch<'a, H> {
                 if on
                     && s.request.visual.is_none()
                     && !self.engine.has_slot_visual(s.slot)
+                    && s.request.mongrel.is_none()
                     && s.request.reads.is_empty()
                     && (st || s.fed >= self.slot_floor[s.slot as usize])
                 {
@@ -486,9 +488,10 @@ impl<'a, H: Host> Batch<'a, H> {
             if self.kept.is_none() && self.free.is_empty() {
                 return Ok(());
             }
-            let (len, has_vis, prompt_lp, ns) = (
+            let (len, has_vis, has_mk, prompt_lp, ns) = (
                 front.pending.len(),
                 front.request.visual.is_some(),
+                front.request.mongrel.is_some(),
                 front.request.prompt_logprobs.is_some(),
                 front.request.steering.namespace,
             );
@@ -500,7 +503,7 @@ impl<'a, H: Host> Batch<'a, H> {
                 self.best_effort_grow(n)?;
             }
             let exact = self.exact_reuse();
-            let limit = if (self.engine.stateful() && !exact) || has_vis || prompt_lp {
+            let limit = if (self.engine.stateful() && !exact) || has_vis || has_mk || prompt_lp {
                 0
             } else {
                 len.saturating_sub(1)
@@ -514,6 +517,11 @@ impl<'a, H: Host> Batch<'a, H> {
                 return Ok(());
             };
             let mut seq = self.paused.pop_front().expect("a paused answer");
+            if let Some(page) = seq.request.mongrel.clone() {
+                let tokens: Vec<u32> = seq.pending.iter().copied().collect();
+                self.resume_mongrel(ad.slot, seq, tokens, &page);
+                continue;
+            }
             let skip = match self.adopt(&ad, &seq.pending.make_contiguous()[..limit], limit) {
                 Ok(skip) => skip,
                 Err(e) => {
@@ -539,6 +547,10 @@ impl<'a, H: Host> Batch<'a, H> {
             self.coalesce_cuts[ad.slot as usize].clear();
             self.slot_floor[ad.slot as usize] = 0;
             let (request, (sink, enqueued)) = self.waiting.remove(idx).expect("a waiting answer");
+            if let Some(page) = request.mongrel.clone() {
+                self.admit_mongrel(ad.slot, request, sink, enqueued, &page)?;
+                continue;
+            }
             let text_end = visual_cut(request.visual.as_ref(), limit);
             let skip = self.adopt(&ad, &request.tokens[..limit], text_end)?;
             if let Some(msg) =
@@ -673,6 +685,9 @@ impl<'a, H: Host> Batch<'a, H> {
 
     /// Queues an answer to feed again from its first token.
     fn pause(&mut self, mut seq: Seq) {
+        if seq.request.mongrel.is_some() {
+            return self.pause_mongrel(seq);
+        }
         let (mut all, kept_on) = (
             std::mem::take(&mut seq.history),
             self.kept.is_some() || self.engine.has_kv_store(),
@@ -692,18 +707,22 @@ impl<'a, H: Host> Batch<'a, H> {
     }
 
     /// Frees an answer's slot, or keeps its rows.
-    fn retire(&mut self, seq: Seq) -> Result<(), Error> {
+    pub(crate) fn retire(&mut self, seq: Seq) -> Result<(), Error> {
         if seq.live.is_some() {
             self.live_back(seq);
             return Ok(());
         }
         let written = seq.history.len();
-        self.release_slot(
-            seq.slot,
-            seq.history,
-            seq.snaps.into_snaps(),
-            (written, seq.request.visual.as_ref()),
-        );
+        if seq.request.mongrel.is_some() {
+            self.release_slot(seq.slot, Vec::new(), Vec::new(), (0, None));
+        } else {
+            self.release_slot(
+                seq.slot,
+                seq.history,
+                seq.snaps.into_snaps(),
+                (written, seq.request.visual.as_ref()),
+            );
+        }
         self.maybe_shrink_kv_pool()
     }
 

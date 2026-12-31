@@ -139,6 +139,19 @@ pub trait Host: Hooks {
     ) -> Result<(), Error> {
         Ok(())
     }
+    /// Hydrates a verified MongrelKV page into `slot`.
+    fn hydrate_mongrel(
+        &mut self,
+        _slot: u32,
+        _page: &tessera_engine_hooks::MongrelPage,
+    ) -> Result<(), Error> {
+        Err(tessera_engine_hooks::MongrelError::Unsupported(
+            "MongrelKV hydration is not supported by this host".into(),
+        )
+        .into())
+    }
+    /// Clears shifted SWA position state for `slot`.
+    fn clear_mongrel(&mut self, _slot: u32) {}
     /// Waits for every rank.
     fn ready(&mut self) -> Result<(), Error>;
 }

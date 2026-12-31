@@ -200,6 +200,7 @@ impl Served {
             Waker::Feed(self.wake),
             self.tune,
             self.recall,
+            None,
         )
     }
 }
@@ -308,4 +309,21 @@ pub(in crate::task) fn retune_step(
         ),
         Err(e) => (Some(e.to_string()), Some(e.to_string())),
     }
+}
+
+pub(in crate::task) fn retune_ok(e: &mut Engine, r: &Recipe, alone: bool) -> Result<bool, String> {
+    if !alone {
+        return e.retune(r).map_err(|e| e.to_string());
+    }
+    let run = std::panic::AssertUnwindSafe(|| e.retune(r));
+    Ok(matches!(std::panic::catch_unwind(run), Ok(Ok(true))))
+}
+
+/// Hands `asked` to the other ranks for their verdict.
+pub(in crate::task) fn agreed(
+    engine: &mut Engine,
+    asked: &Asked,
+) -> Result<Result<(), String>, String> {
+    engine.tune_ranks(&asked.ask).map_err(|e| e.to_string())?;
+    engine.agree(Ok(())).map_err(|e| e.to_string())
 }

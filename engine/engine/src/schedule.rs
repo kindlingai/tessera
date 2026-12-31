@@ -325,6 +325,16 @@ impl Host for Engine {
     ) -> Result<(), Error> {
         Engine::steer_slot(self, slot, steering)
     }
+    fn hydrate_mongrel(
+        &mut self,
+        slot: u32,
+        page: &tessera_engine_hooks::MongrelPage,
+    ) -> Result<(), Error> {
+        Engine::hydrate_mongrel(self, slot, page).map(|_| ())
+    }
+    fn clear_mongrel(&mut self, slot: u32) {
+        Engine::clear_mongrel(self, slot)
+    }
     fn ready(&mut self) -> Result<(), Error> {
         Engine::ready(self)
     }
