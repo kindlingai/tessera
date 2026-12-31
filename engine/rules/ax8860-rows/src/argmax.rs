@@ -55,7 +55,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     // Fewer rows in OCM let a wider row fit.
     let (text, _) = (1..=tune.ahead().min(most)).rev().find_map(|ahead| {
         let params = [&params[..], &[("ahead", ahead)]].concat();
-        KERNEL.largest(&params, "tile", most)
+        KERNEL.largest(tree, &params, "tile", most)
     })?;
     let threads = cores * UNITS;
     let kernel = AxKernel {

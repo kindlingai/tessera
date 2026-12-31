@@ -56,7 +56,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_results", usize::from(!to_bf16)),
         ("group", group),
     ];
-    let (text, _) = KERNEL.largest(&params, "tile", jobs.div_ceil(cores))?;
+    let (text, _) = KERNEL.largest(tree, &params, "tile", jobs.div_ceil(cores))?;
     let len = rows * width;
     let threads = cores * SDMA_UNITS;
     let kernel = AxKernel {

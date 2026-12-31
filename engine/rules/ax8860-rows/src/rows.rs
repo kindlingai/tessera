@@ -147,7 +147,7 @@ impl Site<'_, '_> {
         let fixed = params.len();
         let text = loop {
             params.extend([("group", group), ("ahead", ahead), ("units", units)]);
-            if let Some((text, _)) = KERNEL.largest(&params, "tile", most) {
+            if let Some((text, _)) = KERNEL.largest(self.tree, &params, "tile", most) {
                 break text;
             }
             params.truncate(fixed);
