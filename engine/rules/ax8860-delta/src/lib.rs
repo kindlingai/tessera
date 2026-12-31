@@ -11,6 +11,29 @@ pub(crate) const BEAT_BYTES: usize = 32;
 pub(crate) const WIDTH_STEP: usize = 16;
 pub(crate) const MAX_SLOTS: usize = 1 << 23;
 
+/// Halves a width tile and a segment count until `fit` builds a kernel.
+pub(crate) fn shrink_fit(
+    tile: usize,
+    seg: usize,
+    mut fit: impl FnMut(usize, usize) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let mut t = tile.next_multiple_of(WIDTH_STEP);
+    while t >= WIDTH_STEP {
+        let mut s = seg.max(1);
+        loop {
+            if let Some(text) = fit(t, s) {
+                return Some(text);
+            }
+            if s == 1 {
+                break;
+            }
+            s /= 2;
+        }
+        t = (t / 2 / WIDTH_STEP) * WIDTH_STEP;
+    }
+    None
+}
+
 /// A streaming kernel with optional ragged kept state.
 pub(crate) struct Stream {
     pub name: &'static str,

@@ -1,6 +1,6 @@
 //! Gated DeltaNet lowering rule for AX8860P.
 
-use crate::{MAX_SLOTS, Stream, WIDTH_STEP, stream_draft};
+use crate::{MAX_SLOTS, Stream, WIDTH_STEP, shrink_fit, stream_draft};
 use tessera_ax8860_axk::{Axk, Const, IDS_AXK, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
@@ -50,28 +50,18 @@ fn compile_delta(
     row_tile: usize,
     seg_heads: usize,
 ) -> Option<&'static str> {
-    let mut dv = tile_dv.next_multiple_of(WIDTH_STEP);
-    while dv >= WIDTH_STEP {
-        let mut sh = seg_heads.max(1);
-        loop {
-            let mut p = params.to_vec();
-            p.extend([
-                ("wy", 0),
-                ("tile_dv", dv),
-                ("seg_heads", sh),
-                ("chunk_t", 16),
-            ]);
-            if let Some((text, _)) = KERNEL.largest_with(tree, &p, consts, "row_tile", row_tile) {
-                return Some(text);
-            }
-            if sh == 1 {
-                break;
-            }
-            sh /= 2;
-        }
-        dv = (dv / 2 / WIDTH_STEP) * WIDTH_STEP;
-    }
-    None
+    shrink_fit(tile_dv, seg_heads, |dv, sh| {
+        let mut p = params.to_vec();
+        p.extend([
+            ("wy", 0),
+            ("tile_dv", dv),
+            ("seg_heads", sh),
+            ("chunk_t", 16),
+        ]);
+        KERNEL
+            .largest_with(tree, &p, consts, "row_tile", row_tile)
+            .map(|(text, _)| text)
+    })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {

@@ -1,6 +1,6 @@
 //! Causal depthwise Conv1D lowering rule for AX8860P.
 
-use crate::{MAX_SLOTS, Stream, WIDTH_STEP, stream_draft};
+use crate::{MAX_SLOTS, Stream, WIDTH_STEP, shrink_fit, stream_draft};
 use tessera_ax8860_axk::{Axk, IDS_AXK, LACKS, fp32_flag, pick_cores};
 use tessera_graph::Op;
 use tessera_lower::{Draft, Keeping, T, Term, Tree, plan_target};
@@ -23,23 +23,13 @@ fn compile_conv(
     row_tile: usize,
     seg_slots: usize,
 ) -> Option<&'static str> {
-    let mut c = tile_c.next_multiple_of(WIDTH_STEP);
-    while c >= WIDTH_STEP {
-        let mut s = seg_slots.max(1);
-        loop {
-            let mut p = params.to_vec();
-            p.extend([("tile_c", c), ("seg_slots", s)]);
-            if let Some((text, _)) = KERNEL.largest(tree, &p, "row_tile", row_tile) {
-                return Some(text);
-            }
-            if s == 1 {
-                break;
-            }
-            s /= 2;
-        }
-        c = (c / 2 / WIDTH_STEP) * WIDTH_STEP;
-    }
-    None
+    shrink_fit(tile_c, seg_slots, |c, s| {
+        let mut p = params.to_vec();
+        p.extend([("tile_c", c), ("seg_slots", s)]);
+        KERNEL
+            .largest(tree, &p, "row_tile", row_tile)
+            .map(|(text, _)| text)
+    })
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
