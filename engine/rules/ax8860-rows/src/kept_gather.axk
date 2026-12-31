@@ -1,0 +1,152 @@
+# Kept-table gather: out[r, k, f] = table[ids[r], k, f] if ids[r] < slots else 0.
+kernel kept_gather
+
+param n_cores = 1 in [1, 4]
+param split_k = 0 in [0, 1]
+param rows = 1
+param slots = 1
+param context = 16
+param keys = 16
+param feat = 32
+param tile_k = 32
+param tile_f = 576
+param bufs = 8 in 1..=16
+param fp32_table = 0 in [0, 1]
+param fp32_out = 0 in [0, 1]
+
+cores n_cores
+
+include "ids.axk"
+include "int_math.axk"
+include "constants"
+
+let r_start = (1 - split_k) * (core * rows / cores)
+let r_end = split_k * rows + (1 - split_k) * ((core + 1) * rows / cores)
+let r_own = r_end - r_start
+let own_pad = div_ceil(r_own, 8) * 8
+
+let k_start = split_k * (core * keys / cores)
+let k_end = (1 - split_k) * keys + split_k * ((core + 1) * keys / cores)
+let k_own = k_end - k_start
+
+assert r_own > 0, "each core must own rows"
+assert k_own > 0, "each core must own keys"
+
+if fp32_table == 1 {
+    input table fp32[slots, context, feat]
+} else {
+    input table bf16[slots, context, feat]
+}
+input ids s32[rows]
+if fp32_out == 1 {
+    output out fp32[rows, keys, feat]
+} else {
+    output out bf16[rows, keys, feat]
+}
+
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+
+# Validate slot ids, clamp out-of-range ids to slot 0, and resolve slot offsets.
+segment {
+    keep buffer begins s32[own_pad, 8]
+    keep buffer valid fp32[own_pad, 1]
+    keep buffer invalid fp32[own_pad, 1]
+    buffer raw_ids s32[own_pad]
+    buffer id_f fp32[own_pad, 1]
+    buffer safe_f fp32[own_pad, 1]
+    buffer safe_ids s32[own_pad]
+    raw_ids[..r_own] = load ids[r_start..+r_own] on sdma[0]
+    for r in r_own..own_pad {
+        raw_ids[r..+1] = load ids[r_start..+1] on sdma[0]
+    }
+    to_values_u32(id_f, raw_ids, own_pad)
+    one32 = load unity32
+    z0 = load zero32
+    sf = load slots_f
+    valid[:] = teng.sub(sf, id_f) on teng[0]
+    valid[:] = teng.max(valid, z0) on teng[0]
+    valid[:] = teng.min(valid, one32) on teng[0]
+    invalid[:] = teng.sub(one32, valid) on teng[0]
+    safe_f[:] = teng.mul(id_f, valid) on teng[0]
+    to_s32(safe_ids, safe_f, own_pad)
+    let slot_tbl = s32[slots, 8] of slot_offs
+    begins[:] = load slot_tbl[safe_ids, :] on sdma[0]
+}
+
+def copy_blocks(src, in_buf, out_buf, one32, r, f0, f_len, k_blks) {
+    for kb in 0..k_blks {
+        let k0 = k_start + kb * tile_k
+        let k_len = min(tile_k, k_end - k0)
+        let b = kb % bufs
+        in_buf[b][..k_len, ..f_len] = load src[k0..+k_len, f0..+f_len] on sdma[0]
+        if fp32_table == fp32_out {
+            out[r, k0..+k_len, f0..+f_len] = store in_buf[b][..k_len, ..f_len] on sdma[1]
+        } else {
+            out_buf[b][..k_len, :] = teng.mul(in_buf[b][..k_len, :], one32) on teng[kb % 4]
+            out[r, k0..+k_len, f0..+f_len] = store out_buf[b][..k_len, ..f_len] on sdma[1]
+        }
+    }
+}
+
+def zero_blocks(zbuf, r, f0, f_len, k_blks) {
+    for kb in 0..k_blks {
+        let k0 = k_start + kb * tile_k
+        let k_len = min(tile_k, k_end - k0)
+        out[r, k0..+k_len, f0..+f_len] = store zbuf[..k_len, ..f_len] on sdma[kb % 2]
+    }
+}
+
+let k_blks = div_ceil(k_own, tile_k)
+for ri in 0..r_own {
+    let r = r_start + ri
+    when s32[1] of valid[ri, ..1] {
+        for fb in 0..div_ceil(feat, tile_f) {
+            let f0 = fb * tile_f
+            let f_len = min(tile_f, feat - f0)
+            let f_pad = div_ceil(f_len, 16) * 16
+            segment {
+                if fp32_table == 1 {
+                    let src = fp32[context, feat] at table + begins[ri, ..1]
+                    buffer cur[bufs] fp32[tile_k, f_pad]
+                    if fp32_out == 1 {
+                        copy_blocks(src, cur, cur, cur, r, f0, f_len, k_blks)
+                    } else {
+                        one32 = load unity32
+                        buffer out_lo[bufs] bf16[tile_k, f_pad]
+                        copy_blocks(src, cur, out_lo, one32, r, f0, f_len, k_blks)
+                    }
+                } else {
+                    let src = bf16[context, feat] at table + begins[ri, ..1]
+                    buffer cur[bufs] bf16[tile_k, f_pad]
+                    if fp32_out == 0 {
+                        copy_blocks(src, cur, cur, cur, r, f0, f_len, k_blks)
+                    } else {
+                        one32 = load unity32
+                        buffer out_hi[bufs] fp32[tile_k, f_pad]
+                        copy_blocks(src, cur, out_hi, one32, r, f0, f_len, k_blks)
+                    }
+                }
+            }
+        }
+    }
+    when s32[1] of invalid[ri, ..1] {
+        for fb in 0..div_ceil(feat, tile_f) {
+            let f0 = fb * tile_f
+            let f_len = min(tile_f, feat - f0)
+            let f_pad = div_ceil(f_len, 16) * 16
+            segment {
+                z0 = load zero32
+                if fp32_out == 1 {
+                    buffer zbuf fp32[tile_k, f_pad]
+                    zbuf[:] = teng.min(z0, z0) on teng[0]
+                    zero_blocks(zbuf, r, f0, f_len, k_blks)
+                } else {
+                    buffer zbuf bf16[tile_k, f_pad]
+                    zbuf[:] = teng.min(z0, z0) on teng[0]
+                    zero_blocks(zbuf, r, f0, f_len, k_blks)
+                }
+            }
+        }
+    }
+}

@@ -4,6 +4,7 @@ mod allow;
 mod argmax;
 mod extra_row;
 mod gather;
+mod kept_gather;
 mod program;
 mod reduce;
 mod rows;

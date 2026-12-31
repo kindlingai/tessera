@@ -321,10 +321,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .map(|&t| tree.node(t).form.bytes(tree.elements(t)) as f64)
         .collect();
     let mult = match sp.mode {
-        4 => {
-            read_bytes[0] *= sp.picks as f64;
-            sp.picks
-        }
+        4 => sp.picks,
         5 => {
             read_bytes[0] *= sp.rows as f64;
             sp.table_rows

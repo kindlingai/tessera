@@ -31,11 +31,8 @@ fn check(g: &Graph, rows: &[u64], rules: &[&str]) {
 fn norms_follow_sums() {
     let rules = ["ax8860_rms_norm", "ax8860_rms_norm", "ax8860_map"];
     for width in [1024, 4112] {
-        check(
-            &residual_norm(&[Dim::bounded(Rows, 64)], width),
-            &[1, 9, 64],
-            &rules,
-        );
+        let g = residual_norm(&[Dim::bounded(Rows, 64)], width);
+        check(&g, &[1, 9, 64], &rules);
     }
 }
 
@@ -44,17 +41,10 @@ fn maps_match_reference() {
     let gate = |x: &Tensor, y: &Tensor| x.rms(1e-6).act(Act::Silu).mul(&y.rms(1e-6));
     let rules = ["ax8860_rms_norm", "ax8860_rms_norm", "ax8860_map"];
     check(&binary(5632, gate), &[1, 64], &rules);
-    let acts = [
-        Act::Gelu,
-        Act::GeluTanh,
-        Act::Silu,
-        Act::Sigmoid,
-        Act::Exp,
-        Act::Tanh,
-        Act::Softplus,
-        Act::SignedSqrt,
-    ];
-    for act in acts {
+    use Act::*;
+    for act in [
+        Gelu, GeluTanh, Silu, Sigmoid, Exp, Tanh, Softplus, SignedSqrt,
+    ] {
         let g = binary(100, |x, y| x.scale(3.0).add(y).act(act).max(0.1).shift(0.5));
         check(&g, &[3], &["ax8860_map"]);
     }
@@ -72,42 +62,35 @@ fn gathers_select_rows() {
         let dims = [(Vocab, 1003), (Hidden, width)].map(|(name, n)| Dim::fixed(name, n));
         let m = Model::new([vec![Dim::bounded(Rows, 64)], dims.to_vec()].concat());
         let w: Table = declare(&m);
-        let tokens = Port {
-            role: Role::Tokens,
-            ty: TensorType::new([Rows], DType::U32),
-        };
-        let [ids] = m.entry(EntryKind::Forward, [tokens]);
+        let [ids] = m.entry(EntryKind::Forward, [ids([Rows])]);
         let picked = m.embed(&ids, &w.embed);
         let (out, rules): (_, &[&str]) = match normed {
             true => (picked.rms(1e-6), &["ax8860_gather", "ax8860_rms_norm"]),
             false => (picked, &["ax8860_gather"]),
         };
-        let g = m.finish([(Role::Logits, &out)]);
-        check(&g, &[1, 9, 64], rules);
+        check(&m.finish([(Role::Logits, &out)]), &[1, 9, 64], rules);
     }
 }
 
 #[test]
 fn scores_candidates() {
-    let rules = ["ax8860_scores"];
     for width in [64, 4112] {
         let dims = [(Vocab, 1003), (Hidden, width)].map(|(name, n)| Dim::fixed(name, n));
         let bounded = [(Rows, 64), (Candidates, 4096)].map(|(name, n)| Dim::bounded(name, n));
         let m = Model::new([bounded.to_vec(), dims.to_vec()].concat());
         let w: Table = declare(&m);
-        let ports = [floats([Rows, Hidden]), ids([Rows, Candidates])];
-        let [h, listed] = m.entry(EntryKind::Step, ports);
+        let ps = [floats([Rows, Hidden]), ids([Rows, Candidates])];
+        let [h, listed] = m.entry(EntryKind::Step, ps);
         let h = h.reshape(vec![Rows.into(), DimExpr::Const(1), Hidden.into()]);
         let picked = m.embed(&listed, &w.embed);
         let logits = h.matmul_rows(&picked).reshape([Rows, Candidates]);
         let g = m.finish([(Role::Logits, &logits)]);
         for pins in [Pins::default(), bf16_pins()] {
-            let mut parity = Parity::new(&g, pins);
-            for (rows, picks) in [(1, 7), (9, 300), (1, 600)] {
-                let sizes = [(Rows, rows), (Candidates, picks)];
-                let inputs = parity.inputs(&sizes);
-                let error = parity.step(&sizes, &inputs, &rules);
-                assert!(error < 1e-2, "{rows} x {picks}: {error}");
+            let mut p = Parity::new(&g, pins);
+            for (r, c) in [(1, 7), (9, 300), (1, 600)] {
+                let sz = [(Rows, r), (Candidates, c)];
+                let xs = p.inputs(&sz);
+                assert!(p.step(&sz, &xs, &["ax8860_scores"]) < 1e-2, "{r} x {c}");
             }
         }
     }
@@ -117,22 +100,19 @@ fn scores_candidates() {
 fn argmax_finds_first() {
     // Sums of small integers are exact in bf16.
     let coarse = |x: Values| {
-        let values = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
-        Values::f32(x.shape.clone(), values.collect())
+        let vs = x.floats().unwrap().iter().map(|v| (v * 4.0).round());
+        Values::f32(x.shape.clone(), vs.collect())
     };
-    let rules = ["ax8860_map", "ax8860_argmax"];
     for width in [100, 151_936] {
         let m = Model::new(vec![Dim::bounded(Rows, 64), Dim::fixed(Hidden, width)]);
-        let port = || floats([Rows, Hidden]);
-        let [x, y] = m.entry(EntryKind::Forward, [port(), port()]);
+        let p = || floats([Rows, Hidden]);
+        let [x, y] = m.entry(EntryKind::Forward, [p(), p()]);
         let g = m.finish([(Role::Tokens, &x.add(&y).top_k(1))]);
         for pins in [Pins::default(), bf16_pins()] {
-            let mut parity = Parity::new(&g, pins);
+            let mut p = Parity::new(&g, pins);
             for rows in [1, 9] {
-                let sizes = [(Rows, rows)];
-                let inputs = parity.inputs(&sizes);
-                let inputs: Vec<_> = inputs.into_iter().map(coarse).collect();
-                parity.step(&sizes, &inputs, &rules);
+                let xs: Vec<_> = p.inputs(&[(Rows, rows)]).into_iter().map(coarse).collect();
+                p.step(&[(Rows, rows)], &xs, &["ax8860_map", "ax8860_argmax"]);
             }
         }
     }
@@ -142,8 +122,11 @@ fn argmax_finds_first() {
 fn masks_allow_logits() {
     let rules = ["ax8860_allow", "ax8860_argmax"];
     for width in [112u64, 151_936] {
-        let words = width.div_ceil(32);
-        let dims = [(Hidden, width), (VocabWords, words), (EditWords, 0)];
+        let dims = [
+            (Hidden, width),
+            (VocabWords, width.div_ceil(32)),
+            (EditWords, 0),
+        ];
         let dims = dims.map(|(name, n)| Dim::fixed(name, n));
         let m = Model::new([vec![Dim::bounded(Rows, 64)], dims.to_vec()].concat());
         let [x, bits] = m.entry(EntryKind::Forward, [floats([Rows, Hidden]), mask_port()]);
@@ -155,20 +138,17 @@ fn masks_allow_logits() {
 
 #[test]
 fn softmax_weighs_rows() {
-    let rules = ["ax8860_softmax", "ax8860_softmax"];
     for (width, rows) in [(40, &[1, 9, 64][..]), (32_768, &[1, 9])] {
         let g = binary(width, |x, y| {
-            let logits = x.add(y);
-            let mixed = logits.softmax().mul(&logits);
-            mixed.scale(width as f32 / 8.0).softmax()
+            let l = x.add(y);
+            l.softmax().mul(&l).scale(width as f32 / 8.0).softmax()
         });
-        check(&g, rows, &rules);
+        check(&g, rows, &["ax8860_softmax", "ax8860_softmax"]);
     }
 }
 
 fn run_tiled(g: &Graph, knob: &str, u: bool, rules: &[&str]) {
-    let mut bfo = bf16_pins();
-    bfo.outputs = named("bf16").unwrap();
+    let bfo = bf16_pins().outputs(named("bf16").unwrap());
     let sets: Vec<_> = match u {
         true => vec![(Pins::default(), 0.0)],
         false => vec![(Pins::default(), 2e-5), (bf16_pins(), 8e-3), (bfo, 8e-3)],
@@ -193,10 +173,7 @@ fn model(dims: &[(DimName, u64)]) -> Model {
 fn reduces_axes() {
     let r2 = ["ax8860_map", "ax8860_reduce"];
     let r3 = ["ax8860_map", "ax8860_map", "ax8860_reduce"];
-    let bad = Pins {
-        outputs: named("f16").unwrap(),
-        ..Pins::default()
-    };
+    let bad = Pins::default().outputs(named("f16").unwrap());
     for count in [1u64, 4] {
         for mode in 0..3 {
             let m = model(&[(Heads, count), (Hidden, 37)]);
@@ -309,6 +286,8 @@ fn runs_extra_rows() {
     let tk = vec![0, 19, u32::MAX, 5, 2, 18, 1, 0, 10, 19, 15, 7];
     xt_in[1] = Values::u32(vec![4, 3], tk);
     assert!(p.step(&[(Rows, 4)], &xt_in, &[er]) < 1e-5);
+    let pt = lower(&gt, 0, &[(Rows, 4)], &device(Pins::default())).unwrap();
+    assert_eq!(pt.steps[0].kernel.load(0).unwrap().reads[0], 320.0);
     let mg = model(&[(Vocab, 6), (Hidden, 6)]);
     let [tbl, ig] = mg.entry(EntryKind::Forward, [floats([Vocab, Hidden]), ids([Rows])]);
     let gg = mg.finish([(Role::Logits, &tbl.gather(&ig))]);
@@ -342,10 +321,62 @@ fn runs_extra_rows() {
             assert_eq!(gu, want[i].indices().unwrap());
         }
     }
-    let f16 = named("f16").unwrap();
-    let p16 = Pins {
-        activations: f16,
-        ..Pins::all(f16)
-    };
+    let p16 = Pins::all(named("f16").unwrap());
     assert!(lower(&g, 0, &[(Rows, 2)], &device(p16)).is_err());
+}
+
+#[test]
+fn gathers_kept_sequences() {
+    use DimName::{Context, Picks, Seqs};
+    let (bf, f3) = (named("bf16").unwrap(), named("f32").unwrap());
+    let (kg, d, ni) = ("ax8860_kept_gather", Pins::default(), f32::NEG_INFINITY);
+    let mx = |a, b| (d.clone().kept(a).outputs(b), 6e-3f32);
+    let (m1, m2) = (mx(bf, f3), mx(f3, bf));
+    let cs = [(d.clone(), 0.0), (bf16_pins(), 6e-3), m1, m2];
+    let (k0, k1) = (["core_bytes=0", "tile_k=4"], ["tile_f=16", "tile_k=4"]);
+    for (feat, np, k, knobs) in [(64, 6, 12, k0), (37, 6, 12, k1), (64, 1, 16, k0)] {
+        let b = [(Seqs, 4), (Rows, 64), (Picks, 8), (Context, 16)];
+        let mut ds: Vec<_> = b.map(|(n, v)| Dim::bounded(n, v)).into();
+        ds.push(Dim::fixed(Hidden, feat));
+        let m = Model::new(ds);
+        let (fl, id) = (floats([Rows, Hidden]), ids([Rows]));
+        let [v, s, pos, pk_p] = m.entry(EntryKind::Step, [fl, id.clone(), id, ids([Picks])]);
+        let c = m.kept(TensorType::new([Seqs, Context, Hidden], DType::F32));
+        let g = m.finish([(Role::Logits, &v.append(&c, [&s, &pos]).gather(&pk_p))]);
+        let (f, ku) = (feat as usize, k as usize);
+        let sz = [(Seqs, 4), (Rows, 4 * k), (Picks, np), (Context, k)];
+        let pk = &[2, 0, u32::MAX, 4, 1, 0][..np as usize];
+        let pkv = Values::u32(vec![pk.len()], pk.to_vec());
+        let val = |i| ((i % 29) as f32 - 14.0) * 0.25;
+        let mut tbl: Vec<f32> = (0..64 * f).map(val).collect();
+        (tbl[0], tbl[1], tbl[2], tbl[48 * f]) = (ni, f32::INFINITY, f32::NAN, ni);
+        let zeros = vec![0.0f32; 16 * f];
+        for (pins, lim) in cs.clone() {
+            let mut dev = device(pins);
+            let _ = knobs.map(|x| dev.knobs.parse(&format!("{kg}:{x}")).unwrap());
+            let mut plan = lower(&g, 0, &sz, &dev).unwrap();
+            assert_eq!(plan.steps.last().unwrap().rule, kg);
+            let (kf, of) = (plan.kept[0].1.form, plan.outputs[0].slot.form);
+            let rv = kf.unpack_all(&kf.pack(&tbl));
+            plan.steps.drain(..plan.steps.len() - 1);
+            plan.inputs = vec![plan.kept.pop().unwrap().1, plan.inputs[3]];
+            let inp = [Values::f32(vec![4, 16, f], rv.clone()), pkv.clone()];
+            let out = of.unpack_all(&Board::default().run(&plan, &[], &inp)[0]);
+            for (ri, &id) in pk.iter().enumerate() {
+                let s = id as usize * 16 * f;
+                let want = if id < 4 { &rv[s..] } else { &zeros };
+                for j in 0..ku * f {
+                    let (a, w) = (out[ri * ku * f + j], want[j]);
+                    let nan =
+                        w.is_nan() && (a.is_nan() || (kf.name() != of.name() && a.is_infinite()));
+                    assert!(nan || (a.is_infinite() && a == w) || (a - w).abs() <= lim);
+                }
+            }
+        }
+        for (name, ok) in [("ring", true), ("paged", false)] {
+            let mut r = device(d.clone());
+            r.kept = tessera_lower::kept::named(name).unwrap();
+            assert_eq!(lower(&g, 0, &sz, &r).is_ok(), ok);
+        }
+    }
 }
