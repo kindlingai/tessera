@@ -120,11 +120,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if outer == 0 || count == 0 || inner == 0 {
         return None;
     }
-    if inner == 1 && mode == 1 {
-        return row_mean(tree, at, [outer, count]);
-    }
     let fp32 = |form| is_bf16(form).map(|short| usize::from(!short));
     let (fx, fo) = (fp32(xn.form)?, fp32(node.form)?);
+    if inner == 1
+        && mode == 1
+        && let Some(drafts) = row_mean(tree, at, [outer, count])
+    {
+        return Some(drafts);
+    }
     let fw = match w_opt {
         Some(w) => {
             let wn = tree.node(w);

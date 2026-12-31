@@ -219,7 +219,7 @@ fn reduces_axes() {
 
 #[test]
 fn means_of_rows() {
-    for width in [5u64, 16, 37, 2048] {
+    for width in [1u64, 5, 16, 37, 2048] {
         let m = model(&[(Heads, 3), (Hidden, width)]);
         let [x] = m.entry(EntryKind::Forward, [floats([Rows, Heads, Hidden])]);
         let g = m.finish([(Role::Logits, &x.mean(2))]);
