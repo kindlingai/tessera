@@ -7,14 +7,18 @@ use tessera_lower::form::Load as Stored;
 use tessera_lower::{Draft, Load, Ops, T, Term, Tree, plan_target};
 use tessera_sites::Matmul;
 
-static KERNEL_BF16: Axk = Axk::new(include_str!("matmul_bf16.axk"));
-static KERNEL_QUANT: Axk = Axk::new(include_str!("matmul_quant.axk"));
-static KERNEL_W4A8: Axk = Axk::new(include_str!("matmul_w4a8.axk"));
+const SRC_BF16: &str = include_str!("matmul_bf16.axk");
+const SRC_QUANT: &str = include_str!("matmul_quant.axk");
+const SRC_W4A8: &str = include_str!("matmul_w4a8.axk");
+
+static KERNEL_BF16: Axk = Axk::new(SRC_BF16);
+static KERNEL_QUANT: Axk = Axk::new(SRC_QUANT);
+static KERNEL_W4A8: Axk = Axk::new(SRC_W4A8);
 
 /// Output alignment in elements.
 const STEP: usize = 16;
 /// Outputs of one CONV product on a core.
-const JOB_OUTPUTS: usize = 128;
+pub(crate) const JOB_OUTPUTS: usize = 128;
 /// Largest BF16 inputs per CONV pass.
 const BF16_MAX_PASS: usize = 384;
 /// Largest FP8 inputs per CONV pass.
@@ -65,7 +69,7 @@ tessera_lower::knob_table! {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Bf16,
     Mxfp4p,
     Mxfp8p,
@@ -85,7 +89,33 @@ impl Kind {
         }
     }
 
-    fn name(self) -> &'static str {
+    #[cfg(test)]
+    pub(crate) fn source(self) -> &'static str {
+        match self {
+            Self::Bf16 => SRC_BF16,
+            Self::W4a8p => SRC_W4A8,
+            Self::Mxfp4p | Self::Mxfp8p | Self::Nvfp4p => SRC_QUANT,
+        }
+    }
+
+    pub(crate) fn pass_key(self) -> &'static str {
+        if self == Self::Bf16 {
+            "most"
+        } else {
+            "pass_in"
+        }
+    }
+
+    pub(crate) fn quant_format(self) -> Option<usize> {
+        match self {
+            Self::Mxfp4p => Some(1),
+            Self::Mxfp8p => Some(2),
+            Self::Nvfp4p => Some(3),
+            Self::Bf16 | Self::W4a8p => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Bf16 => "ax8860_matmul_bf16",
             Self::Mxfp4p => "ax8860_matmul_mxfp4p",
@@ -161,7 +191,7 @@ impl Kind {
         out
     }
 
-    fn scale_table(self) -> Vec<i32> {
+    pub(crate) fn scale_table(self) -> Vec<i32> {
         match self {
             Self::Mxfp4p => (0..128i32).map(|k| (2 * k) | ((2 * k + 1) << 16)).collect(),
             Self::Mxfp8p => (0..128i32)
@@ -231,18 +261,18 @@ fn find_site(tree: &Tree, at: T) -> Option<Site> {
     })
 }
 
-struct CostCtx {
-    sim: SimCost,
-    kind: Kind,
-    fp32_inputs: bool,
-    fp32_results: bool,
-    cores: usize,
-    m: usize,
-    k: usize,
-    products: usize,
-    raw_ring: usize,
-    seg_cycles: f64,
-    load_cycles: f64,
+pub(crate) struct CostCtx {
+    pub(crate) sim: SimCost,
+    pub(crate) kind: Kind,
+    pub(crate) fp32_inputs: bool,
+    pub(crate) fp32_results: bool,
+    pub(crate) cores: usize,
+    pub(crate) m: usize,
+    pub(crate) k: usize,
+    pub(crate) products: usize,
+    pub(crate) raw_ring: usize,
+    pub(crate) seg_cycles: f64,
+    pub(crate) load_cycles: f64,
 }
 
 impl CostCtx {
@@ -352,14 +382,14 @@ impl CostCtx {
         }
     }
 
-    fn ocm_safe(
+    pub(crate) fn ocm_used(
         &self,
         pass_in: usize,
         rows: usize,
         joined: usize,
         each: usize,
         bufs: usize,
-    ) -> bool {
+    ) -> usize {
         let (base, per_each) = self.ocm_budget(pass_in, rows, joined, bufs);
         let q_extra = if self.kind == Kind::W4a8p && each >= self.products {
             let slots = 1 + usize::from(rows > 8);
@@ -368,10 +398,20 @@ impl CostCtx {
             0
         };
         let raw_used = each.min(self.raw_ring).saturating_mul(self.raw_bytes(rows));
-        let used = base
-            .saturating_add(q_extra)
+        base.saturating_add(q_extra)
             .saturating_add(raw_used)
-            .saturating_add(each.saturating_mul(per_each));
+            .saturating_add(each.saturating_mul(per_each))
+    }
+
+    fn ocm_safe(
+        &self,
+        pass_in: usize,
+        rows: usize,
+        joined: usize,
+        each: usize,
+        bufs: usize,
+    ) -> bool {
+        let used = self.ocm_used(pass_in, rows, joined, each, bufs);
         let ops_seg = each.saturating_mul(self.k.div_ceil(pass_in));
         used <= OCM_SAFE && ops_seg <= 160
     }
@@ -776,38 +816,27 @@ fn build_kernel(
     tune: &MatmulTune,
 ) -> Option<(&'static str, usize, usize)> {
     let max_rows = site.m.min(tune.max_rows()).min(MAX_ROWS);
-    let (kernel, pass_key, want_bufs, want_ahead) = match kind {
+    let (kernel, want_bufs, want_ahead) = match kind {
         Kind::Bf16 => (
             &KERNEL_BF16,
-            "most",
             tune.bf16_buffers().max(2),
             tune.bf16_ahead().max(1),
         ),
         Kind::W4a8p => (
             &KERNEL_W4A8,
-            "pass_in",
             tune.w4a8_buffers().max(2),
             tune.w4a8_ahead().max(1),
         ),
-        _ => (
-            &KERNEL_QUANT,
-            "pass_in",
-            tune.buffers().max(2),
-            tune.ahead().max(1),
-        ),
+        _ => (&KERNEL_QUANT, tune.buffers().max(2), tune.ahead().max(1)),
     };
+    let pass_key = kind.pass_key();
     let consts = match kind {
         Kind::Bf16 | Kind::W4a8p => Vec::new(),
         _ => vec![("scale_table", Const::Words(kind.scale_table()))],
     };
     let mut base = base.to_vec();
     let raw_ring = tune.raw_ring().max(1);
-    if let Some(fmt) = match kind {
-        Kind::Mxfp4p => Some(1),
-        Kind::Mxfp8p => Some(2),
-        Kind::Nvfp4p => Some(3),
-        _ => None,
-    } {
+    if let Some(fmt) = kind.quant_format() {
         base.push(("format", fmt));
         base.push(("raw_ring", raw_ring));
     }

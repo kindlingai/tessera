@@ -4,5 +4,7 @@ mod cost;
 mod gemm;
 mod matmul;
 pub mod monokernel;
+#[cfg(test)]
+mod ocm_test;
 pub mod pack;
 pub mod tiling;
