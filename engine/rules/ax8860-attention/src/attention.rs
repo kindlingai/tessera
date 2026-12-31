@@ -2,7 +2,7 @@
 
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::Mask;
-use tessera_lower::{Draft, Load, Ops, T, Tree, sites::Attend};
+use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target, sites::Attend};
 
 static KERNEL: Axk = Axk::including(
     include_str!("attention.axk"),
@@ -10,10 +10,16 @@ static KERNEL: Axk = Axk::including(
 );
 /// Keys of one product.
 const PRODUCT_KEYS: usize = 128;
-/// Products of one segment, if OCM has space.
-const SEGMENT_PRODUCTS: usize = 8;
 /// Bytes of one OCM beat.
 const BEAT_BYTES: usize = 32;
+
+tessera_lower::knob_table! {
+    kernel "ax8860_attention" as AttentionTune;
+    // Products of one segment, if OCM has space.
+    products = 16, knob 1..=1024;
+    // Cores split the rows up to this many per slot.
+    slot_rows = 1, knob 0..=1024;
+}
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let site: Attend = tree.site(at)?;
@@ -31,9 +37,12 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let form = tree.node(at).form;
     let fp32 = |form| is_bf16(form).map(|short| usize::from(!short));
     let keys = a.keys.most().min(a.context);
-    let cores = if a.heads < 4 { 1 } else { 4 };
+    let tune = AttentionTune::at(&tree.knobs, plan_target(tree, a.queries));
+    let by_row = a.seqs > 1 && a.queries >= 4 && a.queries <= tune.slot_rows() * a.seqs;
+    let cores = if by_row || a.heads >= 4 { 4 } else { 1 };
     let params = [
         ("n_cores", cores),
+        ("by_row", usize::from(by_row)),
         ("batch", a.queries),
         ("heads", a.heads),
         ("kv_heads", a.kv_heads),
@@ -47,9 +56,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("fp32_results", fp32(form)?),
     ];
     let consts = [("scale", Const::Value(site.scale))];
-    let products = keys.div_ceil(PRODUCT_KEYS).min(SEGMENT_PRODUCTS);
+    let products = keys.div_ceil(PRODUCT_KEYS).min(tune.products());
+    let own_rows = if by_row {
+        a.queries.div_ceil(cores)
+    } else {
+        a.queries
+    };
     // The rows of a pass share each read.
-    let halves = std::iter::successors(Some(a.queries), |n| (*n > 1).then_some(n / 2));
+    let halves = std::iter::successors(Some(own_rows), |n| (*n > 1).then_some(n / 2));
     let text = halves.into_iter().find_map(|rows| {
         let mut params = params.to_vec();
         params.push(("rows", rows));

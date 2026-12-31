@@ -9,9 +9,9 @@ use tessera_lower::Pins;
 use tessera_testkit::graphs::{floats, gqa_attend_rows, ids};
 use tessera_trace::{EntryKind, Model, Norm, Role, Weights};
 
-/// Steps of 9 rows and 1 row over 3 slots.
+/// Steps of 9, 5 and 1 rows over 3 slots.
 fn steps(mut parity: Parity, start: u32, port: usize, rules: &[&str]) {
-    for (first, rows) in [(start, 9), (start + 9, 1)] {
+    for (first, rows) in [(start, 9), (start + 9, 5), (start + 14, 1)] {
         let sizes = [(Rows, rows.into()), (Context, 128)];
         let mut x = parity.inputs(&sizes);
         let ids = |f: fn(u32) -> u32| {
@@ -39,7 +39,7 @@ fn turns_normed_heads() {
 
 #[test]
 fn attends_kept_rows() {
-    let g = gqa_attend_rows(&[Dim::bounded(Rows, 64)], [4, 1, 400], 128, 3);
+    let g = gqa_attend_rows(&[Dim::bounded(Rows, 64)], [4, 1, 400], 128, 8);
     let rules = ["ax8860_append", "ax8860_append", "ax8860_attention"];
     for pins in [Pins::default(), bf16_pins()] {
         steps(Parity::new(&g, pins), 0, 4, &rules);

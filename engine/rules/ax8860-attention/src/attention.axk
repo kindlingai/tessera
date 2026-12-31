@@ -24,13 +24,18 @@ param fp32_results = 0 in [0, 1]
 param rows = 64
 # Parts of 128 keys in one segment.
 param products = 8
+# 1: a core computes all heads of its rows. 0: it computes its heads of all rows.
+param by_row = 0 in [0, 1]
 
 cores n_cores
 
 let span = products * 128
 let group = heads / kv_heads
-let start = core * heads / cores
-let own = (core + 1) * heads / cores - start
+let by_head = 1 - by_row
+let start = by_head * core * heads / cores
+let own = by_row * heads + by_head * ((core + 1) * heads / cores - start)
+let first_row = by_row * core * batch / cores
+let own_rows = by_row * ((core + 1) * batch / cores - first_row) + by_head * batch
 let kv_start = start / group
 let kvs = (start + own - 1) / group + 1 - kv_start
 # A product has 384 inputs or less, and 128 results.
@@ -38,7 +43,8 @@ let most_inputs = 384
 let q_parts = div_ceil(width, most_inputs)
 let wide = div_ceil(width, 128) * 128
 assert heads % kv_heads == 0, "each key head must have the same number of heads"
-assert heads >= cores, "each core must have a head"
+assert heads >= cores * by_head, "each core must have a head"
+assert batch >= cores * by_row, "each core must have a row"
 assert width % 16 == 0, "a head must have full beats"
 
 if fp32_queries == 1 {
@@ -164,9 +170,9 @@ def merge(best, all, sums, top, total, part, exp2, to_exp2, one32, count) {
     sums[:] = teng.mul_add(part, new, sums) on teng[1]
 }
 
-for pass in 0..div_ceil(batch, rows) {
-    let from_row = pass * rows
-    let count = min(rows, batch - from_row)
+for pass in 0..div_ceil(own_rows, rows) {
+    let from_row = first_row + pass * rows
+    let count = min(rows, own_rows - pass * rows)
     # A sum needs two lines, so a single line occurs two times.
     let n = max(count, 3 - min(own, 2))
     let lines = own * n
