@@ -2,13 +2,14 @@
 
 use tessera_cuda_linear::check_grid;
 use tessera_device::{Backend, MatmulSite, flag, match_matmul, needs};
-use tessera_graph::Order;
+use tessera_graph::{Act, Order, Stage};
 use tessera_linear::Projections;
 use tessera_linear::io::{weight_x_accepts, x_accepts};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::module::Target;
 use tessera_lower::{
-    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Tree, load_key,
+    Arg, Compute, Draft, GUESS, Kernel, Launch, Load, Needs, Ops, Read, Shape, T, Term, Tree,
+    load_key,
 };
 
 tessera_lower::rule::register! {
@@ -20,8 +21,39 @@ tessera_lower::rule::register! {
     }
 }
 
+pub(crate) const NVFP4_COMMON_CUH: &str = include_str!("nvfp4_common.cuh");
+
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_common.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_core.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_mma.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_pack.cuh");
+tessera_lower::kernel_header!("cuda-matmul", "nvfp4_a4.cuh");
+
 const SK_MAX_SPLITS: usize = 8;
 const SK_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FastMode {
+    Legacy,
+    A4M16,
+    A4M32,
+    A4M64,
+    A4Pf,
+    MmaM16,
+    MmaM32,
+    MmaM64,
+    MmaPf,
+    MmaPfTiled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PackMode {
+    Legacy,
+    Planar,
+    Tiled,
+    DynTiled,
+    Bf16Tiled,
+}
 
 tessera_lower::knob_table! {
     kernel "nvfp4_route" as Route;
@@ -39,7 +71,7 @@ mod base {
         abstract {}
         concrete {
             multi: NV4_MULTI = 0, knob 0..=1;
-            a4: NV4_A4 = 0, knob 0..=1;
+            a4: NV4_A4 = 0, knob 0..=2;
             warps: NV4_WARPS = 4, knob 1..=16;
             rows: NV4_ROWS = 1, knob 1..=4;
             tiles: NV4_TILES = 1, knob 1..=8;
@@ -103,17 +135,68 @@ mod base {
             (tune.0).0[5] = Some(1);
         }
         let route = Route::at(&tree.knobs, target);
+        let sm121 = matches!(target.chip, "sm_121" | "sm_121a");
         let calibrated = tune.a4() != 0
             && tree.compute_at(at) == Compute::Bf16
             && k.is_multiple_of(64)
             && matches!(target.chip, "sm_120" | "sm_121" | "sm_120a" | "sm_121a");
-        let scale = calibrated
+        let static_scale = calibrated
             .then(|| tree.input_scale(site.w_t))
             .flatten()
             .filter(|v| v.is_finite() && *v > 0.0);
+        let dyn_a4 = static_scale.is_none()
+            && sm121
+            && tune.a4() == 2
+            && tree.compute_at(at) == Compute::Bf16
+            && k.is_multiple_of(64)
+            && m >= 65;
+        let scale = if dyn_a4 { Some(0.0f32) } else { static_scale };
         let mma =
             scale.is_some() || (m >= route.mma_rows() && tree.compute_at(at) == Compute::Bf16);
-        let align = if mma { 8 * tune.ntiles() } else { 8 };
+        let sm120_a4pf =
+            !sm121 && crate::nvfp4_large_m::use_tiled_align(target.chip, m, k, scale, site.n);
+        let mode = if (sm121 && k.is_multiple_of(64)) || sm120_a4pf {
+            if scale.is_some() {
+                if m <= 16 {
+                    FastMode::A4M16
+                } else if m <= 32 {
+                    FastMode::A4M32
+                } else if m <= 64 {
+                    FastMode::A4M64
+                } else {
+                    FastMode::A4Pf
+                }
+            } else if mma {
+                if m <= 16 {
+                    FastMode::MmaM16
+                } else if m <= 32 {
+                    FastMode::MmaM32
+                } else if m <= 64 {
+                    FastMode::MmaM64
+                } else if m < 256 {
+                    FastMode::MmaPf
+                } else {
+                    FastMode::MmaPfTiled
+                }
+            } else {
+                FastMode::Legacy
+            }
+        } else {
+            FastMode::Legacy
+        };
+        let align = match mode {
+            FastMode::Legacy => {
+                if mma {
+                    8 * tune.ntiles()
+                } else {
+                    8
+                }
+            }
+            FastMode::A4M16 | FastMode::A4M32 => 16,
+            FastMode::A4M64 | FastMode::MmaM16 | FastMode::MmaM32 => 32,
+            FastMode::MmaM64 => 64,
+            FastMode::A4Pf | FastMode::MmaPf | FastMode::MmaPfTiled => 128,
+        };
         let group = Projections::from_site(&site, tree, at, (tune.multi() != 0).then_some(align));
         let n = group.checked_width(m, k)?;
         let flags = flag(site.x_bf16, 1) | flag(site.y_bf16, 2);
@@ -134,6 +217,7 @@ mod base {
                 return Some(Ok(drafts));
             }
         }
+        let packed = scale.is_some() || mode == FastMode::MmaPfTiled;
         let kernel = Nv4 {
             widths,
             weight_bytes: group.weight_bytes(site.form, k),
@@ -142,28 +226,256 @@ mod base {
             k,
             form: site.form,
             scale,
+            packed,
             mma,
             flags,
+            mode,
             tune,
         };
         check_grid(kernel.grid())?;
-        if let Some(scale) = scale {
+        if packed {
             let groups = m * k / 16;
             u32::try_from(groups).ok()?;
+            let (pack_mode, words, pack_scale) = if mode == FastMode::MmaPfTiled {
+                let nc = k / 64;
+                let m_blk = m.div_ceil(128);
+                let words = m_blk.checked_mul(nc)?.checked_mul(4096)?;
+                words.checked_mul(4)?;
+                (PackMode::Bf16Tiled, words, None)
+            } else if dyn_a4 {
+                let ns = k.div_ceil(128);
+                let m_blk = m.div_ceil(256).checked_mul(2)?;
+                let words = m_blk
+                    .checked_mul(ns)?
+                    .checked_mul(2304)?
+                    .checked_add(m_blk.checked_mul(128)?)?;
+                words.checked_mul(4)?;
+                (PackMode::DynTiled, words, None)
+            } else {
+                let s = scale?;
+                match mode {
+                    FastMode::A4M16 | FastMode::A4M32 | FastMode::A4M64 => {
+                        (PackMode::Planar, groups / 4 * 9, Some(s))
+                    }
+                    FastMode::A4Pf => {
+                        let ns = k.div_ceil(128);
+                        let m_blk = m.div_ceil(256).checked_mul(2)?;
+                        let words = m_blk.checked_mul(ns)?.checked_mul(2304)?;
+                        words.checked_mul(4)?;
+                        (PackMode::Tiled, words, Some(s))
+                    }
+                    _ => (PackMode::Legacy, groups / 4 * 9, Some(s)),
+                }
+            };
             let pack = Pack {
                 groups,
-                scale,
+                m,
+                k,
+                words,
+                scale: pack_scale,
                 bf: site.x_bf16,
+                mode: pack_mode,
                 tune,
             };
-            let words = groups / 4 * 9;
-            return Some(Ok(vec![
-                Draft::new(pack, [site.x_t], words),
-                group.draft(kernel, Read::Draft(0), m),
-            ]));
+            check_grid(pack.grid())?;
+            let make_mm = |src: Read| {
+                scale
+                    .filter(|_| mode == FastMode::A4Pf)
+                    .and_then(|s| {
+                        crate::nvfp4_large_m::try_draft(
+                            target.chip,
+                            tree.units,
+                            &group,
+                            src,
+                            m,
+                            n,
+                            k,
+                            flags,
+                            tune.multi() != 0,
+                            s,
+                            site.form,
+                        )
+                    })
+                    .unwrap_or_else(|| group.draft(kernel, src, m))
+            };
+            let mut drafts = vec![
+                Draft::new(pack, [site.x_t], words).choice(0),
+                make_mm(Read::Draft(0)).choice(0),
+            ];
+            if let Some(fused) = crate::nvfp4_fuse::try_fused_pack(
+                tree, at, site.x_t, m, k, pack_mode, words, pack_scale,
+            ) {
+                drafts.push(fused.choice(1));
+                drafts.push(make_mm(Read::Draft(0)).choice(1));
+            }
+            if pack_mode == PackMode::Tiled
+                && widths[1] == 0
+                && mode == FastMode::A4Pf
+                && let Some(out_scale) = pack_scale
+                && let Some(extra) = try_glu_pack_choices(
+                    tree,
+                    at,
+                    site.x_t,
+                    m,
+                    k,
+                    words,
+                    out_scale,
+                    target.chip,
+                    sm121,
+                    tune,
+                    &make_mm,
+                )
+            {
+                drafts.extend(extra);
+            }
+            return Some(Ok(drafts));
         }
         Some(Ok(vec![group.draft(kernel, Read::Node(site.x_t), m)]))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_glu_pack_choices(
+    tree: &Tree,
+    at: T,
+    mul_t: T,
+    m: usize,
+    k_mid: usize,
+    out_words: usize,
+    out_scale: f32,
+    chip: &str,
+    sm121: bool,
+    tune: base::Tune,
+    make_mm: &impl Fn(Read) -> Draft,
+) -> Option<Vec<Draft>> {
+    let is_out = |t: T| tree.outputs.iter().any(|(o, _)| *o == t);
+    if is_out(mul_t) || !tree.readers_of(mul_t).iter().all(|&u| u == at) {
+        return None;
+    }
+    let mul_node = tree.node(mul_t);
+    if mul_node.term != Term::Stage(Stage::Mul) || mul_node.args.len() != 2 {
+        return None;
+    }
+    let [a, b] = [mul_node.args[0], mul_node.args[1]];
+    for (act_t, val_t) in [(a, b), (b, a)] {
+        if is_out(act_t) || !tree.readers_of(act_t).iter().all(|&u| u == mul_t) {
+            continue;
+        }
+        let an = tree.node(act_t);
+        let sigmoid = match an.term {
+            Term::Stage(Stage::Act(Act::Silu)) => false,
+            Term::Stage(Stage::Act(Act::Sigmoid)) => true,
+            _ => continue,
+        };
+        let [gate_t] = an.args.as_slice() else {
+            continue;
+        };
+        let gate_t = *gate_t;
+        if gate_t == val_t
+            || is_out(gate_t)
+            || is_out(val_t)
+            || !tree.readers_of(gate_t).iter().all(|&u| u == act_t)
+            || !tree.readers_of(val_t).iter().all(|&u| u == mul_t)
+        {
+            continue;
+        }
+        let Some(g_site) = match_matmul(tree, gate_t, "nvfp4", 16) else {
+            continue;
+        };
+        let Some(u_site) = match_matmul(tree, val_t, "nvfp4", 16) else {
+            continue;
+        };
+        let h_t = g_site.x_t;
+        if u_site.x_t != h_t
+            || g_site.m != m
+            || u_site.m != m
+            || g_site.n != k_mid
+            || u_site.n != k_mid
+            || g_site.k != u_site.k
+            || !g_site.k.is_multiple_of(64)
+            || g_site.x_bf16 != u_site.x_bf16
+            || tree.compute_at(gate_t) != Compute::Bf16
+            || tree.compute_at(val_t) != Compute::Bf16
+        {
+            continue;
+        }
+        let k_in = g_site.k;
+        let s_g = tree
+            .input_scale(g_site.w_t)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let s_u = tree
+            .input_scale(u_site.w_t)
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let m_blk = m.div_ceil(256).checked_mul(2)?;
+        let ns_h = k_in.div_ceil(128);
+        let (h_mode, h_words, h_scale, in_scale) = if let Some(s) = s_g
+            && s_u == Some(s)
+        {
+            let w = m_blk.checked_mul(ns_h)?.checked_mul(2304)?;
+            w.checked_mul(4)?;
+            (PackMode::Tiled, w, Some(s), s)
+        } else if s_g.is_none() && s_u.is_none() && sm121 && tune.a4() == 2 && m >= 65 {
+            let w = m_blk
+                .checked_mul(ns_h)?
+                .checked_mul(2304)?
+                .checked_add(m_blk.checked_mul(128)?)?;
+            w.checked_mul(4)?;
+            (PackMode::DynTiled, w, None, 0.0f32)
+        } else {
+            continue;
+        };
+        let groups_h = m.checked_mul(k_in)? / 16;
+        u32::try_from(groups_h).ok()?;
+        let h_pack = Pack {
+            groups: groups_h,
+            m,
+            k: k_in,
+            words: h_words,
+            scale: h_scale,
+            bf: g_site.x_bf16,
+            mode: h_mode,
+            tune,
+        };
+        check_grid(h_pack.grid())?;
+        let make_glu = || {
+            crate::nvfp4_large_m::try_glu_pack_draft(
+                chip,
+                tree.units,
+                Read::Draft(0),
+                g_site.w_t,
+                u_site.w_t,
+                m,
+                k_mid,
+                k_in,
+                out_words,
+                sigmoid,
+                in_scale,
+                out_scale,
+                g_site.form,
+            )
+        };
+        let glu2 = make_glu()?;
+        let mut out = vec![
+            Draft::new(h_pack, [h_t], h_words).choice(2),
+            glu2.choice(2),
+            make_mm(Read::Draft(1)).choice(2),
+        ];
+        if !is_out(h_t)
+            && tree
+                .readers_of(h_t)
+                .iter()
+                .all(|&u| u == gate_t || u == val_t)
+            && let Some(fused_h) =
+                crate::nvfp4_fuse::try_fused_pack(tree, at, h_t, m, k_in, h_mode, h_words, h_scale)
+            && let Some(glu3) = make_glu()
+        {
+            out.push(fused_h.choice(3));
+            out.push(glu3.choice(3));
+            out.push(make_mm(Read::Draft(1)).choice(3));
+        }
+        return Some(out);
+    }
+    None
 }
 
 fn try_sk(
@@ -229,15 +541,15 @@ tessera_lower::kernel_module! {
     work = self.m as f64 * self.n as f64 * self.k as f64,
     guess = GUESS * 0.15,
     order = Order::PerConfig,
-    needs = Needs { bf16_tile: self.mma, mxfp8_tile: self.scale.is_some(), ..needs(Backend::Cuda, self.smem(), self.tune.warps() * 32) },
-    accepts = weight_x_accepts(input.min(1), self.scale.is_none() && self.flags & 1 != 0, self.form, form),
+    needs = Needs { bf16_tile: self.mma, mxfp8_tile: self.scale.is_some(), dynamic_shared: self.dyn_smem(), ..needs(Backend::Cuda, self.smem(), self.threads()) },
+    accepts = weight_x_accepts(input.min(1), !self.packed && self.flags & 1 != 0, self.form, form),
     emits = x_accepts(self.flags & 2 != 0, form),
     emits_at = x_accepts(self.flags & 2 != 0, form),
-    source = PORT.source(self.tune, if self.scale.is_some() { "tessera_nvfp4_a4" } else if self.mma { "tessera_nvfp4_mma" } else { "tessera_nvfp4_mm" }),
+    source = PORT.source((self.tune, self.mode_def()), self.entry()),
     launches = launches(Projections::launch(step, [self.m, self.k], self.widths, self.flags, self.tune.multi() != 0, self.grid()), self.scale),
     shape = self.grid(),
     load = Some(self.traffic()),
-    load_key = load_key((self.m, self.widths, self.k, self.flags, self.mma, self.scale.is_some(), self.tune)),
+    load_key = load_key((self.m, self.widths, self.k, self.flags, self.mma, self.scale.is_some(), self.packed, self.mode, self.tune)),
 )]
 struct Nv4 {
     widths: [usize; 4],
@@ -247,41 +559,112 @@ struct Nv4 {
     k: usize,
     flags: u32,
     mma: bool,
+    packed: bool,
     scale: Option<f32>,
     form: &'static dyn Stored,
+    mode: FastMode,
     tune: base::Tune,
 }
 
 impl Nv4 {
-    fn smem(&self) -> usize {
+    fn entry(&self) -> &'static str {
         if self.scale.is_some() {
-            2 * 16 * self.tune.tiles() * 9 * 4
+            "tessera_nvfp4_a4"
         } else if self.mma {
-            2 * 16 * self.tune.tiles() * 32 * 4
-        } else if base::eff_kwarps(self.tune) > 1 {
-            self.tune.warps() * self.tune.rows() * 4
+            "tessera_nvfp4_mma"
         } else {
-            0
+            "tessera_nvfp4_mm"
+        }
+    }
+
+    fn mode_def(&self) -> Option<(&'static str, usize)> {
+        match self.mode {
+            FastMode::Legacy => None,
+            FastMode::A4M16 | FastMode::MmaM16 => Some(("NV4_MODE", 1)),
+            FastMode::A4M32 | FastMode::MmaM32 => Some(("NV4_MODE", 2)),
+            FastMode::A4Pf | FastMode::MmaM64 => Some(("NV4_MODE", 3)),
+            FastMode::A4M64 => Some(("NV4_MODE", 6)),
+            FastMode::MmaPf => Some(("NV4_MODE", 4)),
+            FastMode::MmaPfTiled => Some(("NV4_MODE", 5)),
+        }
+    }
+
+    fn threads(&self) -> usize {
+        match self.mode {
+            FastMode::Legacy => self.tune.warps() * 32,
+            FastMode::A4M16
+            | FastMode::A4M32
+            | FastMode::A4M64
+            | FastMode::A4Pf
+            | FastMode::MmaM16
+            | FastMode::MmaM32
+            | FastMode::MmaM64
+            | FastMode::MmaPf
+            | FastMode::MmaPfTiled => 256,
+        }
+    }
+
+    fn dyn_smem(&self) -> usize {
+        match self.mode {
+            FastMode::A4Pf => 84_096,
+            _ => 0,
+        }
+    }
+
+    fn smem(&self) -> usize {
+        match self.mode {
+            FastMode::Legacy => {
+                if self.scale.is_some() {
+                    2 * 16 * self.tune.tiles() * 9 * 4
+                } else if self.mma {
+                    2 * 16 * self.tune.tiles() * 32 * 4
+                } else if base::eff_kwarps(self.tune) > 1 {
+                    self.tune.warps() * self.tune.rows() * 4
+                } else {
+                    0
+                }
+            }
+            FastMode::A4M16 | FastMode::A4M32 => 28_160,
+            FastMode::A4M64 => 37_888,
+            FastMode::A4Pf => 0,
+            FastMode::MmaM16 | FastMode::MmaM32 => 35_840,
+            FastMode::MmaM64 => 36_864,
+            FastMode::MmaPf | FastMode::MmaPfTiled => 45_072,
+        }
+    }
+
+    fn grid_dims(&self) -> (usize, usize) {
+        match self.mode {
+            FastMode::Legacy => {
+                let warps = self.tune.warps();
+                if self.mma {
+                    let rows = 16 * self.tune.tiles();
+                    let cols = 8 * self.tune.ntiles();
+                    (self.n.div_ceil(warps * cols), self.m.div_ceil(rows))
+                } else {
+                    (
+                        self.n.div_ceil(base::cols_cta(self.tune)),
+                        self.m.div_ceil(self.tune.rows()),
+                    )
+                }
+            }
+            FastMode::A4M16 => (self.n.div_ceil(16), self.m.div_ceil(16)),
+            FastMode::A4M32 => (self.n.div_ceil(16), self.m.div_ceil(32)),
+            FastMode::A4M64 => (self.n.div_ceil(32), self.m.div_ceil(64)),
+            FastMode::A4Pf => (self.n.div_ceil(128), self.m.div_ceil(256)),
+            FastMode::MmaM16 => (self.n.div_ceil(32), self.m.div_ceil(16)),
+            FastMode::MmaM32 => (self.n.div_ceil(32), self.m.div_ceil(32)),
+            FastMode::MmaM64 => (self.n.div_ceil(64), self.m.div_ceil(64)),
+            FastMode::MmaPf | FastMode::MmaPfTiled => (self.n.div_ceil(128), self.m.div_ceil(128)),
         }
     }
 
     fn grid(&self) -> Shape {
-        let warps = self.tune.warps();
-        let grid = if self.mma {
-            let rows = 16 * self.tune.tiles();
-            let cols = 8 * self.tune.ntiles();
-            (self.n.div_ceil(warps * cols), self.m.div_ceil(rows))
-        } else {
-            (
-                self.n.div_ceil(base::cols_cta(self.tune)),
-                self.m.div_ceil(self.tune.rows()),
-            )
-        };
-        Shape::grid(grid, warps * 32)
+        Shape::grid(self.grid_dims(), self.threads())
     }
 
     fn traffic(&self) -> Load {
-        let group = self.tune.warps() * 32;
+        let group = self.threads();
         let x = if self.flags & 1 != 0 { 2 } else { 4 };
         let y = if self.flags & 2 != 0 { 2 } else { 4 };
         let tiles_m = self.tune.tiles();
@@ -294,8 +677,8 @@ impl Nv4 {
         };
         let (stride, loads, bytes, ctas) = if self.scale.is_some() {
             trip.int = (12 * ntiles) as f64;
-            let ctas =
-                self.n.div_ceil(self.tune.warps() * 8 * ntiles) * self.m.div_ceil(16 * tiles_m);
+            let (gx, gy) = self.grid_dims();
+            let ctas = gx * gy;
             (
                 64,
                 3 * ntiles + 3 * tiles_m,
@@ -306,8 +689,8 @@ impl Nv4 {
             trip.float = (4 * ntiles) as f64;
             trip.int = (12 * ntiles) as f64;
             trip.e4m3 = ntiles as f64;
-            let ctas =
-                self.n.div_ceil(self.tune.warps() * 8 * ntiles) * self.m.div_ceil(16 * tiles_m);
+            let (gx, gy) = self.grid_dims();
+            let ctas = gx * gy;
             if self.k.is_multiple_of(64) {
                 (
                     64,
@@ -482,23 +865,119 @@ impl SkRed {
     work = self.groups as f64 * 16.0,
     guess = GUESS * 0.1,
     order = Order::PerConfig,
-    needs = needs(Backend::Cuda, 0, self.tune.warps() * 32),
+    needs = needs(Backend::Cuda, self.smem(), self.threads()),
     accepts = x_accepts(self.bf, form),
     emits = x_accepts(false, form),
-    source = PORT.source(self.tune, "tessera_nvfp4_pack"),
-    launches = launches(Launch::plain(step, &[self.groups, usize::from(self.bf)], self.grid()), Some(self.scale)),
+    source = PORT.source((self.tune, self.mode_def()), self.entry()),
+    launches = self.make_launches(step),
     shape = self.grid(),
+    load = Some(self.traffic()),
+    load_key = load_key((self.m, self.k, self.words, self.bf, self.mode, self.tune)),
 )]
 struct Pack {
     groups: usize,
-    scale: f32,
+    m: usize,
+    k: usize,
+    words: usize,
+    scale: Option<f32>,
     bf: bool,
+    mode: PackMode,
     tune: base::Tune,
 }
 
 impl Pack {
+    fn entry(&self) -> &'static str {
+        match self.mode {
+            PackMode::Tiled => "tessera_nvfp4_pack_tiled",
+            PackMode::DynTiled => "tessera_nvfp4_pack_dyn",
+            PackMode::Bf16Tiled => "tessera_nvfp4_pack_bf16",
+            PackMode::Legacy | PackMode::Planar => "tessera_nvfp4_pack",
+        }
+    }
+
+    fn mode_def(&self) -> Option<(&'static str, usize)> {
+        match self.mode {
+            PackMode::Legacy => None,
+            PackMode::Planar => Some(("NV4_MODE", 1)),
+            PackMode::Tiled => Some(("NV4_MODE", 3)),
+            PackMode::DynTiled => Some(("NV4_MODE", 4)),
+            PackMode::Bf16Tiled => Some(("NV4_MODE", 5)),
+        }
+    }
+
+    fn smem(&self) -> usize {
+        match self.mode {
+            PackMode::DynTiled => 32_800,
+            _ => 0,
+        }
+    }
+
+    fn threads(&self) -> usize {
+        match self.mode {
+            PackMode::Legacy => self.tune.warps() * 32,
+            PackMode::Planar | PackMode::Tiled | PackMode::DynTiled | PackMode::Bf16Tiled => 256,
+        }
+    }
+
     fn grid(&self) -> Shape {
-        let threads = self.tune.warps() * 32;
-        Shape::grid((self.groups.div_ceil(threads), 1), threads)
+        let threads = self.threads();
+        match self.mode {
+            PackMode::Tiled => {
+                let ns = self.k.div_ceil(128);
+                let m_pad = self.m.div_ceil(256) * 256;
+                let warps = m_pad * ns;
+                Shape::grid((warps.div_ceil(8), 1), threads)
+            }
+            PackMode::DynTiled => {
+                let m_pad = self.m.div_ceil(256) * 256;
+                Shape::grid((m_pad, 1), threads)
+            }
+            PackMode::Bf16Tiled => {
+                let nc = self.k / 64;
+                let m_pad = self.m.div_ceil(128) * 128;
+                Shape::grid(((m_pad * nc * 8).div_ceil(threads), 1), threads)
+            }
+            PackMode::Legacy | PackMode::Planar => {
+                Shape::grid((self.groups.div_ceil(threads), 1), threads)
+            }
+        }
+    }
+
+    fn make_launches(&self, step: &tessera_lower::Step) -> Vec<Launch> {
+        let launch = match self.mode {
+            PackMode::Tiled | PackMode::DynTiled | PackMode::Bf16Tiled => {
+                Launch::plain(step, &[self.m, self.k, usize::from(self.bf)], self.grid())
+            }
+            PackMode::Legacy | PackMode::Planar => {
+                Launch::plain(step, &[self.groups, usize::from(self.bf)], self.grid())
+            }
+        };
+        launches(launch, self.scale)
+    }
+
+    fn traffic(&self) -> Load {
+        let ex = if self.bf { 2 } else { 4 };
+        let ctas = match self.grid() {
+            Shape::Grid { across, down, .. } => across * down,
+            _ => 1,
+        };
+        let trip = Ops {
+            float: 8.0,
+            loads: 1.0,
+            stores: 1.0,
+            fresh: 1.0,
+            width: 8.0,
+            ..Ops::default()
+        };
+        Load {
+            group: self.threads(),
+            threads: ctas * self.threads(),
+            group_bytes: self.smem() as f64,
+            trips: 1.0,
+            trip,
+            reads: vec![(self.m * self.k * ex) as f64],
+            written: (self.words * 4) as f64,
+            flight: (4 * ex) as f64,
+        }
     }
 }

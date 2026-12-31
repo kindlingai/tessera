@@ -464,6 +464,11 @@ impl<'a> DFlashCtx<'a> {
             let cost_fn: Option<&dyn Fn(usize) -> f64> = cfg.cost_prune.then_some(&cost);
             build_logits_at(anchor, &draft, gkey, &cfg, cost_fn)
         };
+        let tree = if tree.len() > 1 && (!t.stateful() || t.exact_tail_slack() < usize::MAX) {
+            tree.heavy_first_dfs()
+        } else {
+            tree
+        };
         st.state.last_lp = None;
         st.suffix.reset_round();
         if tree.len() <= 1 {
@@ -535,7 +540,7 @@ impl SoloDraft for DFlashCtx<'_> {
 
     fn yoco_tail(&self, target: &dyn Hooks, prompt_len: usize, need_taps: bool) -> usize {
         let tail = target.yoco_tail();
-        if tail == 0 || target.bounded_chunk_cap(0).is_some() {
+        if tail == 0 {
             return 0;
         }
         if !need_taps || self.draft_off {

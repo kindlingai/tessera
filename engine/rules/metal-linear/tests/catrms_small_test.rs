@@ -8,7 +8,6 @@ use tessera_kernels as _;
 use tessera_lower::form::BF16_FORM;
 use tessera_lower::{Compute, Device, Pins, Plan, lower};
 use tessera_metal_linear as _;
-use tessera_run_device::testing::host;
 use tessera_testkit::{Noise, max_abs_diff};
 use tessera_trace::Graph;
 
@@ -98,22 +97,9 @@ fn small_catrms_extreme() {
     // Raw dot overflow with finite normalized result.
     let g2 = cat_rms_graph(64, 64, 64, 1, 1e-6, 0);
     let p2 = small_plan(&g2, 4, &dev);
-    let av = Tensor::f32(vec![4, 64], vec![2.0f32.powi(32); 4 * 64]);
-    let bv = Tensor::f32(vec![4, 64], vec![0.0f32; 4 * 64]);
-    let wv = [Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128])];
-    let inps = [av, bv];
+    let (inps, wv) = overflow_dot(4);
     let want2 = run(&g2, &wv, 0, &inps).unwrap();
-    let got2 = run_floats(p2, &settings, &wv, &inps);
-    for (&gv, &wv) in got2
-        .floats()
-        .unwrap()
-        .iter()
-        .zip(want2[0].floats().unwrap())
-    {
-        assert!(gv.is_finite(), "small cat_rms overflowed");
-        let rel = (gv - wv).abs() / wv.abs().max(1.0);
-        assert!(rel < 1e-2, "got={gv} want={wv} rel={rel}");
-    }
+    assert_rel(&run_floats(p2, &settings, &wv, &inps), &want2[0]);
     // Sparse subnormal-square row: non-zero and zero weights.
     let g3 = cat_rms_graph(256, 64, 64, 1, 0.0, 0);
     let p3 = small_plan(&g3, 4, &dev);
@@ -167,10 +153,7 @@ fn small_catrms_extreme() {
 
 #[test]
 fn small_catrms_bounds() {
-    let dev = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16);
+    let dev = bf16_on(m4_pro(true));
     for (m_rows, n_cols) in [(17u64, 64u64), (4, 192)] {
         let g = cat_rms_graph(128, 128, n_cols, 1, 1e-6, 0);
         let plan = lower(&g, 0, &[(Rows, m_rows)], &dev).unwrap();

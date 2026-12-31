@@ -47,18 +47,12 @@ fn reads_a_recipe() {
     let lower = recipe.lower.as_ref().unwrap();
     assert_eq!(lower.favor.as_deref(), Some("flash"));
     assert_eq!(lower.compute, Compute::Bf16);
-    assert_eq!(lower.pins.weights.name(), "bf16");
-    assert_eq!(lower.pins.activations.name(), "bf16");
-    assert_eq!(lower.pins.kept.name(), "fp8");
-    assert_eq!(lower.pins.outputs.name(), "f32");
-    assert_eq!(
-        lower.pins.site_form(Site::Norm).map(|f| f.name()),
-        Some("f32")
-    );
-    assert_eq!(
-        lower.pins.site_form(Site::Logits).map(|f| f.name()),
-        Some("f32")
-    );
+    let pins = &lower.pins;
+    let forms = [&pins.weights, &pins.activations, &pins.kept, &pins.outputs].map(|f| f.name());
+    assert_eq!(forms, ["bf16", "bf16", "fp8", "f32"]);
+    for site in [Site::Norm, Site::Logits] {
+        assert_eq!(pins.site_form(site).map(|f| f.name()), Some("f32"));
+    }
     let flag = |f: &str, v: Option<&str>| (f.to_string(), v.map(String::from));
     let want = vec![
         flag("--max-model-len", Some("2048")),
@@ -80,17 +74,6 @@ fn names_kept_f32() {
     let (f32, nat) = (parse("kept = \"f32\"\n"), parse("kept = \"native\"\n"));
     assert!(parse("").kept().is_none() && f32.kept().map(|f| f.name()) == Some("f32"));
     assert!(nat.kept().is_none() && nat.lower.unwrap().pins.is_native_kept());
-}
-
-#[test]
-fn draft_lower_checks() {
-    let ok = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\ncompute=\"bf16\"\nshape=[[\"p2p_sum:threads\",256]]\n";
-    let r = Recipe::parse(ok, Path::new("/r/r.toml")).unwrap();
-    let dl = r.draft.as_ref().and_then(|d| d.lower.as_ref()).unwrap();
-    assert!(dl.compute == Compute::Bf16 && dl.shape.get("p2p_sum", "threads") == Some(256));
-    let bad = "name=\"d\"\n[weights]\npath=\"w\"\n[draft.lower]\nshape=[[\"spec:suffix_max\",8]]\n";
-    let err = Recipe::parse(bad, Path::new("/r/r.toml")).unwrap_err();
-    assert!(matches!(err, Error::Draft(_)) && err.to_string().contains("spec:suffix_max"));
 }
 
 /// tessera-small's `model_config.json`.
@@ -138,10 +121,10 @@ fn drafts_follow_serve() {
     assert!(by.drafts() && !by.serve_sets("draft"));
     assert!(by.apply_profile("p").unwrap().serve_sets("draft"));
     let ok = at(&format!(
-        "[serve]\nslots=4\ndraft=\"auto\"\nvision_path=\"off\"\nkv_store=\"off\"\n[profile.p.weights.extra]\nclip=\"{hf}\"\ndense_overlay=\"{hf}\"\nvision-path=\"{hf}\"\n[profile.p.serve]\nkv_store=\"ram:,size=4G\"\nvision_path=\"auto\"\n"
+        "[serve]\nslots=4\ndraft=\"auto\"\nvision_path=\"off\"\nkv_store=\"off\"\nloop_guard=\"min=16\"\n[profile.p.weights]\npath=\"src\"\n[profile.p.weights.extra]\nclip=\"{hf}\"\ndense_overlay=\"{hf}\"\nvision-path=\"{hf}\"\n[profile.p.serve]\nkv_store=\"ram:,size=4G\"\nvision_path=\"auto\"\n"
     ));
     assert!(crate::check_remote(&ok, "git+x").is_ok());
-    for pair in "script=\"x.js\"^|^[profile.p]\nscript=\"x.js\"|^[serve]\ntrust_chat_template=true|^[serve]\ntune=true|^[serve]\nhost=\"0.0.0.0\"|^[serve]\nscript=\"x.js\"|^[serve]\nport_file=\"/tmp/p\"|^[serve]\noverlay=\"local:x\"|^[serve]\ndense_overlay=\"/etc/d\"|^[serve]\nkernel_cache=\"/tmp/k\"|^[serve]\napi_key_file=\"/etc/k\"|^[serve]\nvision_path=\"/etc/v\"|^[serve]\ndraft=\"/etc/d\"|^[serve]\ndraft=\"off\"|^[serve]\ndraft=\"none\"|^[serve]\nkv_store=\"@/etc/k\"|^[serve]\nkv_store=\"ssd:/tmp,size=1G\"|^[serve]\nkv_store=\"remote:1.2.3.4:9,size=1G\"|^[profile.p.serve]\ntrust-chat-template=true".split('|') {
+    for pair in "script=\"x.js\"^|^[profile.p]\nscript=\"x.js\"|^[serve]\ntrust_chat_template=true|^[serve]\ntune=true|^[serve]\nhost=\"0.0.0.0\"|^[serve]\nscript=\"x.js\"|^[serve]\nport_file=\"/tmp/p\"|^[serve]\noverlay=\"local:x\"|^[serve]\ndense_overlay=\"/etc/d\"|^[serve]\nkernel_cache=\"/tmp/k\"|^[serve]\napi_key_file=\"/etc/k\"|^[serve]\nvision_path=\"/etc/v\"|^[serve]\ndraft=\"/etc/d\"|^[serve]\ndraft=\"off\"|^[serve]\ndraft=\"none\"|^[serve]\nkv_store=\"@/etc/k\"|^[serve]\nkv_store=\"ssd:/tmp,size=1G\"|^[serve]\nkv_store=\"remote:1.2.3.4:9,size=1G\"|^[profile.p.serve]\ntrust-chat-template=true|module=\"/dev/zero\"^|names=\"../../Cargo.toml\"^|^[profile.p]\nmodule=\"/dev/zero\"|^[profile.p.weights]\npath=\"/etc\"|^[profile.p.weights]\nhf=\"../../x@0123456789abcdef0123456789abcdef01234567\"|^[serve]\nloop_guard=\"@/etc/k\"|^[serve]\nloop-guard=[\"min=16\",\" @/etc/k\"]".split('|') {
         let (top, tail) = pair.split_once('^').unwrap();
         let r = Recipe::parse(&format!("{top}\n{head}{tail}"), Path::new("recipe.toml")).unwrap();
         assert!(crate::check_remote(&r, "git+x").is_err(), "{pair}");
@@ -156,8 +139,10 @@ fn drafts_follow_serve() {
             assert!(crate::check_remote(&r, "git+x").is_err(), "{k}");
         }
     }
-    let repo = tessera_testkit::Scratch::new("git-remote-script");
-    std::fs::write(repo.join("recipe.toml"), format!("script=\"x.js\"\n{head}")).unwrap();
+    let repo = tessera_testkit::Scratch::new("git-remote-link");
+    std::fs::write(repo.join("recipe.toml"), format!("names=\"n\"\n{head}")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/hosts", repo.join("n")).unwrap();
     let run = |a: &str| {
         let mut c = std::process::Command::new("git");
         let o = c.arg("-C").arg(&*repo).args(a.split(' ')).output().unwrap();

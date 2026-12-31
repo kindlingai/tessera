@@ -17,7 +17,7 @@ use tessera_chat::{
     ResponseParser, ToolCall,
 };
 use tessera_engine::Cancel;
-use tessera_tasks::api::{Finish, Params, Refused, Step, ToolChoice, ToolSpec};
+use tessera_tasks::api::{Finish, Format, Params, Refused, Step, ToolChoice, ToolSpec};
 use tessera_tasks::vision::decode_uri;
 
 /// Anthropic error payload with HTTP status.
@@ -203,6 +203,13 @@ enum Think {
 struct OutputConfig {
     #[serde(default, deserialize_with = "wire::effort")]
     effort: Option<String>,
+    format: Option<OutputFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OutputFormat {
+    JsonSchema { schema: Value },
 }
 
 #[derive(Deserialize)]
@@ -215,6 +222,7 @@ struct Input {
     tool_choice: Option<Choice>,
     thinking: Option<Think>,
     output_config: Option<OutputConfig>,
+    output_format: Option<OutputFormat>,
     temperature: Option<f32>,
     think_temperature: Option<f32>,
     top_p: Option<f32>,
@@ -485,6 +493,7 @@ struct Started {
     content: bool,
     tool_choice: ToolChoice,
     allowed_tools: Vec<String>,
+    single: bool,
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
     cancel: Cancel,
@@ -524,10 +533,18 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
     let parser = chat.response().cloned();
     let tool_set = tool_schemas(input.tools.take(), input.tool_choice.as_ref())?;
     let (tools, allowed_tools, tool_choice) = (tool_set.schemas, tool_set.names, tool_set.choice);
+    let format = input.output_config.as_mut().and_then(|c| c.format.take());
+    let format = format.or(input.output_format.take());
+    let guided = format.is_some();
+    if guided && tool_choice != ToolChoice::Auto {
+        return Err(Fail::bad(
+            "`tool_choice` cannot force a tool call with `output_config.format`",
+        ));
+    }
     if !tools.is_empty() && parser.as_ref().is_none_or(|p| !p.supports_tools()) {
         return Err(Fail::bad("model does not support tool calling"));
     }
-    let parser = parser.map(|p| p.with_tools(&tools));
+    let mut parser = parser.map(|p| p.with_tools(&tools));
     let (think, enabled_budget) = match input.thinking {
         Some(Think::Enabled { budget_tokens }) => (Some(true), budget_tokens),
         Some(Think::Adaptive) => (Some(true), None),
@@ -542,6 +559,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
     let mk_on = input.mongrel_kv.is_some();
     let (mut think, mut effort) =
         crate::mongrel::msg_effort(model, mk_on, think, asked_effort, asked).map_err(Fail::bad)?;
+    crate::unframe_guided(guided, &mut parser, &mut think, &mut effort);
     // Below 4 tokens there is no room to close thinking.
     let budget = asked.or(model.default_thinking_budget);
     let tight = budget.is_none_or(|n| n as usize >= input.max_tokens - 1);
@@ -583,14 +601,19 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         if tool_choice != ToolChoice::Auto {
             return Err(Fail::bad("a forced tool_choice cannot continue a prefill"));
         }
+        if guided {
+            return Err(Fail::bad(
+                "`output_config.format` cannot continue a prefill",
+            ));
+        }
         continue_final(&mut rendered, text)?;
     }
     let off = (
         prefill.is_none() && think == Some(false) && tool_choice == ToolChoice::Auto,
-        !tools.is_empty(),
+        !tools.is_empty() && !guided,
     );
     let mut thinking_budget =
-        crate::skip_thinking(model, off, &mut rendered, asked).filter(|_| !mk_on);
+        crate::skip_thinking(model, off, &mut rendered, asked).filter(|_| !guided && !mk_on);
     let (thinking, content, forced_prefix, guide_choice) =
         force_prefix(model, parser.as_ref(), &mut rendered, &tool_choice)
             .map_err(|e| Fail::bad(e.message))?;
@@ -638,6 +661,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
     let params = Params {
         max_tokens: input.max_tokens,
         stop: input.stop_sequences,
+        format: format.map(|OutputFormat::JsonSchema { schema }| Format::Schema(schema)),
         raw: parser.is_some(),
         sampling,
         starts_thinking: thinking,
@@ -675,6 +699,7 @@ fn start(model: &Model, request: &Request, cancel: Cancel) -> Result<Started, Fa
         content,
         tool_choice,
         allowed_tools,
+        single: input.tool_choice.as_ref().is_some_and(|c| !c.parallel()),
         forced_prefix,
         steps,
         cancel,
@@ -770,7 +795,7 @@ impl Started {
                 content.push(json!({"type": "text", "text": parsed.content}));
             }
             called = !calls.is_empty();
-            for tc in &calls {
+            for tc in calls.iter().take(if self.single { 1 } else { calls.len() }) {
                 content.push(tool_block(tc));
             }
         } else {
@@ -826,7 +851,7 @@ impl Started {
             })
             .flatten();
         let mut events = Vec::new();
-        let mut blocks = Blocks::default();
+        let mut blocks = Blocks::new(self.single);
         let mut raw = String::new();
         let mut spec = None;
         while let Some(step) = recv_step(&self.steps, || self.cancel.is_set()) {

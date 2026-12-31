@@ -2,7 +2,7 @@
 
 use crate::device::Device;
 use crate::launch::Launch;
-pub use tessera_engine_settings::Backend;
+pub use tessera_platform::backend::Backend;
 use tessera_platform::pressure::{Pressure, Snapshot, Unshared};
 
 /// Work generic over one backend's context type.
@@ -100,7 +100,7 @@ fn present(backend: Backend) -> bool {
         Backend::Rocm => any(&["/dev/kfd"]),
         // Common Intel display devices must not stop a CPU run.
         Backend::Intel => false,
-        Backend::Ax8860 => any(&["/opt/lib/libax_engine.so"]),
+        Backend::Ax8860 => any(&["/opt/lib/libax_interpreter.so"]),
     }
 }
 

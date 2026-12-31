@@ -2,8 +2,8 @@
 
 use crate::testing::device;
 use crate::tiny_test::{
-    CountTransport, MockSum, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx, make_plan,
-    open_runner, open_runner_with, rank_on, resident, settings, step_of,
+    CountTransport, MockSum, NoopGrid, SumLog, TinyDevice, graphed, held, kept_info, lock_ctx,
+    make_plan, open_runner, open_runner_with, rank_on, resident, settings, step_of,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -11,16 +11,15 @@ use std::sync::{Arc, Mutex};
 use tessera_engine_settings::ByBackend;
 use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{self, Context};
-use tessera_kv::Move;
 use tessera_lower::ir::Body;
 use tessera_lower::{
     Arg, COMMIT, Extent, KeptInfo, Kernel, KernelRef, Launch as Call, Needs, Plan, Resident, Shape,
     Slot, Source, Step,
 };
+use tessera_mem::Move;
 use tessera_run::testing::all_reduce;
-use tessera_run::{
-    Backed, Error as RunError, Grid, HostPool, Item, KeptDesc, Layout, Outcome, Profile, Rank, Run,
-};
+use tessera_run::{Backed, Error as RunError, HostPool, Outcome, Profile, Run};
+use tessera_run_rank::Rank;
 #[derive(Debug, Default)]
 pub(crate) struct FixedKernel {
     pub(crate) name: &'static str,
@@ -81,30 +80,6 @@ impl Kernel for FixedKernel {
     }
     fn resident(&self) -> Option<Resident> {
         self.resident.clone()
-    }
-}
-type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
-#[derive(Default)]
-struct NoopGrid {
-    launches: Arc<Mutex<usize>>,
-    replaced: ReplacedLog,
-}
-impl Grid for NoopGrid {
-    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
-        Ok(())
-    }
-    fn launch(
-        &mut self,
-        _: &KernelRef,
-        _: &[Item],
-        _: &[KeptDesc],
-        _: &[u32],
-    ) -> Result<(), RunError> {
-        *self.launches.lock().unwrap() += 1;
-        Ok(())
-    }
-    fn replace(&mut self, entry: &str, source: Option<String>) {
-        self.replaced.lock().unwrap().push((entry.into(), source));
     }
 }
 fn take_events(ctx: &TinyDevice) -> Vec<String> {
@@ -711,7 +686,7 @@ fn pager_runner_coherence() {
             hits(ctx, h, &[0, 1000]);
             hits(ctx, h + 32, &[0, 1000]);
             ctx.state().lanes = true;
-            ctx.set_lane(3);
+            ctx.lanes().unwrap().select(3);
         }
         ctx.state().events.clear();
         fail(ctx, qf, 2);
@@ -723,7 +698,7 @@ fn pager_runner_coherence() {
         } else {
             assert!(ctx.active_lane() == 3 && e.last().unwrap() == "lane:3");
             assert!(pos(&e, "queue_upload:").len() == 2);
-            ctx.set_lane(0);
+            ctx.lanes().unwrap().select(0);
         }
         fail(ctx, qf, 0);
         r.pager.as_mut().unwrap().maintain(ctx, 0).unwrap();

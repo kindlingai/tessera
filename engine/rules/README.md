@@ -4,6 +4,7 @@
 <table>
 <tr><th>Folder</th><th>Crate</th><th>Description</th></tr>
 <tr><td><a href="attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td><a href="ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td><a href="cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td><a href="composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td><a href="cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
@@ -35,7 +36,7 @@
 <tr><td><a href="cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td><a href="cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td><a href="cuda-trellis-relu2">cuda-trellis-relu2/</a></td><td>tessera-cuda-trellis-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis</td></tr>
-<tr><td><a href="device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
+<tr><td><a href="device">device/</a></td><td>tessera-device</td><td>Device headers and import scanner for recipe kernels</td></tr>
 <tr><td><a href="device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td><a href="device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense and GEMV matmul rules</td></tr>
 <tr><td><a href="fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
@@ -50,13 +51,16 @@
 <tr><td><a href="metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-attention-tx">metal-attention-tx/</a></td><td>tessera-metal-attention-tx</td><td>Metal 4 tensor-op kernels for attention and group indexing</td></tr>
 <tr><td><a href="metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
+<tr><td><a href="metal-ds41">metal-ds41/</a></td><td>tessera-metal-ds41</td><td>Metal rules for DeepSeek-V4.1 attention, sparse indexing and routing</td></tr>
 <tr><td><a href="metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
+<tr><td><a href="metal-linear-tx">metal-linear-tx/</a></td><td>tessera-metal-linear-tx</td><td>Metal 4 tensor-op stacked and linear lowering rules</td></tr>
 <tr><td><a href="metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td><a href="metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
 <tr><td><a href="p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
+<tr><td><a href="resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td><a href="rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>
 <tr><td><a href="rocm-kernels">rocm-kernels/</a></td><td>tessera-rocm-kernels</td><td>ROCm kernel files and their lowering rules</td></tr>
 <tr><td><a href="rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>

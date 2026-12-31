@@ -3,16 +3,18 @@
 use crate::testing::host;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_comm::{Error as CommError, Transport};
 use tessera_engine_settings::{Backend, Memory, Settings};
-use tessera_gpukit::device::{Caches, Device, KernelStats, OVERLAP_LANE, cached_context};
+use tessera_gpukit::device::{Caches, Device, KernelStats, Lanes, OVERLAP_LANE, cached_context};
 use tessera_gpukit::launch::{Bound, KernelArgs, Launch};
 use tessera_gpukit::{Error as GpuError, Limits, Platform};
 use tessera_lower::{KernelRef, Launching, Plan, Resident, Slot, Step};
 use tessera_mem::DType;
+use tessera_run::grid::{Grid, Item, KeptDesc, Layout};
 pub use tessera_run::testing::{kept_info, loaded};
-use tessera_run::{Error as RunError, Rank, Run, Sum, marks};
+use tessera_run::{Error as RunError, Run, Sum, marks};
 
 #[derive(Clone, Copy)]
 struct HandOp(u64, u64, u64, usize, bool);
@@ -276,12 +278,6 @@ impl TinyDevice {
         }
         Ok(None)
     }
-    fn lane_ev(&self, msg: String) {
-        let mut s = self.state();
-        if s.lanes {
-            s.events.push(msg);
-        }
-    }
 }
 impl Launch for TinyDevice {
     type Kernel = TinyKernel;
@@ -355,6 +351,17 @@ macro_rules! tiny_dev {
         $(fn $mfn(&$sthis, $($ma: $mat),*) -> $mret { let mut $ss = $sthis.state(); $($me)* })*
     };
 }
+impl Lanes for TinyDevice {
+    tiny_dev! {
+        assoc {}
+        get(self, s) { active() -> u8 { s.lane }; }
+        set(self, s) {
+            select(l: u8) -> () { s.lane = l; s.events.push(format!("lane:{l}")); };
+            record(l: u8, sl: usize) -> Result<(), GpuError> { s.events.push(format!("record:{l}:{sl}")); Ok(()) };
+            wait(l: u8, sl: usize) -> Result<(), GpuError> { s.events.push(format!("wait:{l}:{sl}")); Ok(()) };
+        }
+    }
+}
 impl Device for TinyDevice {
     type Kernel = TinyKernel;
     type Graph = TinyGraph;
@@ -414,30 +421,6 @@ impl Device for TinyDevice {
         s.captures += 1;
         Ok(TinyGraph(self.0.clone(), ops))
     }
-    fn alloc(&self, size: usize) -> Result<u64, GpuError> {
-        let mut s = self.state();
-        assert!(!s.grid_running, "alloc while grid ran");
-        if std::mem::take(&mut s.fail_alloc) {
-            return Err(GpuError::Cuda("out of memory".into()));
-        }
-        let ptr = s.next_ptr;
-        s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096;
-        s.mem.insert(ptr, vec![0u8; size.max(1)]);
-        s.allocs += 1;
-        s.events.push(format!("alloc:{ptr:#x}"));
-        Ok(ptr)
-    }
-    fn pin(&self, size: usize) -> Result<(u64, u64), GpuError> {
-        let mut buf = vec![0u8; size.max(1)];
-        let ptr = buf.as_mut_ptr() as u64;
-        let mut s = self.state();
-        assert!(!s.grid_running, "pin while grid ran");
-        s.mem.insert(ptr, buf);
-        s.pinned.insert(ptr);
-        s.pins += 1;
-        s.peak_pins = s.peak_pins.max(s.pinned.len());
-        Ok((ptr, ptr))
-    }
     fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), GpuError> {
         let mut s = self.state();
         assert!(!s.gated, "upload while gated");
@@ -453,27 +436,6 @@ impl Device for TinyDevice {
         span_mut(&mut s.mem, ptr, bytes.len()).copy_from_slice(bytes);
         Ok(())
     }
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> {
-        let mut s = self.state();
-        assert!(!s.gated, "download while gated");
-        s.downloads += 1;
-        if s.use_stamps {
-            s.clock_us += 50.0;
-        }
-        bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len()));
-        Ok(())
-    }
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), GpuError> {
-        if size == 0 || dst == src {
-            return Ok(());
-        }
-        let mut s = self.state();
-        s.d2d_copies += 1;
-        s.track(dst, size);
-        let data = span_ref(&s.mem, src, size).to_vec();
-        span_mut(&mut s.mem, dst, size).copy_from_slice(&data);
-        Ok(())
-    }
     tiny_dev! {
         assoc {
             caches() -> &'static Caches<Self> { static CACHE: Caches<TinyDevice> = Caches::new(); &CACHE };
@@ -487,8 +449,7 @@ impl Device for TinyDevice {
             can_rebind_graph(_g: &TinyGraph, _s: &[(u64, u64)]) -> bool { s.rebind_graphs };
             unified() -> bool { s.unified };
             graphs() -> bool { !s.lanes };
-            has_lanes() -> bool { s.lanes };
-            active_lane() -> u8 { s.lane };
+            lanes() -> Option<&dyn Lanes> { s.lanes.then_some(self) };
             finished_ticket() -> u64 { s.finished };
             finished_work_ticket() -> u64 { s.work_finished };
             drain_failures() -> u64 { s.drain_failures };
@@ -496,8 +457,6 @@ impl Device for TinyDevice {
             register(host: *mut u8, _size: usize) -> Result<u64, GpuError> { drop(s); Ok(host as u64) };
             finish() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(true) };
             finish_work() -> Result<Option<f64>, GpuError> { drop(s); self.sync_lanes(false) };
-            record_lane(l: u8, sl: usize) -> Result<(), GpuError> { drop(s); self.lane_ev(format!("record:{l}:{sl}")); Ok(()) };
-            wait_lane(l: u8, sl: usize) -> Result<(), GpuError> { drop(s); self.lane_ev(format!("wait:{l}:{sl}")); Ok(()) };
             platform() -> Platform { drop(s); Platform::assumed(Limits::assumed()) };
             name() -> String { drop(s); "tiny".into() };
             stats(_k: &TinyKernel) -> Option<KernelStats> { let (regs, shared_bytes) = s.fixed_stats.map_or((32, 1024), |(r, sh, _)| (r, sh)); Some(KernelStats { regs, shared_bytes, local_bytes: 0, max_threads: 512 }) };
@@ -509,12 +468,15 @@ impl Device for TinyDevice {
             unpin(ptr: u64) -> () { assert!(!s.grid_running, "unpin while grid ran"); if s.pinned.remove(&ptr) { s.mem.remove(&ptr); s.unpins += 1; } };
             mapped(ptr: u64, size: usize) -> Option<std::ptr::NonNull<u8>> { let b = s.mapped.then(|| s.mem.get_mut(&ptr)).flatten()?; std::ptr::NonNull::new((size <= b.len()).then_some(b.as_mut_ptr())?) };
             zero(ptr: u64, len: usize) -> Result<(), GpuError> { assert!(!s.gated, "zero while gated"); assert!(!s.grid_running, "zero while grid ran"); if s.use_stamps { s.clock_us += 2.0; } span_mut(&mut s.mem, ptr, len).fill(0); Ok(()) };
+            download(ptr: u64, bytes: &mut [u8]) -> Result<(), GpuError> { assert!(!s.gated, "download while gated"); s.downloads += 1; if s.use_stamps { s.clock_us += 50.0; } bytes.copy_from_slice(span_ref(&s.mem, ptr, bytes.len())); Ok(()) };
+            copy_d2d(dst: u64, src: u64, size: usize) -> Result<(), GpuError> { if size == 0 || dst == src { return Ok(()); } s.d2d_copies += 1; s.track(dst, size); let data = span_ref(&s.mem, src, size).to_vec(); span_mut(&mut s.mem, dst, size).copy_from_slice(&data); Ok(()) };
+            pin(size: usize) -> Result<(u64, u64), GpuError> { assert!(!s.grid_running, "pin while grid ran"); let mut buf = vec![0u8; size.max(1)]; let ptr = buf.as_mut_ptr() as u64; s.mem.insert(ptr, buf); s.pinned.insert(ptr); s.pins += 1; s.peak_pins = s.peak_pins.max(s.pinned.len()); Ok((ptr, ptr)) };
+            alloc(size: usize) -> Result<u64, GpuError> { assert!(!s.grid_running, "alloc while grid ran"); if std::mem::take(&mut s.fail_alloc) { return Err(GpuError::Cuda("out of memory".into())); } let ptr = s.next_ptr; s.next_ptr += (size.max(4096) as u64).next_multiple_of(4096) + 4096; s.mem.insert(ptr, vec![0u8; size.max(1)]); s.allocs += 1; s.events.push(format!("alloc:{ptr:#x}")); Ok(ptr) };
             replay_chunks(g: &TinyGraph, ch: (usize, usize)) -> Result<(), GpuError> { s.last_chunks = Some(ch); drop(s); self.replay(g) };
             stamp() -> Result<bool, GpuError> { if s.use_stamps { let t = s.clock_us * 1e-6; s.stamps.push(t); } Ok(s.use_stamps) };
             stamps() -> Result<Vec<f64>, GpuError> { assert!(!s.gated, "stamps while gated"); Ok(std::mem::take(&mut s.stamps).windows(2).map(|w| w[1] - w[0]).collect()) };
             gate() -> Result<bool, GpuError> { s.gated |= s.use_stamps; Ok(s.use_stamps) };
             release() -> () { s.gated = false; };
-            set_lane(l: u8) -> () { s.lane = l; drop(s); self.lane_ev(format!("lane:{l}")); };
             note_queued() -> u64 { if s.lanes { s.queued += 1; s.queued } else { u64::MAX } };
             launch_l2(l2: (u64, usize, usize, bool)) -> () { s.next_l2 = l2; };
         }
@@ -602,11 +564,8 @@ impl MockSum {
     }
     fn hand(&self, from: u64, to: u64, len: usize, gather: bool) -> Result<(), RunError> {
         let mut a = KernelArgs::new();
-        a.device_ptr(self.job)
-            .device_ptr(from)
-            .device_ptr(to)
-            .u32(len as u32)
-            .u32(u32::from(gather));
+        a.device_ptr(self.job).device_ptr(from).device_ptr(to);
+        a.u32(len as u32).u32(u32::from(gather));
         self.ctx
             .launch(&self.hand_kernel, (1, 1, 1), (1, 1, 1), 0, &mut a)?;
         Ok(())
@@ -659,8 +618,7 @@ impl Sum for MockSum {
         Ok(())
     }
     fn timing(&mut self, on: bool) {
-        self.timed = on;
-        self.log.lock().unwrap().timed = on;
+        (self.timed, self.log.lock().unwrap().timed) = (on, on);
     }
     fn spent(&mut self) -> Result<Option<[f64; 2]>, RunError> {
         Ok(self.timed.then_some([0.001, 0.002]))
@@ -711,16 +669,15 @@ pub fn resident(threads: u32, shared: u32) -> Resident {
         lanes: vec![],
     }
 }
-pub fn rank_on(
-    p: Plan,
-    k: Option<PathBuf>,
-    g: Option<Box<dyn Sum>>,
-) -> (Rank<CountTransport>, Arc<Mutex<usize>>) {
+type Ranked = (tessera_run_rank::Rank<CountTransport>, Arc<Mutex<usize>>);
+/// A rank over `dev` with grid `g`, and its exchanges.
+pub(crate) fn rank_over(dev: crate::device::Runner<TinyDevice>, g: Option<Box<dyn Sum>>) -> Ranked {
     let ex = Arc::new(Mutex::new(0));
-    let mut rk = crate::testing::rank::<TinyDevice, _>(p, &settings(k), CountTransport(ex.clone()))
-        .unwrap()
-        .with_grid(g)
-        .unwrap();
+    let rk = tessera_run_rank::Rank::with_runner(Box::new(dev), CountTransport(ex.clone()));
+    (rk.unwrap().with_grid(g).unwrap(), ex)
+}
+pub fn rank_on(p: Plan, k: Option<PathBuf>, g: Option<Box<dyn Sum>>) -> Ranked {
+    let (mut rk, ex) = rank_over(crate::device::Runner::new(p, &settings(k)).unwrap(), g);
     rk.launching(graphed(true));
     (rk, ex)
 }
@@ -738,4 +695,44 @@ pub fn lock_ctx() -> (MutexGuard<'static, ()>, &'static TinyDevice) {
     let ctx = cached_context::<TinyDevice>().unwrap();
     ctx.reset();
     (g, ctx)
+}
+type ReplacedLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// A grid that counts opens and launches, and logs replaces.
+#[derive(Default)]
+pub(crate) struct NoopGrid {
+    pub(crate) opens: Arc<AtomicUsize>,
+    pub(crate) fail_at: Arc<AtomicUsize>,
+    pub(crate) launches: Arc<Mutex<usize>>,
+    pub(crate) replaced: ReplacedLog,
+    pub(crate) finish: Option<&'static TinyDevice>,
+}
+/// A grid that finishes `ctx` on each launch.
+pub(crate) fn finishing(ctx: &'static TinyDevice) -> Box<NoopGrid> {
+    Box::new(NoopGrid {
+        finish: Some(ctx),
+        ..NoopGrid::default()
+    })
+}
+impl Grid for NoopGrid {
+    fn open(&mut self, _: &KernelRef, _: Layout) -> Result<(), RunError> {
+        let n = self.opens.fetch_add(1, SeqCst) + 1;
+        if self.fail_at.load(SeqCst) == n {
+            return Err(RunError::Gpu(GpuError::Gpu("injected open fail")));
+        }
+        Ok(())
+    }
+    fn launch(
+        &mut self,
+        _: &KernelRef,
+        _: &[Item],
+        _: &[KeptDesc],
+        _: &[u32],
+    ) -> Result<(), RunError> {
+        *self.launches.lock().unwrap() += 1;
+        self.finish
+            .map_or(Ok(()), |d| d.finish().map(|_| ()).map_err(RunError::from))
+    }
+    fn replace(&mut self, entry: &str, source: Option<String>) {
+        self.replaced.lock().unwrap().push((entry.into(), source));
+    }
 }

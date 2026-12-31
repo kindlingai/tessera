@@ -14,11 +14,11 @@ intel = ["tessera-run/intel", "tessera-gpukit/intel"]
 
 [dependencies]
 tessera-run = { workspace = true }
+tessera-run-rank = { workspace = true }
 tessera-steps = { workspace = true }
 tessera-engine-settings = { workspace = true }
 tessera-gpukit = { workspace = true }
 tessera-graph = { workspace = true }
-tessera-kv = { workspace = true }
 tessera-lower = { workspace = true }
 tessera-registry = { workspace = true }
 tessera-mem = { workspace = true }

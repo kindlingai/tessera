@@ -3,8 +3,8 @@
 use crate::paged::bound;
 use std::collections::HashMap;
 use tessera_gpukit::device::{COPY_LANE, Device};
-use tessera_kv::Move;
 use tessera_lower::{Plan, Slot};
+use tessera_mem::{Move, pair_runs};
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_run::host_layout::host_layout;
@@ -166,7 +166,7 @@ impl<D: Device> HostKv<D> {
         plan: &Plan,
         pairs: &[(u32, u32)],
     ) -> Option<Vec<(u64, *mut u8, usize)>> {
-        let runs = tessera_kv::pair_runs(pairs);
+        let runs = pair_runs(pairs);
         let mut out = Vec::new();
         for (&(index, slot), info) in plan.kept.iter().zip(&plan.kept_info) {
             let Some(&(off, pbytes)) = self.by_index.get(&index) else {
@@ -237,13 +237,10 @@ impl<D: Device> HostKv<D> {
             }
             Move::Depart => {
                 self.busy = true;
-                let lane = self.ctx.active_lane();
-                self.ctx.set_lane(COPY_LANE);
-                let queued = raw
-                    .iter()
-                    .try_for_each(|s| self.ctx.queue_download(s.0, page(s)));
-                self.ctx.set_lane(lane);
-                queued?;
+                let ctx = self.ctx;
+                let mut copies = raw.iter();
+                let queue = || copies.try_for_each(|s| ctx.queue_download(s.0, page(s)));
+                ctx.on_lane(COPY_LANE, queue)?;
             }
         }
         // Readers hold here until rank 0 wrote its batch.
@@ -264,15 +261,7 @@ pub(crate) struct KvMem<D: Device> {
     pub(crate) saved: Option<HostKv<D>>,
 }
 
-impl<D: Device> Default for KvMem<D> {
-    fn default() -> Self {
-        Self {
-            stage: None,
-            host: None,
-            saved: None,
-        }
-    }
-}
+crate::device_default!(KvMem, stage, host, saved);
 
 impl<D: Device> KvMem<D> {
     pub(crate) fn download(

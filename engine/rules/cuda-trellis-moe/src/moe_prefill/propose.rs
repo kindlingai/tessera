@@ -25,7 +25,6 @@ fn chain_mode(
     total_rows: usize,
     ex: usize,
     codes: [(u32, u32); 3],
-    clamped_post9: bool,
 ) -> (bool, bool, bool, bool) {
     let [(gk2, gbook), (uk2, ubook), _] = codes;
     let act = tree.act_dtypes.moe;
@@ -40,7 +39,6 @@ fn chain_mode(
         || (act == tessera_lower::form::ActDtype::Int8
             && total_rows >= ex.saturating_mul(tune.int8_min_rpe()));
     let int8 = fp8_cost
-        && !clamped_post9
         && int8_want
         && codes.iter().all(|&(k2, b)| {
             (b == 3 && matches!(k2, 0 | 3 | 4 | 5 | 6 | 8 | 9))
@@ -62,7 +60,7 @@ pub(crate) fn chain_is_mx8(
     codes: [(u32, u32); 3],
 ) -> bool {
     let tune = PrefillMoeTune::at(&tree.knobs, crate::plan_target(tree, rows));
-    chain_mode(tree, &tune, total_rows, ex, codes, false).3
+    chain_mode(tree, &tune, total_rows, ex, codes).3
 }
 
 /// Fuses prefill rotated trellis MoE with Mix.
@@ -74,8 +72,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
     let clamped_post9 = m.gate.post == 9;
-    let (fp8_cost, mixed, int8, mx8) =
-        chain_mode(tree, &tune, m.total_rows, ex, codes, clamped_post9);
+    let (fp8_cost, mixed, int8, mx8) = chain_mode(tree, &tune, m.total_rows, ex, codes);
     // Mixed wide FC1 spills outside INT8. Keep projections separate.
     if !int8 && (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
         return None;
@@ -194,11 +191,12 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             tune.batch_bm32_max_rpe(),
         ],
     );
-    // Per-expert sm_121 stays on bm=64 for 3-CTA dn1.
+    // Enable 2-CTA BM=128 on sm_121 across INT8 forms.
     let bm128_rpe = if int8 && !is_set("bm128_min_rpe") {
         match sm_arch(&tree.chip) {
             Some(120) => 64,
             Some(121) if m.gk2 != 0 && m.uk2 != 0 && m.dk2 != 0 && m.gk2 == m.uk2 => 32,
+            Some(121) => 64,
             _ => tune.bm128_min_rpe(),
         }
     } else {
@@ -438,13 +436,22 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
+    let split128 = sm_arch(&tree.chip) == Some(121)
+        && int8
+        && tok_prep
+        && bm == PF_WG2_BM
+        && !dual_ob
+        && tune.bm().is_none()
+        && (m.gk2 == 0 || m.uk2 == 0);
     drafts.extend([
         Draft::new(
             PfFc1 {
                 b: PfBase {
+                    bm: if split128 { PF_BM_DEFAULT } else { bm },
                     down_opts: (u8::from(tune.fast_math() != 0) << 2)
                         | (u8::from(q7x_smem) << 3)
-                        | (u8::from(fc1_tma && !fused && (!wg2 || tok_prep)) << 4),
+                        | (u8::from(fc1_tma && !fused && (!wg2 || tok_prep)) << 4)
+                        | (u8::from(split128) << 5),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),

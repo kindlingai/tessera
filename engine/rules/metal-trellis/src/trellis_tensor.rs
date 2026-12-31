@@ -1,6 +1,7 @@
 //! Picked trellis prefill on Metal 4 tensor ops (`matmul2d`).
 
 use crate::dense::{MetalTurnIn, TrellisTune};
+use crate::fast_tx::{k4_sg_entry, k4_sg_mode, k4_sg_smem, k4_sg_threads};
 use crate::trellis_metal::{
     GUESS, ScaleForm, book_slot, fixed, group_draft, grouped_accepts, grouped_load, lut_smem,
     picked_scale_args,
@@ -11,7 +12,7 @@ use tessera_linear::trellis_form::max_tiles;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::names;
 use tessera_lower::sites::Coded;
-use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step};
+use tessera_lower::{Arg, Draft, Kernel, Launch, Load, Needs, Read, Shape, Source, Step, T};
 use tessera_mem::trellis::{MUL1_F16_BOOK, Q7X_BOOK};
 
 /// Trellis sources plus the tensor-op kernels, compiled as MSL 4.0.
@@ -22,12 +23,21 @@ const SOURCE: &str = concat!(
     "\n",
     include_str!("trellis_metal_picked.metal"),
     "\n",
-    include_str!("trellis_tensor.metal")
+    include_str!("trellis_tensor.metal"),
+    "\n",
+    include_str!("trellis_fast_tx.metal")
 );
 /// Rows of one tile, as `TM_TX_ROWS` in the kernel.
 pub(crate) const ROWS: usize = 64;
 /// Group memory for dense tensor-op prefill (weights/output union only).
 pub(crate) const DENSE_SMEM: usize = 128 * 72 * 2;
+/// Group memory for double-buffered `KC=32, WS=32` tensor-op prefill.
+pub(crate) const DB32_SMEM: usize = 2 * 128 * 32 * 2;
+/// Group memory for coalesced half weight dequant.
+pub(crate) const DEQ_SMEM: usize = 4 * 16 * 72 * 2;
+/// Group memory for `tm_densetx_deq128` epilogue rotation.
+pub(crate) const DEQ_TX_SMEM: usize = 16 * 128 * 4;
+const DEQ_THREADS: usize = 128;
 /// Group memory for pipelined dense tensor-op prefill.
 const DENSE_PIPE_SMEM: usize = 128 * 40 * 2;
 
@@ -103,6 +113,17 @@ pub(crate) fn tier_bm(rows: usize, count: usize, bm32: usize, bm64: usize, bm128
     }
 }
 
+/// Whether dense dequant-once tensor-op prefill applies.
+pub(crate) fn use_tx_deq(m: usize, book: u32, bits: u32, tune: TrellisTune<'_>, a8: u32) -> bool {
+    let min_m = tune.tx_deq_min_rows();
+    a8 == 0
+        && min_m > 0
+        && m >= tune.tx_min_rows()
+        && m >= min_m
+        && book == 3
+        && matches!(bits, 6 | 8)
+}
+
 fn is_pipe_dense(book: u32, bits: u32, a8: u32) -> bool {
     a8 == 0 && dense_fixed_entry(book, bits, 0).is_some()
 }
@@ -115,13 +136,36 @@ fn is_pipe_picked(book: u32, bits: u32) -> bool {
 pub(crate) fn dense_tx_bm(
     m: usize,
     n: usize,
-    tune: TrellisTune<'_>,
-    a8: u32,
     book: u32,
     bits: u32,
+    tune: TrellisTune<'_>,
+    a8: u32,
 ) -> usize {
     if m < tune.tx_min_rows() {
         return 0;
+    }
+    let deq = use_tx_deq(m, book, bits, tune, a8);
+    if deq {
+        return 128;
+    }
+    let sg = k4_sg_mode(m, book, bits, tune, a8, deq);
+    if sg != 0 {
+        let sub_bm = (2..=4).contains(&sg);
+        return if m <= 8 {
+            8
+        } else if m <= 16 {
+            16
+        } else if sub_bm && m <= 24 {
+            24
+        } else if m <= 32 {
+            32
+        } else if sub_bm && m <= 40 {
+            40
+        } else if m <= 48 || (m > ROWS && m.div_ceil(48) == m.div_ceil(ROWS)) {
+            48
+        } else {
+            ROWS
+        };
     }
     if a8 == 2 {
         return tessera_metal_trellis_a8::tile_rows(a8);
@@ -129,8 +173,9 @@ pub(crate) fn dense_tx_bm(
     let (nb, goal) = (n / BLOCK, tune.tx_tile_goal());
     let has_128 = dense_fixed_entry(book, bits, 3).is_some();
     let can_128 = a8 == 1
-        || (book == MUL1_F16_BOOK && bits == 12 && a8 == 0)
-        || (has_128 && a8 == 0 && nb * m.div_ceil(128) >= goal);
+        || (!dense_fast_active(book, bits, a8, tune.tx_mode())
+            && ((book == MUL1_F16_BOOK && bits == 12)
+                || (has_128 && nb * m.div_ceil(128) >= goal)));
     if can_128 && tune.tx_bm128() > 0 && m >= tune.tx_bm128() {
         128
     } else if m <= 16 || (m <= ROWS && nb * m.div_ceil(32) < goal) {
@@ -175,11 +220,68 @@ fn dense_fixed_entry(book: u32, bits: u32, row: usize) -> Option<&'static str> {
         .map(|s| s.2[row])
 }
 
-pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
+/// Group memory for dense KC=32 sub-16KB tensor-op prefill.
+pub(crate) const DENSE_FAST_SMEM: usize = 128 * 40 * 2;
+
+pub(crate) fn dense_fast_active(book: u32, bits: u32, a8: u32, tx_mode: usize) -> bool {
+    a8 == 0 && (1..=6).contains(&tx_mode) && book == MUL1_F16_BOOK && bits == 12
+}
+
+pub(crate) fn dense_tx_threads(book: u32, bits: u32, a8: u32, tx_mode: usize, k4_sg: u8) -> usize {
+    if k4_sg >= 2 && book == 3 && bits == 8 {
+        k4_sg_threads(k4_sg)
+    } else if dense_fast_active(book, bits, a8, tx_mode) && matches!(tx_mode, 1 | 4 | 5) {
+        128
+    } else {
+        TX_THREADS
+    }
+}
+
+pub(crate) fn dense_source(
+    book: u32,
+    bits: u32,
+    bm: usize,
+    a8: u32,
+    deq: bool,
+    k4_sg: u8,
+    tx_mode: usize,
+) -> Source {
     const SET: [[&str; 6]; 3] = [
         names!(["tm_densetx16_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
         names!(["tm_densetx32_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
         names!(["tm_densetx_"] "mcg" "mul1" "pmcgx" "pmul1xf16" "pmul1x" "mul1f16"),
+    ];
+    const FAST_K6: [[&str; 3]; 6] = [
+        [
+            "tm_densetx16_m1_mul1f16_k6",
+            "tm_densetx32_m1_mul1f16_k6",
+            "tm_densetx_m1_mul1f16_k6",
+        ],
+        [
+            "tm_densetx16_m2_mul1f16_k6",
+            "tm_densetx32_m2_mul1f16_k6",
+            "tm_densetx_m2_mul1f16_k6",
+        ],
+        [
+            "tm_densetx16_m3_mul1f16_k6",
+            "tm_densetx32_m3_mul1f16_k6",
+            "tm_densetx_m3_mul1f16_k6",
+        ],
+        [
+            "tm_densetx16_m4_mul1f16_k6",
+            "tm_densetx32_m4_mul1f16_k6",
+            "tm_densetx_m4_mul1f16_k6",
+        ],
+        [
+            "tm_densetx16_m5_mul1f16_k6",
+            "tm_densetx32_m5_mul1f16_k6",
+            "tm_densetx_m5_mul1f16_k6",
+        ],
+        [
+            "tm_densetx16_m6_mul1f16_k6",
+            "tm_densetx32_m6_mul1f16_k6",
+            "tm_densetx_m6_mul1f16_k6",
+        ],
     ];
     if a8 != 0 {
         return Source::metal(
@@ -187,12 +289,21 @@ pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
             tessera_metal_trellis_a8::dense_entry(bm, book, bits, a8),
         );
     }
+    if deq {
+        return source("tm_densetx_deq128");
+    }
+    if k4_sg != 0 && book == 3 && bits == 8 {
+        return source(k4_sg_entry(k4_sg, bm, false));
+    }
     let row = match bm {
         16 => 0,
         32 => 1,
         128 => 3,
         _ => 2,
     };
+    if dense_fast_active(book, bits, a8, tx_mode) {
+        return source(FAST_K6[tx_mode - 1][row.min(2)]);
+    }
     if let Some(entry) = dense_fixed_entry(book, bits, row) {
         return source(entry);
     }
@@ -202,7 +313,7 @@ pub(crate) fn dense_source(book: u32, bits: u32, bm: usize, a8: u32) -> Source {
     source(entry)
 }
 
-fn source(entry: &'static str) -> Source {
+pub(crate) fn source(entry: &'static str) -> Source {
     Source::metal(SOURCE, entry)
 }
 
@@ -274,10 +385,86 @@ fn turn_launches(t: &PickTurn, step: &Step) -> Vec<Launch> {
     vec![Launch { args, shape }]
 }
 
+/// Coalesced pmul1xf16 trellis weight dequantizer to row-major half.
+#[derive(Clone, Copy, Debug, Kernel)]
+#[launch(
+    name = self.form.suffixed("trellis_dequant_f16"),
+    sizes = [self.n, self.k],
+    work = self.n * self.k,
+    guess = GUESS,
+    accepts = form.name() == self.form.name(),
+    emits = tessera_linear::f32_only,
+    needs = Needs {
+        tensor_ops: true,
+        ..Needs::metal(DEQ_THREADS, DEQ_SMEM)
+    },
+    order = Order::PerConfig,
+    source = source("tm_dequant_f16"),
+    launches = deq_launches,
+    load = deq_load,
+    load_key = tessera_lower::load_key((self.n, self.k, self.bits, self.form.name())),
+)]
+struct TrellisDequant {
+    n: usize,
+    k: usize,
+    bits: u32,
+    form: &'static dyn Stored,
+}
+
+fn deq_load(d: &TrellisDequant, _: usize) -> Option<Load> {
+    let groups = (d.n / 64) * (d.k / BLOCK);
+    let mut load = Load {
+        threads: groups * DEQ_THREADS,
+        group: DEQ_THREADS,
+        trips: 2.0,
+        reads: vec![d.form.bytes(d.n * d.k) as f64],
+        written: (2 * d.n * d.k) as f64,
+        flight: 512.0,
+        ..Load::default()
+    };
+    load.trip.shared = (16 * 64 / 2 / DEQ_THREADS) as f64;
+    Some(load)
+}
+
+fn deq_launches(d: &TrellisDequant, step: &Step) -> Vec<Launch> {
+    let shape = Shape::grid((d.n / 64, d.k / BLOCK), DEQ_THREADS);
+    let args = vec![
+        step.read(0),
+        step.out(),
+        Arg::count(d.n),
+        Arg::count(d.k),
+        Arg::value(&d.bits),
+    ];
+    vec![Launch { args, shape }]
+}
+
+/// Dequantizes packed pmul1xf16 trellis weights to row-major half.
+pub(crate) fn deq_draft(n: usize, k: usize, bits: u32, form: &'static dyn Stored, w: T) -> Draft {
+    Draft::new(TrellisDequant { n, k, bits, form }, [w], (n * k) / 2)
+}
+
 /// Tensor-op matmul group memory.
-pub(crate) fn tx_smem(book: u32, bits: u32, bm: usize, a8: u32) -> usize {
+pub(crate) fn tx_smem(
+    book: u32,
+    bits: u32,
+    a8: u32,
+    bm: usize,
+    deq: bool,
+    k4_sg: u8,
+    tx_mode: usize,
+) -> usize {
     if a8 != 0 {
         tessera_metal_trellis_a8::dense_smem(bm, a8)
+    } else if deq {
+        DEQ_TX_SMEM
+    } else if k4_sg != 0 && book == 3 && bits == 8 {
+        k4_sg_smem(k4_sg, bm)
+    } else if dense_fast_active(book, bits, a8, tx_mode) {
+        match tx_mode {
+            5 => 2 * 128 * 32 * 2,
+            6 => 2 * 128 * 24 * 2,
+            _ => DENSE_FAST_SMEM,
+        }
     } else if is_pipe_dense(book, bits, a8) {
         DENSE_PIPE_SMEM
     } else {
@@ -288,7 +475,7 @@ pub(crate) fn tx_smem(book: u32, bits: u32, bm: usize, a8: u32) -> usize {
 /// Tensor-op matmul input bytes for tiles of `bm` rows.
 pub(crate) fn tx_in_bytes(m: usize, k: usize, bm: usize, a8: u32) -> usize {
     if a8 != 0 {
-        4 * tessera_metal_trellis_a8::prep_words(m, k, a8)
+        4 * tessera_metal_trellis_a8::prep_words(m, k, a8, bm)
     } else {
         2 * m.next_multiple_of(bm) * k
     }
@@ -299,14 +486,16 @@ pub(crate) fn tx_rows(turn_in: MetalTurnIn, reads: Vec<Read>, a8: u32) -> Draft 
     use tessera_metal_trellis_a8::{A8Prep, prep_words};
     let [m, k] = turn_in.shape;
     if a8 != 0 {
+        let pad = turn_in.pad;
         let text = a8_text();
         let prep = A8Prep {
             m,
             k,
+            pad,
             mode: a8,
             text,
         };
-        return Draft::new(prep, reads, prep_words(m, k, a8)).choice(1);
+        return Draft::new(prep, reads, prep_words(m, k, a8, pad)).choice(1);
     }
     let padded = m.next_multiple_of(turn_in.pad);
     Draft::new(turn_in, reads, (padded * k) / 2).choice(1)
@@ -450,6 +639,7 @@ pub(crate) fn tensor_way(
             su_form: scales[0].name(),
             su_bytes_per_elem: if scales[0] == ScaleForm::F16 { 2 } else { 4 },
             mode: a8,
+            indirect_offset: None,
             text: a8_text(),
         };
         let words = tessera_metal_trellis_a8::pick_prep_words(tiles, bm, site.k, a8);

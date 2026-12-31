@@ -590,6 +590,29 @@ pub(crate) fn warm_rows(slots: usize, extra_rows: Option<usize>) -> Vec<usize> {
     warm_rows_with(slots, extra_rows, tessera_engine::row_bucket)
 }
 
+/// Multi-slot verify ceiling for wide blocks and suffix bursts.
+pub(crate) fn spec_warm_ceiling(
+    slots: usize,
+    (draft_k, wide_block): (usize, usize),
+    (suf, verify): (usize, usize),
+) -> (usize, usize) {
+    let k = draft_k.max(wide_block.saturating_sub(1));
+    let eff = if slots > 1 && suf > 0 {
+        k.max(suf.min(31))
+    } else {
+        k
+    };
+    let max_hi = if slots > 64 { 1024 } else { 512 };
+    let hi = if slots > 1 {
+        verify
+            .max(slots.saturating_mul(eff.saturating_add(1)))
+            .clamp(256, max_hi)
+    } else {
+        256
+    };
+    (eff, hi)
+}
+
 pub(super) fn warm_rows_with(
     slots: usize,
     extra: Option<usize>,
@@ -710,10 +733,14 @@ pub(super) fn headed_draft_recipe(
 /// Applies shortlist knob overrides for drafters.
 pub(super) fn apply_draft_overrides(o: &Options, config: &mut tessera_bundle::Overrides) {
     let dk = |name| {
-        o.draft_shapes
-            .get("dspark_shortlist", name)
-            .or_else(|| o.draft_lower.as_ref()?.shape.get("dspark_shortlist", name))
-            .or_else(|| o.knobs().get("dspark_shortlist", name))
+        ["metal_dspark_shortlist", "dspark_shortlist"]
+            .into_iter()
+            .find_map(|k| {
+                o.draft_shapes
+                    .get(k, name)
+                    .or_else(|| o.draft_lower.as_ref()?.shape.get(k, name))
+                    .or_else(|| o.knobs().get(k, name))
+            })
     };
     if let Some(w) = dk("width") {
         config.set("config.json", "dspark_markov_shortlist", (w as u64).into());

@@ -1,6 +1,6 @@
 //! Replays a plan on any GPU over the device traits.
 
-use crate::lanes::{LaneEvents, LaneSync};
+use crate::lanes::{LaneEvents, LaneSync, lanes_of};
 use crate::paged::{KvMem, Pager};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -11,10 +11,11 @@ use std::time::Instant;
 use tessera_engine_settings::{Memory, Settings};
 use tessera_gpukit::backend::{Backend, OnGpu};
 use tessera_gpukit::device::{Device, DeviceBuffer, KernelAttrs, QueueFence, cached_context};
-use tessera_gpukit::launch::{KernelArgs, Launch, launch_1d, launch_grid};
+use tessera_gpukit::launch::{KernelArgs, Launch};
 use tessera_graph::DimName;
 use tessera_lower::{Dialect, Filed, Knobs, Launch as Call, Launching, Plan, Shape, Slot, Step};
 use tessera_mem::{Buffer, DType, Tensor, View};
+pub(crate) use tessera_run::zoned::device_buf;
 use tessera_run::{
     Backed, CacheTrim, Drawn, Error, HostPool, KvBulkOp, Marks, SampleRow, SavedKv, TapStageOp,
     TapStageOut, VerifyRow,
@@ -78,6 +79,8 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
+    /// Caller's un-rewritten buffer sizes for the active plan.
+    pub(crate) raw_buffers: Vec<usize>,
     /// Recorded step ranges per `(plan, bound)`, bounded by LRU.
     pub(crate) graphs: Lru<GraphKey, GraphSet<D::Graph>>,
     /// Drained graphs waiting on stream sync before drop.
@@ -148,33 +151,6 @@ pub(crate) struct Runner<D: Device> {
 /// Launches a closed gate holds, under any driver queue.
 const HELD: usize = 256;
 
-pub(crate) fn device_buf<D: Device>(buf: &Buffer) -> &DeviceBuffer<D> {
-    buf.backing()
-        .as_any()
-        .downcast_ref::<DeviceBuffer<D>>()
-        .expect("this runner allocates device buffers")
-}
-
-/// Launches `kernel` with a fixed shape.
-fn fire_shape<D: Device + Launch<Kernel = <D as Device>::Kernel>>(
-    ctx: &D,
-    kernel: &<D as Device>::Kernel,
-    shape: Shape,
-    shared: u32,
-    args: &mut KernelArgs,
-) -> Result<(), Error> {
-    match shape {
-        Shape::Line(count) => launch_1d(ctx, kernel, count, args)?,
-        Shape::Grid {
-            across,
-            down,
-            threads,
-        } => launch_grid(ctx, kernel, across, down, threads as u32, shared, args)?,
-        Shape::Runtime(_) => return Err(tessera_lower::Error::Unbound.into()),
-    }
-    Ok(())
-}
-
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     pub fn new(plan: Plan, settings: &Settings) -> Result<Self, Error> {
         let ctx = cached_context::<D>()?;
@@ -182,8 +158,12 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let files = |dir: &PathBuf| Overrides::new(dir.clone(), D::BACKEND);
         let mut base = Base::for_settings(settings, &ctx.platform());
         (base.streams, base.stages) = (settings.weight_streaming, settings.weight_staging);
-        let avail =
-            (settings.memory == Memory::Device).then(|| tessera_gpukit::attic::available(settings));
+        let avail = (settings.memory == Memory::Device).then(|| {
+            settings
+                .attic
+                .as_ref()
+                .map_or(0, tessera_gpukit::attic::available)
+        });
         base.set_device_reserve(settings, avail.unwrap_or(0));
         let integrated = ctx.platform().integrated;
         let (max_graphs, max_graph_steps) = graph_budget(ctx.platform().memory, integrated);
@@ -202,6 +182,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             compiled: Kernels::default(),
             plans: Lru::bounded(usize::MAX, prepared_budget(integrated)),
             ptrs: Vec::new(),
+            raw_buffers: Vec::new(),
             graphs: Lru::bounded(max_graphs, max_graph_steps),
             evicted: Vec::new(),
             retired: Vec::new(),
@@ -281,7 +262,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         shared: u32,
         args: &mut KernelArgs,
     ) -> Result<(), Error> {
-        fire_shape(self.ctx, kernel, shape, shared, args)
+        build::fire_shape(self.ctx, kernel, shape, shared, args, |id| {
+            self.ptrs[id as usize]
+        })
     }
 
     /// Passes each argument by position, then enqueues.
@@ -584,7 +567,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         let wait_of: Vec<Option<usize>> = (0..ordered.len())
             .map(|k| split.wait_for_hazard(k))
             .collect();
-        let sync = match self.ctx.has_lanes() && self.ctx.active_lane() == 0 {
+        let sync = match self.ctx.lanes().is_some_and(|l| l.active() == 0) {
             true => LaneSync::plan_with(&ordered, &eff_lanes, &wait_of, turns),
             false => LaneSync::default(),
         };
@@ -600,7 +583,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         }
         let mut direct = fuse_ar::plan_direct(self, &order, &sync, &split, grid_ref)?;
         let bar = |ok: bool| if ok { self.ctx.barrier() } else { Ok(()) };
-        let run = (|| -> Result<(), Capture> {
+        let launch = || -> Result<(), Capture> {
             let mut exec = split_ar::StepCtx {
                 runner: self,
                 order: &order,
@@ -636,15 +619,13 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 st.emit(self.ctx, len, marks::END)?;
             }
             Ok(())
-        })();
+        };
+        let run = self.ctx.on_lane(self.ctx.active_lane(), launch);
         let end = waves.active().then(|| {
             let b = self.ctx.barrier();
             self.ctx.set_concurrent(false);
             b
         });
-        if sync.active {
-            self.ctx.set_lane(0);
-        }
         run.and_then(|()| end.transpose().map(|_| ()).map_err(Capture::from))
     }
 }
@@ -687,7 +668,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             precision() -> tessera_lower::Precision { tessera_lower::Precision::of(D::BACKEND) };
             can_sample_rows() -> bool { self.can_sample_draws() };
             has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps) };
-            supports_overlap() -> bool { self.ctx.has_lanes() };
+            supports_overlap() -> bool { self.ctx.lanes().is_some() };
         }
         mut(self) {
             base_mut() -> &mut Base { &mut self.base };
@@ -713,7 +694,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, Error> { self.check_ready()?; self.kv.upload(self.ctx, &mut self.base, p, g, src) };
             take_host_kv() -> Option<SavedKv> { self.kv.take() };
             stash_host_kv(pool: Option<SavedKv>) -> () { self.kv.stash(pool); };
-            move_kv_pages(kind: tessera_kv::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
+            move_kv_pages(kind: tessera_mem::Move, p: &[(u32, u32)]) -> Result<bool, Error> { self.check_ready()?; self.kv.copy(&self.base.held, &self.base.plan, kind, p) };
             copy_state(slot: u32, snap: u32, save: bool) -> Result<bool, Error> { self.copy_state_dev(slot, snap, save) };
             clear_state_snaps(slot: u32, keep: &[u32]) -> () { crate::kv::clear_dev_snaps(self.ctx, slot, keep, &mut self.snaps); };
             tap_stage(op: TapStageOp<'_>) -> Result<TapStageOut, Error> { self.run_tap_stage(op) };
@@ -726,9 +707,9 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             submit(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (true, true), false, None).map(|_| ()) };
             settle_forward(m: bool, r: bool, sum: Option<&mut (dyn Sum + 'static)>) -> Result<(), Error> { self.settle_forward_impl(m, r, sum) };
             queue(steps: Range<usize>) -> Result<(), Error> { self.run(steps, false, (false, false), false, None).map(|_| ()) };
-            set_lane(lane: u8) -> () { self.ctx.set_lane(lane); };
-            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.record_lane(lane, slot)?) };
-            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(self.ctx.wait_lane(lane, slot)?) };
+            set_lane(lane: u8) -> () { self.ctx.lanes().expect("this device has no execution lanes").select(lane); };
+            record_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.record(lane, slot)?) };
+            wait_lane(lane: u8, slot: usize) -> Result<(), Error> { Ok(lanes_of(self.ctx)?.wait(lane, slot)?) };
             clocked(steps: Range<usize>) -> Result<Option<f64>, Error> { self.run(steps, true, (true, true), false, None).map(|(s, _)| s) };
         }
     }
@@ -836,6 +817,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
         crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+    }
+
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.trim_scratch_impl()
     }
 
     fn check_memory_pressure(&mut self, p: usize, s: usize) -> Result<CacheTrim, Error> {

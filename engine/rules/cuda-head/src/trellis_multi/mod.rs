@@ -30,14 +30,14 @@ tessera_lower::knob_table! {
     deep_groups = 752, chip "sm_120";
     min_k_blocks = 4, knob 1..=64;
     max_rows = 16, knob 0..=64;
-    max_rows = 24, chip "sm_121";
+    max_rows = 48, chip "sm_121";
     swiglu_max_rows = 16, knob 0..=64;
     splits, knob 1..=64, unset;
     max_splits = 16, knob 1..=64;
     max_splits = 28, chip "sm_120";
     min_blocks, knob 1..=16, unset;
     min_blocks = 4, rows 9..=16, chip "sm_121";
-    min_blocks = 2, rows 17..=40, chip "sm_121";
+    min_blocks = 2, rows 17..=48, chip "sm_121";
     evict, knob 0..=1, unset;
     db = 0, knob 0..=1;
     db = 1, rows 9..=40, chip "sm_121";
@@ -45,7 +45,7 @@ tessera_lower::knob_table! {
     tma = 1, chip "sm_121";
     chunk, knob 1..=8, unset;
     dual_stage = 0, knob 0..=1;
-    dual_stage = 1, rows 17..=40, chip "sm_121";
+    dual_stage = 1, rows 17..=48, chip "sm_121";
 }
 
 /// Fused sibling or SwiGLU rotated trellis decode kernel.
@@ -63,7 +63,15 @@ tessera_lower::knob_table! {
     launches = tm_launches,
     load = tm_load,
     load_key = load_key((
-        (self.swiglu, self.count, self.m, self.ns, self.k, self.ks),
+        (
+            self.swiglu,
+            self.count,
+            self.m,
+            self.ns,
+            self.k,
+            self.ks,
+            self.early,
+        ),
         (
             self.tile,
             self.k2,
@@ -101,6 +109,7 @@ struct TrellisMulti {
     tma: bool,
     chunk: u32,
     dual_stage: bool,
+    early: bool,
     clamp_bits: u32,
     form: &'static dyn Stored,
 }
@@ -141,6 +150,8 @@ fn pick_tile(m: usize, swiglu: bool) -> usize {
 fn default_chunk(nt: usize, db: bool, tma: bool, k2: u32) -> u32 {
     if tma && k2 >= 12 && nt == 2 {
         1
+    } else if !tma && k2 == 8 && nt == 2 {
+        4
     } else if db && matches!(nt, 3 | 4) {
         2
     } else if nt >= 4 {
@@ -157,7 +168,11 @@ fn tm_needs(k: &TrellisMulti) -> Needs {
         let tma = k.use_tma();
         let slots = (k.tile / 8) * k.chunk as usize;
         let btab = if tma { slots } else { slots.max(4) } * 512;
-        let wt = if k.db || tma { 2 } else { 1 } * 256 * k.k2 as usize;
+        let wt = if k.k2 == 8 && !tma {
+            0
+        } else {
+            (if k.db || tma { 2 } else { 1 }) * 256 * k.k2 as usize
+        };
         let k_bytes = (btab + wt) * 4 + if tma { 16 } else { 0 };
         let out_bytes = k.tile * 128 * 4;
         let raw = k_bytes.max(out_bytes);
@@ -207,6 +222,7 @@ fn tm_kernel_source(k: &TrellisMulti) -> Source {
         ("TM_DUAL_STAGE", usize::from(k.dual_stage)),
     ];
     defs.extend(k.use_tma().then_some(("TM_TMA", 1)));
+    defs.extend(k.early.then_some(("TM_EARLY_PDL", 1)));
     defs.extend(k.min_blocks.map(|v| ("TM_MIN_BLK", v as usize)));
     defs.extend(k.evict.map(|v| ("TM_EVICT", v as usize)));
     tm_source_with(entry, io_defs(defs, k.x_bf16, k.y_bf16, false))
@@ -492,6 +508,12 @@ fn match_swiglu(
             .chunk()
             .map(|v| v as u32)
             .unwrap_or_else(|| default_chunk(tile / 8, db, tma, gd.k2));
+        let early = tree.weighed(gd.w)
+            && tree.weighed(ud.w)
+            && tree.weighed(sug)
+            && tree.weighed(suu)
+            && tree.weighed(svg)
+            && tree.weighed(svu);
         let kernel = TrellisMulti {
             swiglu: true,
             count: 2,
@@ -510,6 +532,7 @@ fn match_swiglu(
             tma,
             chunk,
             dual_stage: tune.dual_stage() != 0,
+            early,
             clamp_bits: clamp.to_bits(),
             form: gd.form,
         };
@@ -594,6 +617,9 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ns[idx] = d.n;
         reads.extend([Read::Node(d.w), Read::Node(*su), Read::Node(*sv)]);
     }
+    let early = group
+        .iter()
+        .all(|(_, d, [su, sv], _)| tree.weighed(d.w) && tree.weighed(*su) && tree.weighed(*sv));
     let kernel = TrellisMulti {
         swiglu: false,
         count: group.len() as u8,
@@ -612,6 +638,7 @@ fn propose_multi(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         tma,
         chunk,
         dual_stage: tune.dual_stage() != 0,
+        early,
         clamp_bits: 0,
         form: first.form,
     };

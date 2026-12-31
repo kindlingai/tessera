@@ -4,7 +4,7 @@ use tessera_engine_settings::{Backend, Pick, Settings};
 use tessera_gpukit::device::Device;
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Plan;
-use tessera_run::{Error, Rank, Run, Transport, gpu};
+use tessera_run::{Error, Run, gpu};
 
 pub use tessera_run::testing::{host, lockstep};
 
@@ -14,21 +14,6 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {
     Ok(Box::new(crate::device::Runner::<D>::new(plan, settings)?))
-}
-
-/// A ranked device runner on any `Device`, for tests.
-pub fn rank<D, T: Transport>(
-    plan: Plan,
-    settings: &Settings,
-    transport: T,
-) -> Result<Rank<T>, Error>
-where
-    D: Device + Launch<Kernel = <D as Device>::Kernel>,
-{
-    Rank::with_runner(
-        Box::new(crate::device::Runner::<D>::new(plan, settings)?),
-        transport,
-    )
 }
 
 /// The host, then this build's GPU when one is ready.

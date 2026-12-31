@@ -2,22 +2,52 @@
 
 use crate::features::Features;
 use crate::flow::{Flow, Flow3, Hook, Lower, Scripted, euler, guide};
-use crate::pictures::Pictures;
+use crate::pictures::{Encoder, Pictures, fit_grid};
 use crate::stages::{Repo, Source, Stages, rows};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tessera_bundle::family::vae;
 use tessera_bundle::{LoraSpec, Overrides};
 use tessera_engine::Settings;
-use tessera_engine::flux_host::{Kind, Pipeline, shifted, sigmas};
+use tessera_engine::flux_host::{
+    Kind, PackedRef, Pipeline, RefLayout, blend_noise, pack_ref, patch_alpha, shifted, sigmas,
+    truncate_sigmas,
+};
 use tessera_engine::progress::{Progress, Unit};
 use tessera_tasks::Error;
-use tessera_tasks::api::{GenerateImage, Image, Sizes, Tokens};
+use tessera_tasks::api::{EditRef, EditRequest, GenerateImage, Image, Sizes, Tokens};
 use tessera_tasks::worker::Worker;
 use tessera_tokenize::hf::Hf;
 
 /// Channels per latent token.
 const LATENT: usize = tessera_engine::flux2::LATENT as usize;
+/// Alpha floor below which reference patches are omitted.
+const REF_ALPHA_EPS: f32 = 1e-3;
+/// RoPE time-axis stride between reference images.
+const REF_TIME_STEP: u32 = 10;
+
+/// Encoded reference tokens for in-context FLUX.2 editing.
+pub struct RefLatent<'a> {
+    pub latents: &'a [f32],
+    pub grid: [usize; 2],
+    pub layout: RefLayout,
+    pub alpha: Option<&'a [f32]>,
+}
+
+impl RefLatent<'_> {
+    /// Per-patch alpha from RGBA bytes for `patch`-pixel tokens.
+    pub fn patch_alpha(rgba: &[u8], size: [usize; 2], patch: usize) -> Vec<f32> {
+        patch_alpha(rgba, size, patch)
+    }
+}
+
+/// Noise priming and schedule truncation for img2img.
+pub struct Prime<'a> {
+    pub source: &'a [f32],
+    pub alpha: Option<&'a [f32]>,
+    pub noise_strength: f32,
+    pub schedule_truncation: Option<f32>,
+}
 
 /// Standard normal values from a seed, by Box-Muller.
 pub fn noise(seed: u64, n: usize) -> Vec<f32> {
@@ -239,6 +269,181 @@ impl Klein {
         })?;
         Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
     }
+
+    /// Paints with sparse reference latents and optional noise priming.
+    pub fn paint_refs(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[RefLatent<'_>],
+        prime: Option<Prime<'_>>,
+    ) -> Result<Image, Error> {
+        let (largest, pipeline) = (self.stages.source.largest, &self.stages.source.plan.0);
+        if pipeline.kind != Kind::Two {
+            return Err("reference conditioning is only supported on FLUX.2".into());
+        }
+        let rows = rows(grid, largest, noise, LATENT)?;
+        let (guidance, text_rows) = (pipeline.guidance, pipeline.rows);
+        let mut times = sigmas(rows, self.steps);
+        let mut x = noise.to_vec();
+        if let Some(p) = prime {
+            let trunc = p.schedule_truncation.unwrap_or(p.noise_strength);
+            times = truncate_sigmas(&times, trunc);
+            let sigma = if p.schedule_truncation.is_some() {
+                p.noise_strength
+            } else {
+                times[0]
+            };
+            blend_noise(&mut x, p.source, sigma, p.alpha);
+        }
+        let mut cond = Vec::new();
+        let mut ref_coords = Vec::new();
+        let mut ref_weights = Vec::new();
+        for (i, r) in refs.iter().enumerate() {
+            let t_offset = (i as u32 + 1) * REF_TIME_STEP;
+            let PackedRef {
+                latents,
+                coords,
+                weights,
+            } = pack_ref(
+                r.latents,
+                r.grid,
+                t_offset,
+                r.layout,
+                r.alpha,
+                REF_ALPHA_EPS,
+            );
+            cond.extend_from_slice(&latents);
+            ref_coords.extend_from_slice(&coords);
+            ref_weights.extend_from_slice(&weights);
+        }
+        let (text, neg) = self.stages.text(|f| {
+            if guidance > 1.0 {
+                let mut both = f.encode(&[prompt, ""])?;
+                let neg = both.remove(1);
+                return Ok((both.remove(0), Some(neg)));
+            }
+            Ok((f.encode(&[prompt])?.remove(0), None))
+        })?;
+        let batch_cfg = neg.is_some();
+        let both_text = batch_cfg.then(|| {
+            let n = neg.as_ref().expect("neg");
+            let mut v = Vec::with_capacity(text.len() + n.len());
+            v.extend_from_slice(&text);
+            v.extend_from_slice(n);
+            v
+        });
+        let biased = ref_weights.iter().any(|&w| w < 0.999);
+        let share_cond = batch_cfg && !ref_coords.is_empty();
+        let seqs = if batch_cfg { 2 } else { 1 };
+        let sizes = [seqs, text_rows, rows, ref_coords.len()];
+        let src = &self.stages.source;
+        let mut flow = Flow::open_cond(
+            &src.dir,
+            &src.settings,
+            sizes,
+            [biased, share_cond],
+            (&src.config, &src.lower),
+            &src.plan.1,
+            &Progress::default(),
+        )?;
+        let hook = self.hook.as_mut().map(|h| h.as_mut() as &mut dyn Hook);
+        let velocity = |x: &[f32], at: [f32; 2]| {
+            if let Some(bt) = &both_text {
+                let mut bx = Vec::with_capacity(x.len() * 2);
+                bx.extend_from_slice(x);
+                bx.extend_from_slice(x);
+                let out =
+                    flow.velocity_cond(&bx, &cond, &ref_coords, &ref_weights, bt, grid, at[0])?;
+                let (pos, neg_v) = out.split_at(x.len());
+                return Ok(guide(pos, neg_v.to_vec(), guidance));
+            }
+            flow.velocity_cond(x, &cond, &ref_coords, &ref_weights, &text, grid, at[0])
+        };
+        euler(&mut x, &mut times, grid, hook, velocity)?;
+        drop(flow);
+        Ok(self.stages.pictures(grid, |p| p.decode(&x))?.remove(0))
+    }
+
+    fn encode_image(
+        &self,
+        img: &Image,
+        grid: [usize; 2],
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Error> {
+        let (ph, pw) = (grid[0] * self.patch, grid[1] * self.patch);
+        let resized = img.resize(pw, ph);
+        let src = &self.stages.source;
+        let mut enc = Encoder::open(
+            &src.dir,
+            &src.settings,
+            grid,
+            1,
+            (&src.config, &src.lower),
+            &Progress::default(),
+        )?;
+        let latent = enc.encode(&[&resized])?.remove(0);
+        let has_alpha = resized.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+        let alpha = has_alpha.then(|| RefLatent::patch_alpha(&resized.rgba, [ph, pw], self.patch));
+        Ok((latent, alpha))
+    }
+
+    /// Encodes raw reference images and paints an edited image.
+    pub fn edit(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[EditRef],
+        noise_strength: f32,
+        schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        let largest = self.stages.source.largest;
+        let max_tokens = largest * largest;
+        let mut encoded = Vec::with_capacity(refs.len());
+        for r in refs {
+            let ref_grid = fit_grid([r.image.height, r.image.width], self.patch, max_tokens);
+            let (latents, alpha) = self.encode_image(&r.image, ref_grid)?;
+            let layout = RefLayout {
+                origin: r.origin,
+                crop: r.crop,
+                stride: r.stride,
+                strength: r.strength,
+            };
+            encoded.push((latents, ref_grid, layout, alpha));
+        }
+        let prime_owned = if noise_strength < 1.0 && !refs.is_empty() {
+            if encoded[0].1 == grid {
+                None
+            } else {
+                Some(self.encode_image(&refs[0].image, grid)?)
+            }
+        } else {
+            None
+        };
+        let ref_slices: Vec<RefLatent<'_>> = encoded
+            .iter()
+            .map(|(latents, ref_grid, layout, alpha)| RefLatent {
+                latents,
+                grid: *ref_grid,
+                layout: *layout,
+                alpha: alpha.as_deref(),
+            })
+            .collect();
+        let prime = (noise_strength < 1.0 && !refs.is_empty()).then(|| {
+            let (source, alpha) = match &prime_owned {
+                Some((s, a)) => (s.as_slice(), a.as_deref()),
+                None => (encoded[0].0.as_slice(), encoded[0].3.as_deref()),
+            };
+            Prime {
+                source,
+                alpha,
+                noise_strength,
+                schedule_truncation,
+            }
+        });
+        self.paint_refs(prompt, grid, noise, &ref_slices, prime)
+    }
 }
 
 impl Painting<Klein> {
@@ -309,6 +514,18 @@ pub(crate) trait Paint: 'static {
     /// Whether non-square sizes are accepted.
     const RECTANGULAR: bool;
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error>;
+
+    fn edit_picture(
+        &mut self,
+        _prompt: &str,
+        _grid: [usize; 2],
+        _noise: &[f32],
+        _refs: &[EditRef],
+        _noise_strength: f32,
+        _schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        Err("this image model does not support editing".into())
+    }
 }
 
 impl Paint for Klein {
@@ -326,6 +543,25 @@ impl Paint for Klein {
 
     fn picture(&mut self, prompt: &str, grid: [usize; 2], noise: &[f32]) -> Result<Image, Error> {
         self.paint(prompt, grid, noise)
+    }
+
+    fn edit_picture(
+        &mut self,
+        prompt: &str,
+        grid: [usize; 2],
+        noise: &[f32],
+        refs: &[EditRef],
+        noise_strength: f32,
+        schedule_truncation: Option<f32>,
+    ) -> Result<Image, Error> {
+        self.edit(
+            prompt,
+            grid,
+            noise,
+            refs,
+            noise_strength,
+            schedule_truncation,
+        )
     }
 }
 
@@ -361,6 +597,28 @@ impl<T: Paint> GenerateImage for Painting<T> {
             let rows = grid[0] * grid[1];
             let one = |i: usize| noise(u64::from(seed) + i as u64, rows * T::WIDTH);
             (0..n).map(|i| p.picture(&prompt, grid, &one(i))).collect()
+        })?
+    }
+
+    fn edit(&self, req: EditRequest) -> Result<Vec<Image>, Error> {
+        self.worker.run(move |p| {
+            let patch = p.extent()[0];
+            let [width, height] = req.size;
+            let grid = [height / patch, width / patch];
+            let rows = grid[0] * grid[1];
+            let one = |i: usize| noise(u64::from(req.seed) + i as u64, rows * T::WIDTH);
+            (0..req.n)
+                .map(|i| {
+                    p.edit_picture(
+                        &req.prompt,
+                        grid,
+                        &one(i),
+                        &req.refs,
+                        req.noise_strength,
+                        req.schedule_truncation,
+                    )
+                })
+                .collect()
         })?
     }
 }

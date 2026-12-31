@@ -8,8 +8,8 @@ description = "CUDA and ROCm dense and GEMV matmul rules"
 
 [features]
 default = []
-cuda = ["tessera-device/cuda"]
-rocm = ["tessera-device/rocm"]
+cuda = ["tessera-gpukit/cuda"]
+rocm = ["tessera-gpukit/rocm"]
 
 [dependencies]
 tessera-device = { workspace = true }
@@ -25,5 +25,7 @@ tessera-gpukit = { workspace = true }
 tessera-interp = { workspace = true }
 tessera-kernels = { workspace = true }
 tessera-rule-cases = { workspace = true }
+tessera-rules = { workspace = true }
 tessera-run = { workspace = true }
 tessera-testkit = { workspace = true }
+tessera-trace = { workspace = true }

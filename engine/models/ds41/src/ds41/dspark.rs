@@ -1,5 +1,7 @@
 //! DeepSeek-V4.1 built-in 3-layer DSpark MTP drafter.
 
+pub mod ling;
+
 use super::{
     HC, HC_MAP, HC_SCALE, NOPE, O_GROUP_IN, O_GROUPS, O_RANK, Q_LATENT, ROPE, ROPE_HALF, ROPE_POS,
     Routed, SHARED_FFN, build_rope, hc_apply_at, hc_collapse_at, hc_mixes_at, rope_heads,
@@ -208,6 +210,9 @@ struct DsparkLayer<R: Routed> {
 }
 
 struct MarkovHead {
+    rank: u64,
+    vocab: u64,
+    shortlist: Option<u64>,
     w1: Tensor,
     w2: Tensor,
     w2_bias: Option<Vector>,
@@ -237,15 +242,18 @@ fn join_steps(xs: Vec<Tensor>, n: u64, d: DimExpr) -> Tensor {
 }
 
 impl MarkovHead {
-    fn declare(m: &Model, c: &Config) -> Self {
-        let (r, in_d) = (c.markov_rank, c.stack.hidden + c.markov_rank);
+    fn declare(m: &Model, stack: &Stack, r: u64, shortlist: Option<u64>, shift: bool) -> Self {
+        let in_d = stack.hidden + r;
         let proj = pair_wt(m, "confidence_head", "proj", [1u64.into(), in_d.into()]);
-        let shift = c.markov_shift && c.active_shortlist().is_some();
+        let shift = shift && shortlist.is_some();
         let w2_bias =
             shift.then(|| Vector::of(pair_wt(m, "markov_head", "w2_bias", [Vocab.into()])));
         let w2_bias_rep =
             shift.then(|| pair_wt(m, "markov_head", "w2_bias_rep", [Vocab.into(), 1u64.into()]));
         Self {
+            rank: r,
+            vocab: stack.vocab,
+            shortlist,
             w1: pair_wt(m, "markov_head", "markov_w1", [Vocab.into(), r.into()]),
             w2: pair_wt(m, "markov_head", "markov_w2", [Vocab.into(), r.into()]),
             w2_bias,
@@ -253,6 +261,15 @@ impl MarkovHead {
             conf_proj: Linear::of(proj),
             conf_bias: Vector::of(pair_wt(m, "confidence_head", "bias", [1u64.into()])),
         }
+    }
+
+    fn finish(&self, m: &Model, block: u64, pre: &Tensor, logits: &Tensor, p: &Ports) -> Graph {
+        let [ids, conf, corrected] = self.walk(block, pre, logits, &p.block_tokens);
+        m.finish([
+            (Role::Tokens, &ids),
+            (Role::Taps, &conf),
+            (Role::Logits, &corrected),
+        ])
     }
 
     fn conf(&self, x_pre: &Tensor, stacked: &Tensor, n: u64) -> Tensor {
@@ -271,37 +288,29 @@ impl MarkovHead {
         }
     }
 
-    fn walk(
-        &self,
-        c: &Config,
-        block: u64,
-        x: &Tensor,
-        logits: &Tensor,
-        blk: &Tensor,
-    ) -> [Tensor; 3] {
-        let (n, r) = (block, c.markov_rank);
+    fn walk(&self, block: u64, x: &Tensor, logits: &Tensor, blk: &Tensor) -> [Tensor; 3] {
+        let (n, r) = (block, self.rank);
         let anchor = self
             .w1
             .gather(blk)
             .reshape(vec![Picks.into(), n.into(), r.into()])
             .slice(1, 0u64, 1u64)
             .reshape(vec![Picks.into(), r.into()]);
-        match c.active_shortlist() {
-            Some(k) => self.walk_shortlist(c, (block, k), x, logits, blk, &anchor),
-            None => self.walk_exact(c, block, x, logits, &anchor),
+        match self.shortlist {
+            Some(k) => self.walk_shortlist((block, k), x, logits, blk, &anchor),
+            None => self.walk_exact(block, x, logits, &anchor),
         }
     }
 
     fn walk_shortlist(
         &self,
-        c: &Config,
         (n, k): (u64, u64),
         x_pre: &Tensor,
         logits: &Tensor,
         blk: &Tensor,
         anchor: &Tensor,
     ) -> [Tensor; 3] {
-        let (r, v) = (c.markov_rank, c.stack.vocab);
+        let (r, v) = (self.rank, self.vocab);
         let screen = match &self.w2_bias {
             Some(b) => logits.add_vector(b),
             None => logits.clone(),
@@ -376,15 +385,8 @@ impl MarkovHead {
         [ids, conf, corrected]
     }
 
-    fn walk_exact(
-        &self,
-        c: &Config,
-        n: u64,
-        x: &Tensor,
-        logits: &Tensor,
-        anc: &Tensor,
-    ) -> [Tensor; 3] {
-        let r = c.markov_rank;
+    fn walk_exact(&self, n: u64, x: &Tensor, logits: &Tensor, anc: &Tensor) -> [Tensor; 3] {
+        let r = self.rank;
         let w2_lin = Linear::of(self.w2.clone());
         let base3 = logits.reshape(vec![Picks.into(), n.into(), Vocab.into()]);
         let (mut prev, mut toks, mut embs, mut outs) = (None, Vec::new(), Vec::new(), Vec::new());
@@ -454,7 +456,13 @@ impl<R: Routed> DsparkWeights<R> {
             layers,
             norm: part(m, &mut r, "norm", &[Hidden.into()]),
             head: part(m, &mut r, "head", &[Hidden.into(), Vocab.into()]),
-            markov: MarkovHead::declare(m, c),
+            markov: MarkovHead::declare(
+                m,
+                &c.stack,
+                c.markov_rank,
+                c.active_shortlist(),
+                c.markov_shift,
+            ),
         }
     }
 }
@@ -525,7 +533,7 @@ fn group_out_rows(o: &Tensor, w: &Linear, n_rows: DimExpr) -> Tensor {
 #[allow(clippy::too_many_arguments)]
 fn dspark_attn(
     m: &Model,
-    (c, block): (&Config, u64),
+    (c, total, win): (&Config, u64, u64),
     w: &DsparkAttn,
     [cos_q, sin_q, cos_kv, sin_kv]: [&Tensor; 4],
     main_x: Option<&Tensor>,
@@ -533,10 +541,10 @@ fn dspark_attn(
     p: &Ports,
     kept: &Kept,
 ) -> Tensor {
-    let blk: DimExpr = Picks * block;
+    let blk: DimExpr = Picks * total;
     let lead = [blk.clone()];
     let (kv_rows, kv_in) = match main_x {
-        Some(ctx) => (Rows + Picks * block, join_rows(ctx, h)),
+        Some(ctx) => (Rows + Picks * total, join_rows(ctx, h)),
         None => (blk.clone(), h.clone()),
     };
     let q_raw = h
@@ -552,7 +560,7 @@ fn dspark_attn(
         .reshape(vec![kv_rows, 1u64.into(), HeadDim.into()]);
     let swa = win_kv.append(kept, [&p.kv_slots, &p.kv_pos]);
     let scale = 1.0 / (c.stack.head_dim as f32).sqrt();
-    let mask = Mask::Back(c.sliding_window + block - 1);
+    let mask = Mask::Back(c.sliding_window + win - 1);
     let out = m.attend_rows_sinks(
         mask,
         scale,
@@ -580,13 +588,13 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
     assert!(c.markov_rank >= 1);
     let m = Model::new(c.dims());
     let w = DsparkWeights::<R>::declare(&m, c, host_embed);
-    let p0 = entry_ports(&m, c.block_size, host_embed, true);
     let swa_ty = TensorType::new(rows([1u64.into(), HeadDim.into()]), DType::F32);
     let kept: Vec<Kept> = w.layers.iter().map(|_| m.kept(swa_ty.clone())).collect();
     let moe_c = c.moe_cfg();
 
-    let run_pass = |p: &Ports, block: u64, main_x: Option<&Tensor>| -> Graph {
-        let blk: DimExpr = Picks * block;
+    let run_pass = |p: &Ports, block: u64, refill: u64, main_x: Option<&Tensor>| -> Graph {
+        let total = refill + block;
+        let blk: DimExpr = Picks * total;
         let lead = [blk.clone()];
         let emb = match &p.ple {
             Some(ple) => ple.clone(),
@@ -616,7 +624,7 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
             let [y_a] = m.composite(Composite::Attention, || {
                 [dspark_attn(
                     &m,
-                    (c, block),
+                    (c, total, block),
                     &layer.attn,
                     cs,
                     main_x,
@@ -636,10 +644,22 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         }
         // Un-normed `x_pre` feeds confidence head, normed feeds logits.
         let x_pre = hc_collapse_at(&state, pre_prev.as_ref(), &lead);
-        let base_logits = x_pre.clone().rms_norm(&w.norm, c.eps).matmul(&w.head);
-        let [ids, conf, corrected] = w
-            .markov
-            .walk(c, block, &x_pre, &base_logits, &p.block_tokens);
+        let (x_head, tok_head) = if refill > 0 {
+            let xh = x_pre
+                .reshape(vec![Picks.into(), total.into(), Hidden.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block, Hidden.into()]);
+            let th = p
+                .block_tokens
+                .reshape(vec![Picks.into(), total.into()])
+                .slice(1, refill, block)
+                .reshape(vec![Picks * block]);
+            (xh, th)
+        } else {
+            (x_pre, p.block_tokens.clone())
+        };
+        let base_logits = x_head.clone().rms_norm(&w.norm, c.eps).matmul(&w.head);
+        let [ids, conf, corrected] = w.markov.walk(block, &x_head, &base_logits, &tok_head);
         m.finish([
             (Role::Tokens, &ids),
             (Role::Taps, &conf),
@@ -647,39 +667,62 @@ fn stepper_with<R: Routed>(c: &Config, host_embed: bool) -> Graph {
         ])
     };
 
-    let t0 = p0.ctx_taps.as_ref().expect("entry 0 taps");
-    let main_x0 = t0.matmul(&w.fc).rms_norm(&w.hidden_norm, c.eps);
-    let _ = run_pass(&p0, c.block_size, Some(&main_x0));
+    let project = |t: &Tensor| t.matmul(&w.fc).rms_norm(&w.hidden_norm, c.eps);
+    let prime = |x: &Tensor, ctx_pos: &Tensor, ctx_slots: &Tensor| {
+        let cs2 = [
+            &m.embed(ctx_pos, &w.plain_cos),
+            &m.embed(ctx_pos, &w.plain_sin),
+        ];
+        let (rl, by) = ([Rows.into()], [ctx_slots, ctx_pos]);
+        for (i, l) in w.layers.iter().enumerate() {
+            let kv_raw = x.matmul(&l.attn.wkv).rms_norm(&l.attn.kv_norm, c.eps);
+            let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
+                .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
+            let _ = win_kv.append(&kept[i], by);
+        }
+    };
+    let out = entries(
+        &m,
+        c.block_size,
+        c.active_wide_block(),
+        host_embed,
+        project,
+        |p, block, ctx| run_pass(p, block, 0, ctx),
+        prime,
+    );
+    if c.active_wide_block().is_none() && c.block_size >= 2 {
+        let p3 = entry_ports(&m, c.block_size * 2, host_embed, false);
+        run_pass(&p3, c.block_size, c.block_size, None)
+    } else {
+        out
+    }
+}
 
-    let p1 = entry_ports(&m, c.block_size, host_embed, false);
-    let _ = run_pass(&p1, c.block_size, None);
-
+/// Runtime order: joint, cached, context-only, then wide entries.
+fn entries(
+    m: &Model,
+    block: u64,
+    wide: Option<u64>,
+    host_embed: bool,
+    project: impl Fn(&Tensor) -> Tensor,
+    run: impl Fn(&Ports, u64, Option<&Tensor>) -> Graph,
+    prime: impl Fn(&Tensor, &Tensor, &Tensor),
+) -> Graph {
+    let pair = |n| {
+        let joint = entry_ports(m, n, host_embed, true);
+        let x = project(joint.ctx_taps.as_ref().expect("joint taps"));
+        let _ = run(&joint, n, Some(&x));
+        let cached = entry_ports(m, n, host_embed, false);
+        run(&cached, n, None)
+    };
+    let _ = pair(block);
     let ctx_ports = [
         port(Role::Taps, vec![Rows.into(), Embedding.into()], DType::F32),
         port(Role::Positions, vec![Rows.into()], DType::U32),
         port(Role::Slots, vec![Rows.into()], DType::U32),
     ];
     let [ctx_taps, ctx_pos, ctx_slots] = m.entry(EntryKind::Step, ctx_ports);
-    let main_x2 = ctx_taps.matmul(&w.fc).rms_norm(&w.hidden_norm, c.eps);
-    let cs2 = [
-        &m.embed(&ctx_pos, &w.plain_cos),
-        &m.embed(&ctx_pos, &w.plain_sin),
-    ];
-    let (rl, by) = ([Rows.into()], [&ctx_slots, &ctx_pos]);
-    for (i, l) in w.layers.iter().enumerate() {
-        let kv_raw = main_x2.matmul(&l.attn.wkv).rms_norm(&l.attn.kv_norm, c.eps);
-        let win_kv = crate::ernie55::rope_tail_at(&kv_raw, 1, NOPE, cs2, [&rl, &rl], false)
-            .reshape(vec![Rows.into(), 1u64.into(), HeadDim.into()]);
-        let _ = win_kv.append(&kept[i], by);
-    }
-    let mut out = m.finish([]);
-    if let Some(wb) = c.active_wide_block() {
-        let p3 = entry_ports(&m, wb, host_embed, true);
-        let t3 = p3.ctx_taps.as_ref().expect("entry 3 taps");
-        let main_x3 = t3.matmul(&w.fc).rms_norm(&w.hidden_norm, c.eps);
-        let _ = run_pass(&p3, wb, Some(&main_x3));
-        let p4 = entry_ports(&m, wb, host_embed, false);
-        out = run_pass(&p4, wb, None);
-    }
-    out
+    prime(&project(&ctx_taps), &ctx_pos, &ctx_slots);
+    let out = m.finish([]);
+    wide.map_or(out, pair)
 }

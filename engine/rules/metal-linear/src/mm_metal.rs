@@ -1,5 +1,6 @@
 //! Native Metal simdgroup_matrix prefill matmul across dense and block forms.
 
+use crate::cast_bf16::{CastSpec, cast_bf16_draft};
 use tessera_graph::{Act, Order, Stage};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{
@@ -8,23 +9,24 @@ use tessera_lower::{
 };
 
 const LACKS: &[Backend] = Backend::Metal.others();
-const SOURCE: &str = concat!(
-    include_str!("dense.metal"),
-    "\n",
-    include_str!("rocmfpx.metal"),
-    include_str!("mxfp4.metal"),
-    include_str!("mma.metal"),
-    include_str!("mm_metal.metal")
-);
-const TX_SOURCE: &str = concat!(
-    include_str!("metal4.metal"),
-    include_str!("dense.metal"),
-    "\n",
-    include_str!("rocmfpx.metal"),
-    include_str!("mxfp4.metal"),
-    include_str!("mma.metal"),
-    include_str!("mm_metal.metal")
-);
+macro_rules! mm_source {
+    ($($head:tt)*) => {
+        concat!(
+            $($head)*
+            include_str!("dense.metal"),
+            "\n",
+            include_str!("rocmfpx.metal"),
+            include_str!("mxfp4.metal"),
+            include_str!("mma.metal"),
+            include_str!("mx8_metal.metal"),
+            include_str!("mx8_tensor.metal"),
+            "\n",
+            include_str!("mm_metal.metal")
+        )
+    };
+}
+const SOURCE: &str = mm_source!();
+const TX_SOURCE: &str = mm_source!(include_str!("metal4.metal"),);
 /// Low default guess so Metal prefers native prefill matmul.
 const GUESS: f64 = 1.0e-12;
 const EPI_BIAS: u32 = 1;
@@ -36,7 +38,16 @@ const EPI_BIAS_BF16: u32 = 32;
 const EPI_RELU2: u32 = 64;
 const EPI_CLAMPED_RELU2: u32 = 128;
 const EPI_O_F16: u32 = 256;
-const EPI_Y_BF16: u32 = 512;
+pub(crate) const EPI_Y_BF16: u32 = 512;
+
+/// The split-K reduce post-op for epilogue `epi`.
+pub(crate) fn reduce_post(epi: u32) -> u32 {
+    match epi {
+        EPI_RELU2 => 1,
+        EPI_CLAMPED_RELU2 => 2,
+        _ => 0,
+    }
+}
 
 /// `(form, bk, min_m, e16_if_block, e32, e64)`.
 type Entry = (
@@ -168,8 +179,22 @@ struct MetalMm {
     y_fmt: u8,
     h16: bool,
     priced: bool,
+    threads: usize,
+    smem: Option<usize>,
+    x: TxX,
     form: &'static dyn Stored,
     entry: &'static str,
+}
+
+/// How an MXFP8 tensor entry reads activations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxX {
+    /// Plain activations in `x_fmt`.
+    Plain,
+    /// BF16 rows from `mm_cast_bf16_pad`.
+    Bf16,
+    /// F32 activations into an `MM_TX_MX8_F32S` tile.
+    F32s,
 }
 
 fn mm_source(k: &MetalMm) -> tessera_lower::Source {
@@ -188,10 +213,6 @@ fn mm_accepts(k: &MetalMm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mm_threads(k: &MetalMm) -> usize {
-    if k.bm > 32 { 256 } else { 128 }
-}
-
 fn fp8_lut_bytes(form: &str) -> usize {
     if matches!(form, "mxfp8" | "fp8") {
         512
@@ -201,7 +222,9 @@ fn fp8_lut_bytes(form: &str) -> usize {
 }
 
 fn mm_smem(k: &MetalMm) -> usize {
-    if k.tensor {
+    if let Some(bytes) = k.smem {
+        bytes
+    } else if k.tensor {
         let bufs = if k.bn <= 32 { 2 } else { 1 };
         bufs * k.bn * (k.bk + 8) * 2 + fp8_lut_bytes(k.form.name())
     } else if k.h16 {
@@ -216,7 +239,7 @@ fn mm_needs(k: &MetalMm) -> Needs {
         tile: !k.tensor,
         msl_bfloat: k.tensor,
         tensor_ops: k.tensor,
-        ..Needs::metal(mm_threads(k), mm_smem(k))
+        ..Needs::metal(k.threads, mm_smem(k))
     }
 }
 
@@ -226,9 +249,9 @@ fn g17_split_priced(form: &str) -> bool {
 
 fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     let (gm, gn) = (k.m.div_ceil(k.bm), k.n.div_ceil(k.bn));
-    let threads = mm_threads(k);
+    let threads = k.threads;
     let bytes = |half: bool| if half { 2 } else { 4 };
-    let (x_b, y_b) = (bytes(k.x_fmt != 0), bytes(k.y_fmt != 0));
+    let (x_b, y_b) = (bytes(k.x_fmt != 0 || k.x == TxX::Bf16), bytes(k.y_fmt != 0));
     let o_b = bytes((k.epi & (EPI_BIAS_BF16 | EPI_O_F16)) != 0);
     let mut reads = vec![
         (x_b * k.m * k.k) as f64,
@@ -251,15 +274,21 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
     if k.priced {
         let flops = (2 * k.bm * k.bn * k.bk / threads) as f64;
         if k.tensor {
-            // Native BF16×BF16 matmul2d avoids the 1.44× mixed F32×BF16 rate penalty.
-            load.trip.tensor_flops = if k.x_fmt == 2 { flops } else { 1.44 * flops };
+            let scale = if k.x_fmt == 2 || k.x != TxX::Plain {
+                1.0
+            } else {
+                1.44
+            };
+            load.trip.tensor_flops = scale * flops;
             load.trip.shared = (k.bn * k.bk / threads) as f64;
         } else {
             load.trip.tile_flops = flops;
             load.trip.shared = (2 * (k.bm + k.bn) * k.bk / threads) as f64;
         }
         load.trip.held = (k.bm * k.bn / threads) as f64;
-        load.trip.decode = (8 * k.bn * k.bk / threads) as f64;
+        if k.x != TxX::F32s {
+            load.trip.decode = (8 * k.bn * k.bk / threads) as f64;
+        }
     }
     Some(load)
 }
@@ -267,7 +296,7 @@ fn mm_load(k: &MetalMm, _: usize) -> Option<Load> {
 fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
     let shape = Shape::grid(
         (k.m.div_ceil(k.bm) * k.n.div_ceil(k.bn), k.splits),
-        mm_threads(k),
+        k.threads,
     );
     let cap = f32::from_bits(k.cap_bits);
     let mut args = vec![step.read(0), step.read(1), step.out()];
@@ -284,6 +313,15 @@ fn mm_launches(k: &MetalMm, step: &Step) -> Vec<Launch> {
 
 const DEQ_THREADS: usize = 256;
 const DEQ_ITERS: usize = 8;
+
+/// Casts F32 activations to zero-padded BF16 rows for static-extent NAX.
+const CAST: &CastSpec = &CastSpec {
+    entries: ["mm_cast_bf16_pad"; 2],
+    source: TX_SOURCE,
+    passes: 2,
+    fresh: false,
+    dims: true,
+};
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
@@ -339,21 +377,22 @@ fn deq_launches(k: &MetalMmDequant, step: &Step) -> Vec<Launch> {
     }]
 }
 
-/// Coalesced weight dequant to packed BF16 for `tensor_mm_metal`.
-pub(crate) fn dequant_draft(
-    form: &'static dyn Stored,
-    n: usize,
-    k: usize,
-    w: Read,
-) -> Option<Draft> {
+/// The BF16 dequant entry for `form` weights, `n` by `k`.
+pub(crate) fn dequant_entry(form: &str, n: usize, k: usize) -> Option<&'static str> {
     let elems = n.checked_mul(k)?;
-    let entry = match form.name() {
-        "mxfp8" if k.is_multiple_of(32) => "mm_dequant_mxfp8_bf16",
-        "mxfp4" if k.is_multiple_of(32) => "mm_dequant_mxfp4_bf16",
-        "q8_0" if k.is_multiple_of(32) => "mm_dequant_q8_bf16",
-        "fp8" if elems.is_multiple_of(4) => "mm_dequant_fp8_bf16",
-        _ => return None,
-    };
+    match form {
+        "mxfp8" if k.is_multiple_of(32) => Some("mm_dequant_mxfp8_bf16"),
+        "mxfp4" if k.is_multiple_of(32) => Some("mm_dequant_mxfp4_bf16"),
+        "q8_0" if k.is_multiple_of(32) => Some("mm_dequant_q8_bf16"),
+        "fp8" if elems.is_multiple_of(4) => Some("mm_dequant_fp8_bf16"),
+        _ => None,
+    }
+}
+
+/// Coalesced weight dequant to packed BF16 for `tensor_mm_metal`.
+pub fn dequant_draft(form: &'static dyn Stored, n: usize, k: usize, w: Read) -> Option<Draft> {
+    let entry = dequant_entry(form.name(), n, k)?;
+    let elems = n * k;
     let deq = MetalMmDequant { n, k, form, entry };
     let (_, across) = deq_grid(&deq);
     u32::try_from(across.saturating_mul(DEQ_THREADS * DEQ_ITERS)).ok()?;
@@ -364,11 +403,23 @@ tessera_lower::knob_table! {
     kernel "mm_metal" as MmKnobs;
     tx_splits, knob 1..=32, unset;
     tx_split_max_rows = 64, knob 1..=256;
+    tx_split_max_rows = 96, chip "applegpu_g17d";
     tx_split_min_k, knob 256..=16384, dynamic;
     tx_split_goal, knob 1..=2048, dynamic;
     tx_split_min_steps = 8, knob 1..=64;
     tx_split_max = 16, knob 1..=32;
+    tx_split_cap = 0, knob 0..=64;
     tx_split_max_floats = 16_777_216, knob 65_536..=134_217_728;
+    tx_wide_min_rows = 64, knob 1..=256;
+    tx_wide_min_rows = 33, chip "applegpu_g17d";
+    tx_wide_min_tiles = 32, knob 1..=256;
+    tx_mx8_opt = 0, knob 0..=2;
+    tx_mx8_opt = 1, chip "applegpu_g17d";
+    tx_mx8_pipe, knob 0..=4, unset;
+    tx_mx8_bm32 = 0, knob 0..=2;
+    tx_mx8_bm32 = 1, chip "applegpu_g17d";
+    tx_mx8_min_rows, knob 1..=16, dynamic;
+    int4_nax, knob 0..=2, dynamic;
 }
 
 fn tx_splits(
@@ -376,6 +427,7 @@ fn tx_splits(
     [bm, bn, bk, threads]: [usize; 4],
     g17_priced: bool,
     units: usize,
+    bf_tile: bool,
     cfg: MmKnobs<'_>,
 ) -> usize {
     // A forced split holds even past the step count.
@@ -389,10 +441,36 @@ fn tx_splits(
     }
     let tiles = site.m.div_ceil(bm) * site.n.div_ceil(bn);
     let g17_goal = (crate::g17_units(units) * 128 / 10).clamp(128, 2048);
-    let goal = cfg.tx_split_goal(|| if g17_priced { g17_goal } else { 240 }) * 128 / threads;
+    let default_goal = if bf_tile {
+        if site.k >= 16_384 {
+            g17_goal
+        } else if site.m <= 8 {
+            512
+        } else if (49..=64).contains(&site.m) {
+            320
+        } else {
+            384
+        }
+    } else if g17_priced {
+        g17_goal
+    } else {
+        240
+    };
+    let goal = cfg.tx_split_goal(|| default_goal) * 128 / threads;
     // Skip split when tiles and reduce outweigh K work.
-    let cap = if site.m <= 16 { 3 } else { 6 };
-    if tiles >= goal || (g17_priced && tiles * (threads / 128) * site.m >= cap * site.k) {
+    let cap = if cfg.tx_split_cap() > 0 {
+        cfg.tx_split_cap()
+    } else if bf_tile && threads == 64 && site.n >= 12_288 && site.k <= 2048 {
+        24
+    } else if site.m <= 16 {
+        3
+    } else if site.m <= 48 {
+        6
+    } else {
+        12
+    };
+    let wide_n = if bf_tile { bn / 32 } else { 1 };
+    if tiles >= goal || (g17_priced && tiles * wide_n * threads * site.m >= 128 * cap * site.k) {
         return 1;
     }
     let max_buf = (cfg.tx_split_max_floats() / (site.m * site.n).max(1)).max(1);
@@ -408,30 +486,149 @@ fn tx_kernel(
     site: &sites::Matmul,
     base: MetalMm,
     g17_priced: bool,
+    g17d: bool,
     units: usize,
     cfg: MmKnobs<'_>,
 ) -> Option<MetalMm> {
-    let wide = site.m >= 64 && site.n >= 128 && site.m.div_ceil(64) * site.n.div_ceil(128) >= 32;
-    let (tier, bm, bn, threads) = match (site.m <= 16, wide) {
+    use TxX::{Bf16, F32s};
+    let wide = site.m >= cfg.tx_wide_min_rows()
+        && site.n >= 128
+        && site.m.div_ceil(64) * site.n.div_ceil(128) >= cfg.tx_wide_min_tiles();
+    let (tier, mut bm, mut bn, mut threads) = match (site.m <= 16, wide) {
         (true, _) => (0, 16usize, 32, 128),
         (false, true) => (2, 64, 128, 256),
         (false, false) => (1, 32, 64, 128),
     };
-    let entry = tx_entry(site.form.name(), tier, base.x_fmt == 2)?;
+    let mut bk = base.bk;
+    let mut entry = tx_entry(site.form.name(), tier, base.x_fmt == 2)?;
+    let (mut smem, mut x) = (None, TxX::Plain);
+    let opt = cfg.tx_mx8_opt();
+    let explicit_pipe = cfg.tx_mx8_pipe();
+    let pipe = explicit_pipe.unwrap_or(if g17d { 2 } else { 0 });
+    let bm32 = cfg.tx_mx8_bm32();
+    let mx8_base = site.form.name() == "mxfp8"
+        && base.x_fmt == 0
+        && base.y_fmt == 0
+        && opt == 1
+        && base.epi == 0
+        && site.m <= 96
+        && site.k >= 1024
+        && site.n.saturating_mul(site.k) >= 1_048_576;
+    let tall_wqb = explicit_pipe.is_none()
+        && g17d
+        && site.n >= 12_288
+        && site.k <= 2048
+        && site.k.is_multiple_of(64)
+        && (24..=64).contains(&site.m);
+    let small_m24 =
+        explicit_pipe.is_none() && g17d && site.n <= 2048 && (17..=24).contains(&site.m);
+    if mx8_base && (tall_wqb || small_m24 || pipe >= 3) && site.k.is_multiple_of(64) {
+        let p = if tall_wqb {
+            if site.m <= 32 { 4 } else { 3 }
+        } else if small_m24 {
+            3
+        } else {
+            pipe
+        };
+        (bm, bn, bk, threads, entry, smem, x) = if bm32 >= 2 && site.m > 32 {
+            (32, 32, 64, 64, "mm_tx32_mx8_32_b64", Some(8_192), Bf16)
+        } else {
+            match (p, site.m) {
+                (_, ..=8) => (8, 32, 64, 128, "mm_tx8_mx8_32_b64s", Some(11_520), F32s),
+                (3, 9..=16) => (16, 32, 64, 128, "mm_tx16_mx8_32_b64s", Some(12_288), F32s),
+                (3, 17..=24) => (24, 32, 64, 128, "mm_tx24_mx8_32_b64s", Some(14_336), F32s),
+                (3, 25..=32) => (32, 32, 64, 128, "mm_tx32_mx8_32_b64s", Some(16_384), F32s),
+                (3, 33..=40) => (40, 32, 64, 64, "mm_tx40_mx8_32_b64", Some(8_192), Bf16),
+                (3, 41..=48) => (48, 32, 64, 64, "mm_tx48_mx8_32_b64", Some(8_192), Bf16),
+                (3, 49..=64) => (64, 32, 64, 64, "mm_tx64_mx8_32_b64", Some(8_192), Bf16),
+                (_, 9..=16) => (16, 32, 64, 64, "mm_tx16_mx8_32_b64", Some(8_192), Bf16),
+                (_, 17..=24) => (24, 32, 64, 64, "mm_tx24_mx8_32_b64", Some(8_192), Bf16),
+                (_, 25..=32) => (32, 32, 64, 64, "mm_tx32_mx8_32_b64", Some(8_192), Bf16),
+                (_, 33..=40) => (40, 64, 64, 128, "mm_tx40_mx8_64_b64", Some(16_384), Bf16),
+                (_, 41..=48) => (48, 64, 64, 128, "mm_tx48_mx8_64_b64", Some(16_384), Bf16),
+                (_, 49..=64) => (64, 64, 64, 128, "mm_tx64_mx8_64_b64", Some(16_384), Bf16),
+                (_, 65..=80) => (80, 32, 64, 128, "mm_tx80_mx8_32_b64", Some(8_192), Bf16),
+                _ => (96, 32, 64, 128, "mm_tx96_mx8_32_b64", Some(8_192), Bf16),
+            }
+        };
+    } else if mx8_base && pipe >= 2 {
+        if site.m <= 8 {
+            if !site.k.is_multiple_of(64) {
+                return None;
+            }
+            (bm, bn, bk, threads, entry) = (8, 32, 64, 128, "mm_tx8_mx8_32_b64s");
+            (smem, x) = (Some(11_520), F32s);
+        } else if (bm32 >= 2 && site.m > 32)
+            || (bm32 == 1 && (49..=64).contains(&site.m) && site.n <= 1024)
+        {
+            (bm, bn, bk, threads, entry) = (32, 64, 32, 128, "mm_tx32_mx8_64_b32");
+            (smem, x) = (Some(10_240), Bf16);
+        } else if site.m >= 65 && site.k.is_multiple_of(64) {
+            (bm, entry) = if site.m <= 80 {
+                (80, "mm_tx80_mx8_32_b64")
+            } else {
+                (96, "mm_tx96_mx8_32_b64")
+            };
+            (bn, bk, threads, smem, x) = (32, 64, 128, Some(8_192), Bf16);
+        } else {
+            (bm, entry, smem, x) = match site.m {
+                9..=16 => (16, "mm_tx16_mx8_64_b32s", Some(5_120), F32s),
+                17..=24 => (24, "mm_tx24_mx8_64_b32", Some(10_240), Bf16),
+                25..=32 => (32, "mm_tx32_mx8_64_b32", Some(10_240), Bf16),
+                33..=40 => (40, "mm_tx40_mx8_64_b32", Some(8_192), Bf16),
+                41..=48 => (48, "mm_tx48_mx8_64_b32", Some(8_192), Bf16),
+                _ => (64, "mm_tx64_mx8_64_b32", Some(10_240), Bf16),
+            };
+            (bn, bk, threads) = (64, 32, 128);
+        }
+    } else if site.form.name() == "mxfp8" && base.x_fmt == 0 && base.y_fmt == 0 && opt != 0 {
+        if wide && (33..=48).contains(&site.m) && opt == 1 {
+            (bm, bn, bk, threads) = (48, 128, 32, 256);
+            (entry, smem) = ("mm_tx48_mx8_128_rp", Some(10_240));
+        } else if !wide && (17..=64).contains(&site.m) && site.k.is_multiple_of(64) {
+            (bm, entry) = match site.m {
+                ..=32 => (32, "mm_tx32_mx8_32"),
+                33..=48 => (48, "mm_tx48_mx8_32"),
+                _ => (64, "mm_tx64_mx8_32"),
+            };
+            (bn, bk, threads, smem) = (32, 64, 128, Some(9_216));
+        }
+    }
     if i32::try_from(bm.saturating_mul(site.k)).is_err()
         || i32::try_from(site.m.min(bm).saturating_mul(site.n)).is_err()
     {
         return None;
     }
-    let splits = tx_splits(site, [bm, bn, base.bk, threads], g17_priced, units, cfg);
+    let bf_tile = x != TxX::Plain;
+    let splits = tx_splits(site, [bm, bn, bk, threads], g17_priced, units, bf_tile, cfg);
+    if (site.k / bk).div_ceil(splits) > 64 {
+        (entry, smem) = match entry {
+            "mm_tx40_mx8_64_b32" => ("mm_tx40_mx8_64_b32_4sg", Some(10_240)),
+            "mm_tx48_mx8_64_b32" => ("mm_tx48_mx8_64_b32_4sg", Some(10_240)),
+            _ => (entry, smem),
+        };
+    }
+    let epi = if splits > 1 { 0 } else { base.epi };
+    // The prefetching kernels have no post-op.
+    if epi == 0 && pipe >= 1 && !bf_tile {
+        entry = match entry {
+            "mm_tx48_mx8_128_rp" => "mm_tx48_mx8_128_pf",
+            "mm_tx48_mx8_32" => "mm_tx48_mx8_32_pf",
+            _ => entry,
+        };
+    }
     Some(MetalMm {
         bm,
         bn,
-        epi: if splits > 1 { 0 } else { base.epi },
+        bk,
+        epi,
         splits,
         tensor: true,
         y_fmt: if splits > 1 { 0 } else { base.y_fmt },
         h16: false,
+        threads,
+        smem,
+        x,
         entry,
         ..base
     })
@@ -448,12 +645,36 @@ fn base_site(
     let site: sites::Matmul = tree.site(at)?;
     let x_fmt = io_code(tree.node(site.x).form.name())?;
     let mid_fmt = io_code(tree.node(at).form.name())?;
-    if site.picked.is_some() || site.m < 9 || site.k == 0 || site.n == 0 {
+    let is_int4 = site.form.name() == "int4_g32";
+    let is_mx8 = site.form.name() == "mxfp8";
+    let min_floor = if is_mx8 {
+        1
+    } else if is_int4 {
+        4
+    } else {
+        8
+    };
+    if site.picked.is_some() || site.m < min_floor || site.k == 0 || site.n == 0 {
         return None;
     }
     let &(fname, base_bk, min_m, e16, e32, e64) =
         ENTRIES.iter().find(|e| e.0 == site.form.name())?;
+    let cfg = MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, site.m));
     let compute = tree.compute_at(at);
+    let mx8_min_rows = cfg.tx_mx8_min_rows(|| {
+        if site.n >= 1024 && site.k >= 4096 {
+            6
+        } else {
+            8
+        }
+    });
+    let low_m_mx8 = site.m < min_m
+        && fname == "mxfp8"
+        && site.m >= mx8_min_rows
+        && tree.chip == "applegpu_g17d"
+        && tree.tensor_ops
+        && compute == Compute::Bf16
+        && epi == 0;
     let bf16_h16 = fname == "bf16"
         && compute == Compute::Bf16
         && !tessera_lower::metal_native_bf16(&tree.chip);
@@ -475,11 +696,45 @@ fn base_site(
     }
     let bk = if bf16_h16 { 32 } else { base_bk };
     let aligned = site.k.is_multiple_of(bk);
+    let g17 = crate::is_g17_plus(&tree.chip);
+    let reads: Vec<Read> = [Some(site.x), Some(site.w), other]
+        .into_iter()
+        .flatten()
+        .map(Read::Node)
+        .collect();
+    let mut drafts = Vec::with_capacity(6);
+    let mut choice = 0usize;
+    let int4_mode = cfg.int4_nax(|| 1);
+    if is_int4
+        && g17
+        && tx_epi
+        && !f16_io
+        && (!bf16_io || tx_bf16_ok)
+        && compute == Compute::Bf16
+        && aligned
+        && int4_mode != 0
+        && let Some(nax) = crate::mm_metal_int4::int4_nax_drafts(
+            &site,
+            &reads,
+            crate::mm_metal_int4::Int4Epi {
+                epi,
+                cap,
+                x_bf16: x_fmt == 2,
+                y_bf16: y_fmt == 2,
+            },
+            int4_mode,
+            |bm, bn, bk, th| tx_splits(&site, [bm, bn, bk, th], true, tree.units, false, cfg),
+            choice,
+        )
+    {
+        drafts.extend(nax);
+        choice += 1;
+    }
     if (fname == "bf16" && compute == Compute::Bf16 && !bf16_h16)
-        || site.m < min_m
+        || (site.m < min_m && !low_m_mx8)
         || (e16.is_some() && !aligned)
     {
-        return None;
+        return (!drafts.is_empty()).then_some(drafts);
     }
     let (bm, bn, entry) = if let Some(e16) = e16
         && site.m <= 16
@@ -516,37 +771,45 @@ fn base_site(
         y_fmt,
         h16: bf16_h16 || x_fmt == 1 || y_fmt == 1,
         priced: g17_split_priced(fname)
-            || (fname == "q8_0" && tree.tensor_ops && compute == Compute::Bf16),
+            || (matches!(fname, "q8_0" | "int4_g32")
+                && tree.tensor_ops
+                && compute == Compute::Bf16),
+        threads: if bm > 32 { 256 } else { 128 },
+        smem: None,
+        x: TxX::Plain,
         form,
         entry,
     };
-    let reads: Vec<Read> = [Some(site.x), Some(site.w), other]
-        .into_iter()
-        .flatten()
-        .map(Read::Node)
-        .collect();
-    let mut drafts = Vec::with_capacity(3);
-    let mut choice = 0usize;
+    let mut skip_plain = false;
     if tx_epi && !f16_io && (!bf16_io || tx_bf16_ok) && compute == Compute::Bf16 && aligned {
-        let g17_priced = g17_split_priced(fname) && crate::is_g17_plus(&tree.chip);
-        let cfg = MmKnobs::at(&tree.knobs, tessera_lower::plan_target(tree, m));
-        if let Some(tx_k) = tx_kernel(&site, kernel, g17_priced, tree.units, cfg) {
+        let g17_priced = g17_split_priced(fname) && g17;
+        let g17d = tree.chip == "applegpu_g17d";
+        if let Some(tx_k) = tx_kernel(&site, kernel, g17_priced, g17d, tree.units, cfg)
+            && (!low_m_mx8 || tx_k.x != TxX::Plain)
+        {
             let splits = tx_k.splits;
-            drafts.push(Draft::new(tx_k, reads.clone(), splits * m * n).choice(choice));
+            let mut mm_reads = reads.clone();
+            let mut mm_idx = 0usize;
+            if tx_k.x == TxX::Bf16 {
+                let pad_m = m.next_multiple_of(tx_k.bm);
+                let cast = cast_bf16_draft(CAST, [m, pad_m, k], None, reads[0]);
+                drafts.push(cast.choice(choice));
+                mm_reads[0] = Read::Draft(0);
+                mm_idx = 1;
+                skip_plain = tree.tensor_ops;
+            } else if tx_k.x == TxX::F32s {
+                skip_plain = tree.tensor_ops;
+            }
+            drafts.push(Draft::new(tx_k, mm_reads, splits * m * n).choice(choice));
             if splits > 1 {
-                let post = match epi {
-                    EPI_RELU2 => 1,
-                    EPI_CLAMPED_RELU2 => 2,
-                    _ => 0,
-                };
+                let post = reduce_post(epi);
+                let rmode = crate::block_metal::reduce_mode(tree, m);
                 drafts.push(
-                    crate::block_metal::reduce_post_draft(
-                        m,
-                        n,
-                        splits,
-                        Read::Draft(0),
-                        post,
-                        cap,
+                    crate::block_metal::reduce_mode_draft(
+                        [m, n, splits],
+                        Read::Draft(mm_idx),
+                        (post, cap),
+                        rmode,
                         y_fmt == 2,
                     )
                     .choice(choice),
@@ -555,7 +818,7 @@ fn base_site(
             choice += 1;
         }
     }
-    if !bf16_io || bf16_h16 {
+    if !skip_plain && !low_m_mx8 && (!bf16_io || bf16_h16) {
         drafts.push(Draft::new(kernel, reads, m * n).choice(choice));
     }
     (!drafts.is_empty()).then_some(drafts)

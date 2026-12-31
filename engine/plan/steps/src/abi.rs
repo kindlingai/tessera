@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tessera_codegen::hash;
 use tessera_codegen::ir::{Body, Param};
 use tessera_graph::DimName;
-use tessera_mem::{Backend, ByBackend};
+use tessera_platform::backend::{Backend, ByBackend};
 
 /// One kernel argument, in the order its source declares.
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +130,15 @@ impl Shape {
             threads,
         }
     }
+
+    /// Indirect `[u32; 3]` threadgroup grid at `slot` + `byte_offset`.
+    pub fn indirect(slot: Slot, byte_offset: usize, threads: usize) -> Shape {
+        Shape::Indirect {
+            buffer: slot.buffer,
+            offset: slot.start() + byte_offset,
+            threads,
+        }
+    }
 }
 
 /// How threads are laid out over the work.
@@ -141,6 +150,13 @@ pub enum Shape {
     Grid {
         across: usize,
         down: usize,
+        threads: usize,
+    },
+    /// `[u32; 3]` grid read from `buffer` at `offset` bytes.
+    #[from(ignore)]
+    Indirect {
+        buffer: u32,
+        offset: usize,
         threads: usize,
     },
     /// A line whose length is read at launch.

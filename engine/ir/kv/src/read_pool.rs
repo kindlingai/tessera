@@ -7,6 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Persistent reader workers (plus caller) saturating NVMe queue depth.
+#[cfg(target_os = "macos")]
+const READ_WORKERS: usize = 63;
+
+/// Persistent reader workers (plus caller) saturating NVMe queue depth.
+#[cfg(not(target_os = "macos"))]
 const READ_WORKERS: usize = 31;
 
 /// Above this span count skip the caller `RWF_NOWAIT` pass.
@@ -273,6 +278,9 @@ pub fn read_multi(
         }
         if cold.len() == 1 {
             return read_span(&cold[0]);
+        }
+        if crate::uring_pool::try_read_batch(cold)? {
+            return Ok(());
         }
         return pool
             .get_or_insert_with(|| ReadPool::new(READ_WORKERS))

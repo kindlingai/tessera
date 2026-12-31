@@ -117,7 +117,7 @@ pub(crate) trait DFlashRound {
         raw_taps: &TapsBuf,
         cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
-    ) -> Result<f64, Error>;
+    ) -> Result<(f64, usize), Error>;
     fn assign_drafts(
         &mut self,
         jobs: &[DFlashJob],
@@ -140,18 +140,17 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
     /// Full-depth tail covering both logits and ingested drafter taps.
     fn yoco_tail_for(&self, s: &Prefill<DFlashPre>) -> usize {
         let tail = self.core.target.yoco_tail();
-        if tail == 0 || self.core.target.bounded_chunk_cap(s.slot).is_some() {
+        if tail == 0 {
             return 0;
         }
         if self.core.draft_off || s.request.max_tokens <= 1 {
             return tail;
         }
-        let tap_back = self.core.target.yoco_tap_back();
-        if tap_back == 0 {
+        let keep = s.request.tokens.len().saturating_sub(s.d.d_base);
+        if keep + self.draft.block > self.draft.draft_ctx {
             return tail;
         }
-        let keep = s.request.tokens.len().saturating_sub(s.d.d_base);
-        tail.max(keep.saturating_add(tap_back))
+        tail.max(keep.saturating_add(self.core.target.yoco_tap_back()))
     }
     /// Whether a prompt chunk ending at `end` feeds the drafter.
     fn ingests(&self, s: &Prefill<DFlashPre>, end: usize) -> bool {
@@ -320,16 +319,16 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
         raw_taps: &TapsBuf,
         mut cached_host: Option<Vec<f32>>,
         finished: Option<&[bool]>,
-    ) -> Result<f64, Error> {
+    ) -> Result<(f64, usize), Error> {
         self.draft.overlapped = false;
         if jobs.is_empty() {
             self.draft.drafter.drain_overlap()?;
             self.warm_ple(finished);
-            return Ok(0.0);
+            return Ok((0.0, 0));
         }
         self.warm_ple(finished);
         if let Some(ms) = self.try_draft_tree(&jobs, raw_taps, &mut cached_host, finished)? {
-            return Ok(ms);
+            return Ok((ms, 1));
         }
         let t0 = Instant::now();
         let use_wide = self.choose_wide(&jobs, finished);
@@ -394,10 +393,9 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
                 .skip
                 .finish_flush(drafter.runner_mut(), job.d_new);
         }
-        let pass1_ms = t0.elapsed().as_secs_f64() * 1e3;
         let dead = finished.map_or(0, |f| f.iter().filter(|&&b| b).count());
         let live = self.active.len().saturating_sub(dead);
-        let chained = self.chain_draft_blocks(&jobs, &mut raw, live)?;
+        let passes = self.chain_draft_blocks(&jobs, &mut raw, finished, live)?;
         self.assign_drafts(&jobs, raw, finished);
         let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         if crate::is_lead(&*self.core.target) {
@@ -416,7 +414,7 @@ impl<'a> DFlashRound for Round<'a, DFlash<'a>> {
             );
         }
         self.warm_ple(finished);
-        Ok(if chained { pass1_ms } else { draft_ms })
+        Ok((draft_ms, passes))
     }
     fn assign_drafts(
         &mut self,
@@ -483,7 +481,7 @@ impl<'a> SlotDraft<'a> for DFlash<'a> {
         p.request.fast_greedy() && p.d.guided.is_none()
     }
     fn spec_len(&mut self, spec_len: SpecLen) -> SpecLen {
-        let spec_len = spec_len.with_block_draft();
+        let spec_len = spec_len.with_block_size(self.block);
         self.timing = *spec_len.timing();
         spec_len
     }
@@ -596,7 +594,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             CostModel::dflash(),
         )?;
         tessera_speculate_draft::solo::drop_all_stages(drafter);
-        let sl = cfg.spec_len.clone().with_block_draft();
+        let sl = cfg.spec_len.clone().with_block_size(block);
         cfg.set_spec_len(sl);
         let draft = Self {
             drafter,
@@ -647,27 +645,7 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
         rows: &[Row],
         packed: &[Packed<DFlashPre>],
     ) -> Res<Option<Launched>> {
-        let need_taps = packed
-            .iter()
-            .any(|s| Self::taps_at(r, &s.seq, s.pos0 + s.len));
-        if !need_taps {
-            let tail = r.core.target.yoco_tail();
-            let early = tail > 0
-                && packed.iter().all(|s| {
-                    let end = s.pos0 + s.len;
-                    let need = r.yoco_tail_for(&s.seq);
-                    need > 0 && s.seq.request.tokens.len().saturating_sub(end) >= need
-                });
-            if early {
-                for s in packed {
-                    let floor = s.pos0 + s.len + tail.saturating_sub(1);
-                    let entry = &mut r.draft.slot_floor[s.seq.slot as usize];
-                    *entry = (*entry).max(floor);
-                }
-                r.core.target.fill_early_local(rows)?;
-            } else {
-                r.core.target.fill_local(rows)?;
-            }
+        if r.fill_if_no_taps(rows, packed, |d| &mut d.slot_floor)? {
             return Ok(None);
         }
         let (ids, taps) =
@@ -970,16 +948,18 @@ impl<'a> RoundDraft<'a> for DFlash<'a> {
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),
         );
-        let draft_ms = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
+        let (draft_ms, passes) = r.run_draft_jobs(jobs, taps, host, Some(finished))?;
+        let pass_ms = draft_ms / passes.max(1) as f64;
         let draft_cold = (
             r.draft.drafter.cold_events(),
             r.core.target.runner().cold_events(),
         ) != d_cold0;
         if (adaptive || r.core.suffix.on()) && !any_fin && crate::is_lead(&*r.core.target) {
+            let step_d_ms = if s_count == 1 { pass_ms } else { draft_ms };
             r.cfg.pending_timing = pack_round_timing(
                 (s_count, rows, max_f, max_block),
                 (adaptive, any_draft, steady_all, verify_cold, draft_cold),
-                (verify_ms, draft_ms),
+                (verify_ms, step_d_ms),
             );
         }
         Ok(())

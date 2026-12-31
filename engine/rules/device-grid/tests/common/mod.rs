@@ -10,7 +10,6 @@ use tessera_engine_comm::ArxLink;
 use tessera_gpukit::cuda::Context;
 use tessera_gpukit::device::{Device, DeviceBuffer};
 use tessera_gpukit::launch::{KernelArgs, Launch};
-use tessera_mem::Backing;
 
 pub type B = DeviceBuffer<Context>;
 pub const LANES_SINGLE_BIT: u32 = 1 << 16;
@@ -251,11 +250,7 @@ pub fn open_ring4_loopback(ctx: &Context) -> LoopbackGuard<'_, 4> {
 }
 pub fn run_ranks(ctx: &Context, n: usize, f: &dyn Fn(usize)) {
     ctx.finish().unwrap();
-    (0..n).for_each(|r| {
-        ctx.set_lane(1 + r as u8);
-        f(r);
-    });
-    ctx.set_lane(0);
+    (0..n).for_each(|r| ctx.on_lane(1 + r as u8, || f(r)));
     ctx.synchronize().unwrap();
 }
 pub fn mk_f32(n: usize, f: impl Fn(usize) -> f32) -> Vec<f32> {

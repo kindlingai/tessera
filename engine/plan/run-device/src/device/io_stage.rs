@@ -6,7 +6,7 @@ use crate::{Grid, pause_grid};
 use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Slot;
-use tessera_mem::{Backing, Tensor, View, copy};
+use tessera_mem::{Tensor, View, copy};
 use tessera_run::Error;
 use tessera_run::held::{Held, is_var_weight};
 
@@ -142,20 +142,6 @@ impl<D: Device> IoStage<D> {
         Ok(())
     }
 
-    /// Stages `src` in pinned memory and queues async H2D DMA.
-    #[cfg(test)]
-    pub(crate) fn upload(&mut self, dev_ptr: u64, src: &[u8]) -> Result<bool, Error> {
-        if self.ctx.unified()
-            || src.len() < MIN_STAGE_BYTES
-            || self.ctx.capturing()
-            || !self.ensure(src.len(), None)?
-        {
-            return Ok(false);
-        }
-        self.queue_bytes(dev_ptr, src)?;
-        Ok(true)
-    }
-
     /// Downloads plain `slots` via pinned async DMA with one sync.
     pub(crate) fn download_many(
         &mut self,
@@ -201,7 +187,7 @@ impl<D: Device> IoStage<D> {
             let (buf, end) = (device_buf::<D>(held.get(slot)), off.checked_add(len)?);
             if buf.mapped().is_some()
                 || end > held.span(slot)
-                || slot.start().checked_add(end)? > buf.bytes()
+                || slot.start().checked_add(end)? > buf.size()
             {
                 return None;
             }

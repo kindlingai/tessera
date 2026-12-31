@@ -148,19 +148,15 @@ fn live_call() {
         assert_eq!(answer.status, 400);
         assert_eq!(body(answer)["error"]["param"], param);
     }
-
     let said = |role: &str, text: &str| json!({"type":"message","role":role,"content":[{"type":"input_text","text":text}]});
-    let config = json!({
-        "model": "m",
-        "instructions": "A",
-        "delegation": {"type":"client"},
-        "audio": {"output":{"voice":"cedar"}},
-        "input": [said("developer", "B"), said("user", "C")],
-    });
+    let input = [said("developer", "B"), said("user", "C")];
+    let config = json!({"model":"m","instructions":"A","delegation":{"type":"client"},
+        "audio":{"output":{"voice":"cedar"}},"input":input});
     let (session, mic, heard) = dial(&m, config);
     assert_eq!(session["audio"]["output"]["voice"], "default");
     assert_eq!(wait(&heard, "session.started")["session"], session);
-
+    let guess = |n| close(&post(&format!("{PATH}/sess_{n:06}/close"), &json!({}))).status;
+    assert_eq!((1..9).map(guess).min(), Some(404));
     // The client's text is spoken without the model.
     mic.emit(json!({"type":"session.commentary.append","content":"Hello there."}));
     let ack = wait(&heard, "session.commentary.appended");
@@ -169,7 +165,6 @@ fn live_call() {
     assert_eq!(spoken["delta"], " Hello there.");
     listen(&heard, true);
     listen(&heard, false);
-
     // The model hands a spoken request to the client.
     speak(&mic);
     let words = wait(&heard, "session.input_transcript.delta");
@@ -177,14 +172,12 @@ fn live_call() {
     let (ids, mut sink) = replies.recv_timeout(Duration::from_secs(20)).unwrap();
     let seen = prompt(ids);
     assert!(seen.starts_with("A\n\nBCHello there.auto:w1 "), "{seen}");
-    sink(done_step(
-        r#"On it.<call>{"name":"delegate","arguments":{}}</call>"#,
-    ));
+    let call = r#"On it.<call>{"name":"delegate","arguments":{}}</call>"#;
+    sink(done_step(call));
     let handed = wait(&heard, "session.delegation.created");
     assert_eq!(handed["delegation"]["target"], "client");
     let spoken = wait(&heard, "session.output_transcript.delta");
     assert_eq!(spoken["delta"], " On it.");
-
     mic.emit(json!({"type":"session.input_audio.mute"}));
     let muted = wait(&heard, "session.input_audio.muted");
     assert_eq!(muted["client_event_id"], "event_2");
@@ -197,7 +190,6 @@ fn live_call() {
         mic.emit(json!({"type":kind,"item":{}}));
         refused(&heard, "unsupported_event");
     }
-
     let hangup = format!("{PATH}/{}/close", session["id"].as_str().unwrap());
     assert_eq!(close(&post(&hangup, &json!({}))).status, 200);
     let closed = wait(&heard, "session.closed");
@@ -207,21 +199,21 @@ fn live_call() {
 
 #[test]
 fn cut_reports_played() {
-    let mut out = Playout::default();
-    let mut pcm = [0; FRAME];
-    out.reply("r1");
-    out.text("r1", "one");
+    let (mut out, mut pcm) = (Playout::default(), [0; FRAME]);
+    let cut = |o: &mut Playout| Vec::from_iter(o.cut().into_iter().map(|r| (r.item, r.end)));
+    out.reply("a");
+    out.text("a", "one");
     assert!(out.frame(&mut pcm).is_empty());
-    out.audio("r1", "i1", vec![7; RATE as usize / 10]);
-    out.text("r1", "two");
+    out.audio("a", "item_a", vec![7; RATE as usize / 10]);
+    out.text("a", "two");
     let captions = out.frame(&mut pcm);
     assert_eq!((captions[0].text.as_str(), captions[0].ms), ("one", 100));
     assert_eq!(pcm, [7; FRAME]);
-    out.reply("r2");
-    out.audio("r2", "i2", vec![9; FRAME]);
-    let cut: Vec<_> = out.cut().into_iter().map(|r| (r.item, r.end)).collect();
-    assert_eq!(cut, [("i1".into(), 20), ("i2".into(), 0)]);
-    out.audio("r2", "i2", vec![9; FRAME]);
+    out.reply("b");
+    assert_eq!(cut(&mut out), [("item_a".into(), 20), ("item_b".into(), 0)]);
+    out.audio("b", "item_b", vec![9; FRAME]);
+    out.reply("c");
+    out.audio("c", "item_c", vec![5; FRAME - 10]);
     out.frame(&mut pcm);
-    assert_eq!(pcm, [0; FRAME]);
+    assert_eq!(cut(&mut out), [("item_c".into(), 20)]);
 }

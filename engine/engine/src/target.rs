@@ -794,7 +794,7 @@ impl Hooks for Engine {
     }
 
     fn fill_early_local(&mut self, rows: &[Row]) -> Result<(), Error> {
-        if self.yoco_tail == 0 || self.bounded.is_some() {
+        if self.yoco_tail == 0 {
             return self.fill_local(rows);
         }
         self.fill_early_local_impl(rows)
@@ -903,6 +903,18 @@ impl Hooks for Engine {
         picks: &[Pick],
     ) -> Result<(VerifyOut, TapsBuf), Error> {
         let (out, taps) = Engine::step_tree_verify(self, rows, rope_pos, tree_meta, picks, true)?;
+        Ok((out, taps.expect("taps were asked for")))
+    }
+    fn tree_verify_on_taps(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+        on_taps: Option<tessera_engine_hooks::TapCb<'_>>,
+    ) -> Result<(VerifyOut, TapsBuf), Error> {
+        let (out, taps) =
+            Engine::tree_verify_with(self, rows, rope_pos, tree_meta, picks, (true, on_taps))?;
         Ok((out, taps.expect("taps were asked for")))
     }
     fn compact_kv(&mut self, slots: &[u32], src_pos: &[u32], dst_pos: &[u32]) -> Result<(), Error> {

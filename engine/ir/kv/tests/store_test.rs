@@ -2,7 +2,8 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
-use tessera_kv::remote::{self, ibv, verbs};
+use tessera_ibv as ibv;
+use tessera_kv::remote::{self, verbs};
 use tessera_kv::{
     GroupSpec, Keep, KvConfig, KvMsg, KvStore, PageStore, RamStore, StoreKind, TierSpec,
     TieredStore, Transport, page_keys,
@@ -249,6 +250,7 @@ fn cleans_tmp_files() {
     let target = bucket.join(format!("{hex}.kv"));
     // Directory at target forces rename failure.
     std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(bucket.join(format!("{hex}.tmp.0")), [1u8; 64]).unwrap();
 
     let mut store = PageStore::open_mode(&dir, 4096, false).unwrap();
     assert!(store.save(key, &[1u8; 64]).is_err());

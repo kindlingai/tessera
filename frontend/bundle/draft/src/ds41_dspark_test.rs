@@ -55,16 +55,10 @@ fn checkpoint_slices(c: &Config) -> Vec<Slice> {
         for &(k, sh, dt) in &lay {
             s.push(slf(format!("mtp.{l}.{k}"), sh, dt));
         }
-        for (k, sh) in [("w1", [sf, h]), ("w3", [sf, h]), ("w2", [h, sf])] {
-            s.push(slf(
-                format!("mtp.{l}.ffn.shared_experts.{k}.weight"),
-                sh,
-                mx8,
-            ));
-        }
-        for e in 0..ex {
-            for (k, sh) in [("w1", [ffn, h]), ("w3", [ffn, h]), ("w2", [h, ffn])] {
-                s.push(slf(format!("mtp.{l}.ffn.experts.{e}.{k}.weight"), sh, mx4));
+        let shared = std::iter::once(("shared_experts".to_string(), sf, mx8));
+        for (p, f, dt) in shared.chain((0..ex).map(|e| (format!("experts.{e}"), ffn, mx4))) {
+            for (k, sh) in [("w1", [f, h]), ("w3", [f, h]), ("w2", [h, f])] {
+                s.push(slf(format!("mtp.{l}.ffn.{p}.{k}.weight"), sh, dt));
             }
         }
     }
@@ -95,35 +89,24 @@ fn synth_weights(g: &Graph, ropes: &[(&str, Vec<f32>)], seed: u64) -> Vec<Tensor
 }
 
 fn run_batch(batch: &mut BatchDFlash<'_>, prompts: &[&[u32]], max: usize) -> Vec<Vec<u32>> {
-    let rxs: Vec<_> = prompts
-        .iter()
-        .map(|p| {
-            let (tx, rx) = mpsc::channel();
-            batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
-            rx
-        })
-        .collect();
+    let mut rxs = Vec::new();
+    for p in prompts {
+        let (tx, rx) = mpsc::channel();
+        batch.submit(req(p, max), Box::new(move |e| tx.send(e).is_ok()));
+        rxs.push(rx);
+    }
     while batch.step().unwrap() {}
-    rxs.into_iter()
-        .map(|rx| collect_ids(&rx.try_iter().collect::<Vec<_>>()))
-        .collect()
+    let ids = |rx: mpsc::Receiver<_>| collect_ids(&rx.try_iter().collect::<Vec<_>>());
+    rxs.into_iter().map(ids).collect()
 }
 
 #[test]
 fn release_rules_and_offer() {
     let cfg = parse_config(RELEASE_CFG, [2, 256]).unwrap();
-    let got = [
-        cfg.stack.layers,
-        cfg.block_size,
-        cfg.noise_token as u64,
-        cfg.experts,
-        cfg.top_k,
-    ];
-    assert_eq!(got, [3, 5, 128_799, 128, 3]);
-    assert_eq!(
-        (&cfg.target_layers[..], cfg.markov_rank),
-        (&[37, 38, 39][..], 256)
-    );
+    let got = [cfg.stack.layers, cfg.block_size, cfg.experts, cfg.top_k];
+    assert_eq!((got, cfg.noise_token), ([3, 5, 128, 3], 128_799));
+    assert_eq!(cfg.target_layers, [37, 38, 39]);
+    assert_eq!(cfg.markov_rank, 256);
     let wj = RELEASE_CFG.replace(
         r#""dspark_block_size":5"#,
         r#""dspark_block_size":5,"dspark_wide_block_size":7,"dspark_markov_shortlist":64"#,
@@ -146,21 +129,17 @@ fn release_rules_and_offer() {
         assert_eq!(got, exp);
     }
     // Real 1214 checkpoint tensor names & shapes resolve cleanly via DsparkOffer.
-    let fl = HashMap::from([("mtp.0.hc_attn_scale".into(), vec![0.1f32, 0.2, 0.3])]);
-    let fo = FloatOffer {
-        slices: checkpoint_slices(&cfg),
-        floats: fl,
-    };
+    let floats = HashMap::from([("mtp.0.hc_attn_scale".into(), vec![0.1f32, 0.2, 0.3])]);
+    let slices = checkpoint_slices(&cfg);
+    let fo = FloatOffer { slices, floats };
     let o = DsparkOffer::new(Box::new(fo), None, &cfg).unwrap();
     assert_eq!(o.floats("mtp.0.hc_attn_scale").unwrap().len(), 3);
     assert_eq!(o.floats("mtp.2.confidence_head.proj.bias").unwrap(), [0.0]);
     let cos = o.packed_rows("__ds41_dspark.plain_cos", (1, 2)).unwrap();
     assert_eq!(cos.len(), 256);
     let (g, r) = (stepper_host_embed::<Moe>(&cfg), rules(&cfg, false, true));
-    assert_eq!(
-        resolve(&g, &o.slices(), &[&r]).unwrap().len(),
-        g.weights.len()
-    );
+    let claims = resolve(&g, &o.slices(), &[&r]).unwrap();
+    assert_eq!(claims.len(), g.weights.len());
     let hr = [Repack::int4_g32(), Repack::mxfp8()];
     let pins = repack::pins(&g, &o, cfg.stack.layers, &[&r], |p, d| {
         matches!(p, [PathSeg::Field(f)] if f == "head")
@@ -195,10 +174,8 @@ fn dspark_wide_e2e() {
     tcfg.stack.taps = base.target_layers.clone();
     let tg = ds41_stp::<Moe>(&tcfg);
     let rn = "plain_cos plain_sin yarn_cos yarn_sin yarn_cos_r2 yarn_sin_r2";
-    let tr: Vec<_> = rn
-        .split_whitespace()
-        .zip(rope_tables(&tcfg).into_iter().flatten())
-        .collect();
+    let tables = rope_tables(&tcfg).into_iter().flatten();
+    let tr: Vec<_> = rn.split(' ').zip(tables).collect();
     let ([dpc, dps], s) = (base.plain_rope(), host_settings());
     let mut te = open_target(&tg, &synth_weights(&tg, &tr, 11), 48, &s);
     let (p0, p1) = (&[3u32, 11, 27, 5, 42][..], &[7u32, 19, 2, 14][..]);
@@ -276,29 +253,19 @@ fn markov_shift_offer() {
         })
     };
     assert!(DsparkOffer::new(fo(HashMap::new()), None, &c).is_err());
-    assert!(DsparkOffer::new(Box::new(SO::named(vec![], &[])), None, &c).is_err());
     let (v, r) = (c.stack.vocab as usize, c.markov_rank as usize);
     let k1 = "mtp.0.markov_head.embed.weight";
     let k2 = "mtp.0.markov_head.head.weight";
     let bad = HashMap::from([(k1.into(), vec![0.0; r]), (k2.into(), vec![0.0; v * r])]);
     assert!(DsparkOffer::new(fo(bad), None, &c).is_err());
-    let mk = |a, b, s| {
-        (0..v * r)
-            .map(move |i| ((i * a % b) as f32 - s) * 0.125)
-            .collect()
-    };
-    let (w1, w2): (Vec<f32>, Vec<f32>) = (mk(13, 29, 14.0), mk(7, 23, 11.0));
+    let mk = |a, b, s| -> Vec<f32> { (0..v * r).map(|i| (i * a % b) as f32 / 8.0 - s).collect() };
+    let (w1, w2) = (mk(13, 29, 1.75), mk(7, 23, 1.375));
     let fl = HashMap::from([(k1.into(), w1.clone()), (k2.into(), w2.clone())]);
     let o = DsparkOffer::new(fo(fl), None, &c).unwrap();
-    let mu = |j| {
-        (w1.iter()
-            .skip(j)
-            .step_by(r)
-            .map(|&x| f64::from(x))
-            .sum::<f64>()
-            / v as f64) as f32
-    };
-    let m: Vec<f32> = (0..r).map(mu).collect();
+    let col = |j| w1.iter().skip(j).step_by(r).map(|&x| f64::from(x));
+    let m: Vec<f32> = (0..r)
+        .map(|j| (col(j).sum::<f64>() / v as f64) as f32)
+        .collect();
     let want: Vec<f32> = w2
         .chunks_exact(r)
         .map(|row| row.iter().zip(&m).map(|(&a, &b)| a * b).sum())

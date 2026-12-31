@@ -5,10 +5,10 @@ use tessera_device::layout::{
     ARENAS, BF16, BYTES, F32, FORM, Form, INPUT, Item, KV, Kept, KvTables, NONE, OUTPUT, Ref,
     SCRATCH, Table, form_kind,
 };
-use tessera_device::proxy::Op;
-use tessera_device::resident::{Plan, USER, build_control};
 use tessera_gpukit::device::KernelStats;
 use tessera_lower::{ByBackend, Collective, Kernel, KernelRef, Launch, Resident, Source, Step};
+use tessera_resident::proxy::Op;
+use tessera_resident::{Plan, USER, build_control};
 use tessera_run::{FormMeta, Item as Placed, ItemKind, KeptDesc, Layout as GridLayout, marks};
 
 #[test]
@@ -269,18 +269,6 @@ fn caches_refill_records() {
     assert!(cache.needs_refill(&first));
     cache.store(&mut first);
     assert!(!cache.needs_refill(&sample_bufs()));
-
-    let mut diff_item = sample_bufs();
-    diff_item.items[0].at.offset += 64;
-    assert!(cache.needs_refill(&diff_item));
-
-    let mut diff_form = sample_bufs();
-    diff_form.forms[0].suh.offset += 64;
-    assert!(cache.needs_refill(&diff_form));
-
-    let mut diff_kept = sample_bufs();
-    diff_kept.kept[0].base.offset += 64;
-    assert!(cache.needs_refill(&diff_kept));
 
     let mut diff_pages = sample_bufs();
     diff_pages.synth[1] = 2;

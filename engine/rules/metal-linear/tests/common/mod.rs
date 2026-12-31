@@ -3,13 +3,14 @@
 
 use tessera_graph::DimName::{self, Ffn, Hidden, Rows};
 use tessera_graph::{Act, Composite};
+use tessera_interp::Tensor;
 use tessera_linear as _;
 use tessera_lower::form::BF16_FORM;
-use tessera_lower::{Compute, Pins, Plan, Recipe, Scoped};
+use tessera_lower::{Compute, Device, Pins, Plan, Platform, Recipe, Scoped};
 #[allow(unused_imports)]
 pub use tessera_rule_cases::testing::{
-    any_gpu, asked, assert_cos, gpu_runs, grid, logits, m4_pro, m5_max, mock_platform, names,
-    rounded, run_floats, run_on, tuned,
+    any_gpu, asked, assert_cos, gpu_runs, grid, linear::dev_on, logits, m4_pro, m5_max,
+    mock_platform, names, rounded, run_floats, trellis::low, tuned,
 };
 use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorType, Weights};
 
@@ -27,6 +28,29 @@ pub fn entries(plan: &Plan) -> Vec<&'static str> {
 pub struct Layer {
     #[shape(Hidden, Ffn)]
     pub w: Linear,
+}
+
+/// A `plat` device with bf16 weights and bf16 compute.
+pub fn bf16_on(plat: Platform) -> Device {
+    dev_on(plat, Pins::all(BF16_FORM), Compute::Bf16)
+}
+
+/// An M5 Max with MSL bfloat.
+pub fn m5_bf16() -> Platform {
+    let mut p = m5_max();
+    p.limits.msl_bfloat = true;
+    p
+}
+
+/// `base` as an `applegpu_g17d` M5 Ultra.
+pub fn g17d_plat(base: &Platform) -> Platform {
+    Platform {
+        arch: "applegpu_g17d".into(),
+        name: "Apple M5 Ultra".into(),
+        units: 80,
+        bandwidth: 1228e9,
+        ..base.clone()
+    }
 }
 
 /// A `k` to `n` matmul, then post-op `post`.
@@ -93,6 +117,23 @@ pub fn concat_k(
         None => mm,
     };
     m.finish([(Role::Logits, &out)])
+}
+
+/// Cat-rms inputs and weights whose raw dot overflows f32.
+pub fn overflow_dot(rows: usize) -> ([Tensor; 2], [Tensor; 1]) {
+    let av = Tensor::f32(vec![rows, 64], vec![2.0f32.powi(32); rows * 64]);
+    let bv = Tensor::f32(vec![rows, 64], vec![0.0f32; rows * 64]);
+    let wv = Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128]);
+    ([av, bv], [wv])
+}
+
+/// `got` is finite and within 1e-2 of `want`, relative.
+pub fn assert_rel(got: &Tensor, want: &Tensor) {
+    for (g, w) in got.floats().unwrap().iter().zip(want.floats().unwrap()) {
+        assert!(g.is_finite(), "cat_rms overflowed");
+        let rel = (g - w).abs() / w.abs().max(1.0);
+        assert!(rel < 1e-2, "got={g} want={w} rel={rel}");
+    }
 }
 
 /// A bf16 recipe favoring `rule`, with `layer.0` on `inner`.
