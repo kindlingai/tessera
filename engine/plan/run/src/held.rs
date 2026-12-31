@@ -296,7 +296,7 @@ impl Held {
         assert!(ok, "upload_at past slot");
         let at = self.bound[slot.buffer as usize];
         self.mark_if_weight(at);
-        if matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+        if tessera_steps::fp4_shadow::source_form(slot.form.name()) {
             self.mx4_gen = self.mx4_gen.wrapping_add(1);
         }
         let back = self.all[at].backing_mut();

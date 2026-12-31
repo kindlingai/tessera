@@ -86,6 +86,9 @@ impl Run<Option<Origin>> for Size {
                 out["kv_cache_tokens"] = to.into();
             }
             out["weights"] = res.sizes.weights.into();
+            if res.sizes.shadow > 0 {
+                out["shadow"] = res.sizes.shadow.into();
+            }
             out["kv"] = res.sizes.kept.into();
             out["scratch"] = res.sizes.scratch.into();
             out["load_copy"] = res.copy.into();
@@ -416,7 +419,7 @@ pub(crate) fn check_plan_mode(
     strict: bool,
 ) -> Result<Option<String>, Stop> {
     check_buffer(plan, specs)?;
-    let held = plan.sizes.weights + plan.sizes.kept;
+    let held = plan.sizes.weights + plan.sizes.shadow + plan.sizes.kept;
     if let Some(installed) = plan.installed
         && held > installed
     {

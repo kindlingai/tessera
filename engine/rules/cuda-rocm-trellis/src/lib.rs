@@ -14,6 +14,7 @@ mod prep_fuse;
 mod prep_fuse_test;
 mod reduce;
 mod rocm_mma;
+mod shadow;
 mod trellis_geglu;
 mod tune;
 
@@ -392,6 +393,9 @@ fn eval_trellis(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, String>> {
     let Some((d, epi)) = match_trellis_site(tree, at, dense_pick_cuda_pre) else {
         return Dense::find_cuda_pre(tree, at, BLOCK, true).and_then(|r| r.err().map(Err));
     };
+    if shadow::yields_w4a16(tree, at, &d, epi) {
+        return None;
+    }
     trellis_drafts(tree, at, &d, epi)
 }
 

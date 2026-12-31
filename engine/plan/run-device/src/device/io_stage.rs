@@ -303,7 +303,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         mut sum: Grid<'_>,
     ) -> Result<(), Error> {
         self.check_ready()?;
-        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+        if !self.mx4_kn.is_empty() && tessera_steps::fp4_shadow::source_form(slot.form.name()) {
             let ptr = self.buffer(slot).device_ptr() + slot.start() as u64;
             let span = self.base.held.span(slot);
             self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;
@@ -360,7 +360,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if !self.mx4_kn.entries.is_empty() && slot.form.name() == "mxfp4" {
+        if !self.mx4_kn.is_empty() && tessera_steps::fp4_shadow::source_form(slot.form.name()) {
             let ptr = self.buffer(slot).device_ptr() + (slot.start() + offset) as u64;
             self.invalidate_mx4_kn(Some((ptr, bytes.len())), &mut sum)?;
         }
@@ -407,7 +407,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             return Ok(false);
         }
         let ptr = buf.device_ptr() + slot.start() as u64;
-        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+        if !self.mx4_kn.is_empty() && tessera_steps::fp4_shadow::source_form(slot.form.name()) {
             let span = self.base.held.span(slot);
             self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;
         }
