@@ -79,6 +79,59 @@ fn multimodal_mla_ranks() {
 }
 
 #[test]
+fn multimodal_mistral5_ranks() {
+    use tessera_models::mistral5;
+    let mut c = mistral5::Config::mistral5_small();
+    (c.stack.ffn, c.stack.max_context, c.multimodal) = (512, 32, true);
+    let hidden = c.stack.hidden as usize;
+    let g = mistral5::stepper::<mistral5::Moe>(&c);
+    let open = |(g, mt): (tessera_graph::Graph, bool), links| {
+        open_on(
+            g,
+            links,
+            (32, &Recipe::default(), &host_settings()),
+            (17, mt),
+        )
+    };
+    let emb: Vec<f32> = (0..3 * hidden)
+        .map(|i| (((i * 23 + 7) % 19) as f32 - 9.0) * 0.25)
+        .collect();
+    let vis = crate::testing::image(1, [1, 3], emb);
+    let rows = vec![
+        row(0, 2, 0),
+        row(0, 10, 1),
+        row(0, 10, 2),
+        row(0, 10, 3),
+        row(0, 5, 4),
+    ];
+    for moe_tp in [true, false] {
+        let mut ranked = lead_follow((g.clone(), moe_tp), open);
+        let (lead, mut alone) = (&mut ranked.lead, open((g.clone(), moe_tp), None));
+        lead.set_slot_visual(0, Some(vis.clone()));
+        alone.set_slot_visual(0, Some(vis.clone()));
+        let (got_vis, want_vis) = (
+            lead.last_logits(&rows).unwrap().0,
+            alone.last_logits(&rows).unwrap().0,
+        );
+        let rel = rel_err(&got_vis, &want_vis);
+        assert!(rel < 1e-4, "moe_tp={moe_tp} visual rel diff {rel}");
+        assert_eq!(
+            lead.last(&[row(0, 7, 5)]).unwrap(),
+            alone.last(&[row(0, 7, 5)]).unwrap()
+        );
+        lead.set_slot_visual(0, None);
+        alone.set_slot_visual(0, None);
+        let (got_txt, want_txt) = (
+            lead.last_logits(&rows).unwrap().0,
+            alone.last_logits(&rows).unwrap().0,
+        );
+        assert!(rel_err(&got_txt, &want_txt) < 1e-4);
+        assert!(rel_err(&got_vis, &got_txt) > 1e-3);
+        ranked.dismiss();
+    }
+}
+
+#[test]
 fn ranks_park_profile_carries() {
     let g = stepper::<PlainLatent>(&Config::hy4_small());
     let mut ranked = lead_follow(g.clone(), |g, links| open_vis(g, links, Some(2)));

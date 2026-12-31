@@ -33,6 +33,7 @@ const INKLING2_TEMPLATE: &str = r#"{%- set e = reasoning_effort if reasoning_eff
 pub(crate) struct TemplateChat {
     template: Template,
     response: ResponseParser,
+    marks: (&'static str, &'static str),
 }
 impl TemplateChat {
     pub fn new(source: &str, own: Option<ResponseParser>) -> Self {
@@ -43,7 +44,12 @@ impl TemplateChat {
         Self {
             template: chat.template.unwrap(),
             response: chat.response.unwrap(),
+            marks: ("<|image|>", "<|begin_of_image|><|image|><|end_of_image|>"),
         }
+    }
+    pub fn with_marks(mut self, marks: (&'static str, &'static str)) -> Self {
+        self.marks = marks;
+        self
     }
     pub fn glm53() -> Self {
         Self::new(GLM53_TEMPLATE, None)
@@ -72,12 +78,9 @@ impl Chat for TemplateChat {
         messages: &[Message],
         options: &RenderOptions<'_>,
     ) -> Result<(String, Vec<usize>), Error> {
-        Ok(self.template.render_multimodal(
-            messages,
-            options,
-            "<|image|>",
-            "<|begin_of_image|><|image|><|end_of_image|>",
-        )?)
+        Ok(self
+            .template
+            .render_multimodal(messages, options, self.marks.0, self.marks.1)?)
     }
     fn response(&self) -> Option<&ResponseParser> {
         Some(&self.response)
