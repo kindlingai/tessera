@@ -287,3 +287,38 @@ fn solo_pool_grow() {
         assert_eq!(e.lanes.as_ref().unwrap().pages(), want);
     }
 }
+
+#[test]
+fn admit_wait_and_warm() {
+    use crate::testing::{knob_recipe, open_toy, toy_knobs};
+    let e = toy_knobs(2, &[]);
+    assert_eq!(
+        (e.knob("batch", "admit_wait_ms", 0), e.admit_wait_ms()),
+        (None, 2)
+    );
+    let e = toy_knobs(2, &["batch:admit_wait_ms=0", "kv:exact_tail_split=0"]);
+    assert_eq!(
+        (
+            e.knob("batch", "admit_wait_ms", 0),
+            e.admit_wait_ms(),
+            e.knob("kv", "exact_tail_split", 0)
+        ),
+        (Some(0), 0, Some(0))
+    );
+    let mut eng = open_toy(8, 16384, false, &Recipe::default());
+    eng.stateful = true;
+    let ctxs = eng.warm_contexts(64, true, 64);
+    assert!(ctxs.contains(&4096) && ctxs.contains(&16384), "{ctxs:?}");
+    let mut off = open_toy(8, 16384, false, &knob_recipe(&["kv:exact_tail_split=0"]));
+    off.stateful = true;
+    assert_eq!(off.warm_contexts(64, true, 64), vec![64]);
+    let all = eng.multi_prefill_all(512, 512);
+    assert!(
+        all.contains(&(512, 4, 4)) && all.contains(&(512, 4, 1)),
+        "{all:?}"
+    );
+    assert!(
+        all.contains(&(512, 8, 8)) && all.contains(&(512, 8, 1)),
+        "{all:?}"
+    );
+}

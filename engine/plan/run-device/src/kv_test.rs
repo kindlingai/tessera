@@ -60,3 +60,57 @@ fn kept_resize_drops() {
     assert_eq!(r.held().scratch_bytes(), 1024);
     assert_eq!(&r.held().bytes(grown.kept[0].1).unwrap()[..4096], &data[..]);
 }
+
+#[test]
+fn integrated_scratch_and_kept() {
+    use crate::tiny_test::{TinyDevice, kept_info, lock_ctx};
+    use std::sync::Arc;
+    use tessera_lower::{Plan, Slot};
+    use tessera_run::Run;
+    let (_g, ctx) = lock_ctx();
+    {
+        let mut s = ctx.state();
+        (s.integrated, s.unified, s.mapped, s.memory) = (true, false, false, 64 << 30);
+    }
+    let ctl_plan = |ctl| {
+        Arc::new(Plan {
+            id: Plan::fresh(),
+            zones: vec![0, 0],
+            buffers: vec![ctl, 4096],
+            inputs: vec![Slot::floats(0, ctl / 4)],
+            ..Plan::default()
+        })
+    };
+    let mut r =
+        crate::device::Runner::<TinyDevice>::new((*ctl_plan(2048)).clone(), &Default::default())
+            .unwrap();
+    r.replan_shared(ctl_plan(16 << 10)).unwrap();
+    assert_eq!(r.held().total(), (4 << 20) + 4096);
+    drop(r);
+    let kept_plan = |kb, sb| {
+        Arc::new(Plan {
+            id: Plan::fresh(),
+            zones: vec![0, 0],
+            buffers: vec![kb, sb],
+            kept: vec![(0, Slot::floats(0, kb / 4))],
+            kept_info: vec![kept_info(1, (kb / 16) as u32, 4, 16)],
+            ..Plan::default()
+        })
+    };
+    let (base, big_scr, grown_kv) = (
+        kept_plan(8192, 2048),
+        kept_plan(8192, 4 << 20),
+        kept_plan(16384, 2048),
+    );
+    let mut r =
+        crate::device::Runner::<TinyDevice>::new((*base).clone(), &Default::default()).unwrap();
+    let payload = vec![0x3cu8; 8192];
+    r.held_mut().upload(base.kept[0].1, &payload).unwrap();
+    r.replan_shared(big_scr).unwrap();
+    r.replan_shared(Arc::clone(&grown_kv)).unwrap();
+    assert!(r.held().scratch_bytes() >= (4 << 20));
+    assert_eq!(
+        &r.held().bytes(grown_kv.kept[0].1).unwrap()[..payload.len()],
+        &payload[..]
+    );
+}
