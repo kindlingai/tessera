@@ -4,7 +4,8 @@ use super::admit::Headroom;
 use super::mode::Lone;
 use super::{BatchCore, BatchMtp, DEFAULT_SLICES};
 use crate::batch_dual::round::{Round, RoundDraft, SlotDraft};
-use crate::suffix::{DEFAULT_WIDE_CONF, SuffixCfg};
+use crate::suffix::{DEFAULT_WIDE_CONF, ProgVocab, SuffixCfg, SuffixState};
+use std::sync::Arc;
 use tessera_speculate_core::dflash_beam::{
     DEFAULT_CHAIN_CONF as BEAM_CHAIN_CONF, DEFAULT_FORK_GAP as BEAM_FORK_GAP,
     DEFAULT_PASSES as BEAM_PASSES, DEFAULT_WIDTH as BEAM_WIDTH,
@@ -50,8 +51,8 @@ tessera_lower::knob_table! {
     tree_gumbel_mix = 0, knob 0..=1000;
     tree_min_prob = 0, knob 0..=1000;
     tree_cost_prune = 0, knob 0..=1;
-    // 0 = auto, 1 = off, 2 = fixed, 3 = adaptive.
-    draft_mode = 0, knob 0..=3;
+    // 0=auto, 1=off, 2=fixed, 3=adaptive, 4=no-skip.
+    draft_mode = 0, knob 0..=4;
     draft_chain = 1, knob 1..=3;
     chain_conf = 50, knob 0..=100;
     chain_refill = 0, knob 0..=1;
@@ -167,6 +168,19 @@ impl BatchCore<'_> {
     pub(crate) fn grown(&self, pages: usize) -> usize {
         pages * self.pool[0] / 100
     }
+
+    /// Builds a suffix tracker with the batch progression vocabulary.
+    pub fn suffix_state(&self, cfg: SuffixCfg, history: &[u32]) -> SuffixState {
+        SuffixState::new(cfg, history).with_prog_vocab(self.prog_vocab.clone())
+    }
+}
+
+impl<'a, D: SlotDraft<'a>> Round<'a, D> {
+    /// Attaches a digit vocabulary for progression suffix bypass.
+    pub fn with_prog_vocab(mut self, vocab: Option<Arc<ProgVocab>>) -> Self {
+        self.core.prog_vocab = vocab;
+        self
+    }
 }
 
 /// `Lone` with `spec:solo_least` and `spec:tail_answers`.
@@ -182,6 +196,9 @@ impl BatchMtp<'_> {
     /// Takes runtime knobs. `--max-batch-rows` goes after.
     pub fn with_knobs(mut self, knob: impl Fn(&str, &str) -> Option<usize>) -> Self {
         self.core.tune(&knob);
+        if let Some(o) = knob("batch", "prefill_order") {
+            self.cfg.prefill_order = o.min(2);
+        }
         if self.draft.dual.is_none() {
             self.cfg.tune_spec_len(&knob);
             self.draft.batch_depth = knob("spec", "batch_depth").unwrap_or(0);
@@ -220,6 +237,8 @@ pub(crate) fn policy_of<'a, D: SlotDraft<'a>>(r: &mut Round<'a, D>) -> Policy {
         residual: core.residual_verify,
         draft_temp_cap_milli: core.draft_temp_cap_milli,
         draft_off: core.draft_off,
+        pack: core.pack,
+        prefill_order: r.cfg.prefill_order,
         headroom: core.headroom,
         chain_cfg,
         chain_max_batch,
@@ -244,6 +263,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     if let Some(wide_conf) = r.draft.wide_conf() {
         *wide_conf = policy.wide_conf;
     }
+    r.cfg.prefill_order = policy.prefill_order;
     let core = &mut r.core;
     core.prefill_chunk = policy.chunk;
     core.prefill_rows = (policy.prefill_rows > 0).then_some(policy.prefill_rows);
@@ -253,6 +273,7 @@ pub(crate) fn policy_set<'a, D: SlotDraft<'a>>(policy: Policy, r: &mut Round<'a,
     core.residual_verify = policy.residual;
     core.draft_temp_cap_milli = policy.draft_temp_cap_milli;
     core.draft_off = policy.draft_off;
+    core.pack = policy.pack;
     if core.headroom != policy.headroom {
         core.set_headroom(policy.headroom);
     }
@@ -269,6 +290,12 @@ impl<'a, D: RoundDraft<'a>> Round<'a, D> {
     /// Swaps live knobs in place without dropping batch state.
     pub fn apply_knobs(&mut self, knobs: &tessera_lower::Knobs, chunk: Option<usize>) {
         self.core.apply_knobs(knobs, chunk);
+        self.cfg.prefill_order = self
+            .core
+            .target
+            .knob("batch", "prefill_order")
+            .unwrap_or(0)
+            .min(2);
         D::swap_knobs(self);
     }
 
