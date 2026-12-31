@@ -19,6 +19,8 @@ tessera_lower::knob_table! {
     products = 16, knob 1..=1024;
     // Cores split the rows up to this many per slot.
     slot_rows = 1, knob 0..=1024;
+    // Lines with the cost of one segment.
+    pass_lines = 80, knob 0..=65536;
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -62,14 +64,27 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         a.queries
     };
-    // The rows of a pass share each read.
-    let halves = std::iter::successors(Some(own_rows), |n| (*n > 1).then_some(n / 2));
-    let text = halves.into_iter().find_map(|rows| {
+    // More rows share reads, but leave less OCM.
+    let heads = if by_row { a.heads } else { a.heads / cores };
+    let mut best: Option<(f64, &'static str)> = None;
+    let mut rows = own_rows;
+    while rows > 0 {
+        let pass = tune.pass_lines() as f64 / (rows * heads) as f64;
+        if best.is_some_and(|(cost, _)| cost <= pass) {
+            break;
+        }
         let mut params = params.to_vec();
         params.push(("rows", rows));
-        KERNEL.largest_with(tree, &params, &consts, "products", products)
-    });
-    let (text, _) = text?;
+        if let Some((text, fit)) = KERNEL.largest_with(tree, &params, &consts, "products", products)
+        {
+            let cost = pass + 1.0 / fit as f64;
+            if best.is_none_or(|(least, _)| cost < least) {
+                best = Some((cost, text));
+            }
+        }
+        rows /= 2;
+    }
+    let (_, text) = best?;
     let kept = a.segments * keys * a.kv_heads * a.width;
     let len = site.out();
     let load = Load {
