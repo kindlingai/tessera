@@ -4716,6 +4716,7 @@ dependencies = [
  "tessera-models",
  "tessera-recipe",
  "tessera-registry",
+ "tessera-routes",
  "tessera-rules",
  "tessera-run",
  "tessera-run-device",

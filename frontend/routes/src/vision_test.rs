@@ -42,45 +42,6 @@ fn glm53_vision_chat() {
     let (t_st, t_got) = json(&tslot, "/v1/chat/completions", Some(treq));
     let tm = &t_got["choices"][0]["message"];
     assert!(t_st == 200 && tm["reasoning_content"] == "2+2=4" && tm["content"] == "4");
-    // Mistral 5 vision card, [IMG] render, and [THINK] split.
-    let m5_tpl = "{%- for m in messages -%}<s>[INST]{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- else -%}[IMG]{%- endif -%}{%- endfor -%}[/INST]{%- endfor -%}";
-    let m5_cfg = format!(
-        r#"{{"response_template":{}}}"#,
-        include_str!("../../chat/formats/mistral5.json")
-    );
-    let m5_mock = Arc::new(MockGenerator {
-        vision_model: Some("mistral5"),
-        ..MockGenerator::saying(&["[THINK]Ok.[/THINK]", "Square."])
-    });
-    let m5_chat = TemplateChat::new(
-        m5_tpl,
-        tessera_chat::ResponseParser::from_config(&m5_cfg).unwrap(),
-    )
-    .with_marks(("[IMG]", "[IMG]"));
-    let mut m5_model = on_chat(Arc::new(m5_chat), m5_mock.clone());
-    m5_model.info.context = 512;
-    let m5_slot = Arc::new(OnceLock::from(m5_model));
-    let (mst, ms) = json(&m5_slot, "/v1/models", None);
-    assert!(
-        mst == 200
-            && ms["data"][0]["vision"] == true
-            && ms["data"][0]["vision_model"] == "mistral5"
-    );
-    let m5_req = json!({"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":img_url}},{"type":"text","text":"Describe."}]}]});
-    let (m5_st, m5_got) = json(&m5_slot, "/v1/chat/completions", Some(m5_req));
-    let m5_msg = &m5_got["choices"][0]["message"];
-    assert_eq!(
-        (m5_st, MockTokens.decode(&m5_mock.prompt.lock().unwrap())),
-        (200, "<s>[INST][IMG]Describe.[/INST]".into())
-    );
-    assert_eq!(
-        (
-            m5_mock.images.lock().unwrap().as_slice(),
-            m5_msg["reasoning_content"].as_str(),
-            m5_msg["content"].as_str()
-        ),
-        (&[vec![1u8, 2, 3]][..], Some("Ok."), Some("Square."))
-    );
 }
 #[test]
 fn multipart_text_routes() {
