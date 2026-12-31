@@ -5,7 +5,7 @@ use crate::{Grid, pause_grid};
 use tessera_gpukit::device::{Device, DeviceBuffer, cached_source};
 use tessera_gpukit::launch::{KernelArgs, Launch, launch_grid};
 use tessera_gpukit::{Error as GpuError, backend::Backend};
-use tessera_mem::{Backing, DType};
+use tessera_mem::DType;
 use tessera_run::{Error, KvBulkOp, KvShiftOp, held::Held};
 const SOURCE: &str = include_str!("shift.cu");
 const THREADS: u32 = 256;
@@ -36,7 +36,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
     ) -> Result<u64, Error> {
         if slot.as_ref().is_none_or(|b| b.size() < need.max(16)) {
             pause_grid(sum)?;
-            ctx.finish()?;
+            slot.is_some().then(|| ctx.finish()).transpose()?;
             *slot = Some(DeviceBuffer::alloc(ctx, need.max(16).next_power_of_two())?);
         }
         Ok(slot.as_ref().expect("allocated").device_ptr())
@@ -74,7 +74,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> KvShifter<D> {
                 || slot
                     .start()
                     .checked_add(span)
-                    .is_none_or(|e| e > buf.bytes())
+                    .is_none_or(|e| e > buf.size())
             {
                 return Ok(false);
             }

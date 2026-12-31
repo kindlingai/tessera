@@ -15,13 +15,14 @@ use tessera_graph::DimName::{Context, Embedding, Picks, Rows, Segments, Seqs};
 use tessera_graph::{Graph, Role};
 use tessera_interp::Tensor;
 use tessera_lower::{Cache, Device, Recipe, Settings, Slot, Wants, Weight};
-pub(crate) use tessera_run::SharedSum;
-use tessera_run::{Run, SharedTransport, Sum, TapStageOp, open};
+use tessera_run::{Run, Sum, TapStageOp, open};
+pub(crate) use tessera_run_rank::SharedSum;
+use tessera_run_rank::SharedTransport;
 use tessera_speculate_core::dflash_beam::{
-    BeamCfg, BeamState, attach_beam_outputs, has_cached_entry,
+    BeamCfg, BeamState, attach_beam_outputs, has_cached_chain_entry, has_cached_entry,
 };
 use tessera_speculate_core::dflash_ttt::{
-    TttCfg, TttState, attach_outputs, draft_outputs, wide_outputs,
+    TttCfg, TttState, attach_outputs, draft_outputs, refill_chain_entry, wide_outputs,
 };
 pub(crate) use tessera_speculate_core::dfly::DflyCopy as D2dCopy;
 use tessera_speculate_core::ple::{PleState, agree_ple_mode};
@@ -271,12 +272,14 @@ pub struct Drafter {
     pub(crate) wide_k: Option<usize>,
     pub(crate) wide_cached: bool,
     pub(crate) wide_launches: u64,
+    pub(crate) chain_refill: Option<(usize, usize)>,
     pub(crate) last_k: usize,
     tap_width: usize,
     pub(crate) mask_token: u32,
     pub(crate) causal: bool,
     pub(crate) attend_tree: bool,
     pub(crate) selector_k: Option<usize>,
+    pub(crate) has_cached_chain: bool,
     pub(crate) has_conf: bool,
     pub(crate) has_markov: bool,
     pub(crate) has_logits: bool,
@@ -432,7 +435,10 @@ impl Drafter {
             Some((wb, wk, wc)) if wb <= context => (Some(wb), Some(wk), wc),
             _ => (None, None, false),
         };
+        let chain_refill =
+            refill_chain_entry(&graph, block, draft_k).filter(|&(_, r)| r + block <= context);
         let has_cached = has_cached_entry(&graph);
+        let has_cached_chain = has_cached_chain_entry(&graph);
         let ttt_cfg = TttCfg::from_knob(|k, n| recipe.shape.get(k, n));
         let ttt_out = attach_outputs(&mut graph, ttt_cfg, place.map(|p| &p.parts));
         let beam_cfg = BeamCfg::from_knob(|k, n| recipe.shape.get(k, n));
@@ -537,12 +543,14 @@ impl Drafter {
             wide_k,
             wide_cached,
             wide_launches: 0,
+            chain_refill,
             last_k: draft_k,
             tap_width,
             mask_token,
             causal: false,
             attend_tree,
             selector_k,
+            has_cached_chain,
             has_conf,
             has_markov,
             has_logits,

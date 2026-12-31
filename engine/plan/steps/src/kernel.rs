@@ -12,7 +12,7 @@ use std::ops::Deref;
 use std::sync::{Arc, OnceLock, RwLock};
 use tessera_graph::ZoneKind;
 use tessera_graph::{DType, DimName, Order};
-use tessera_mem::Backend;
+use tessera_platform::backend::Backend;
 use tessera_platform::platform::LowerPlatform;
 use tessera_work::Load;
 
@@ -630,6 +630,27 @@ impl KernelRef {
             entry: OnceLock::new(),
             identity: OnceLock::new(),
         }))
+    }
+
+    /// Whether it launches generated text that `platform` cannot compile.
+    fn uncompiled(&self, platform: &LowerPlatform) -> bool {
+        Backend::named(&platform.backend).is_some_and(|b| !b.generated())
+            && !self.needs().compiler
+            && !self.crosses()
+            && self.runs_on() == ZoneKind::Gpu
+    }
+
+    /// Whether `platform` can run this kernel.
+    pub fn fits(&self, platform: &LowerPlatform) -> bool {
+        self.needs().fits(platform) && !self.uncompiled(platform)
+    }
+
+    /// Why `platform` cannot run this kernel, if it cannot.
+    pub fn mismatch(&self, platform: &LowerPlatform) -> Option<String> {
+        if self.uncompiled(platform) {
+            return Some(format!("{} needs hand-written text", platform.backend));
+        }
+        self.needs().mismatch(platform)
     }
 
     /// Cached `(entry, source_hash, is_generated)` for this kernel.

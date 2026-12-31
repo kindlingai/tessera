@@ -277,8 +277,8 @@ fn v2_launch_notes() {
     let t = launch(model.clone(), Some(overlays), "");
     let u = launch(model, None, "");
     assert!(t == ["tesserax: Tuned recipe"] && u == ["tesserax: Not tuned for this machine"]);
-    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": "."}}]});
-    assert!(launch(model, None, "").is_empty());
+    let model = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "lt"}, "base": {"serve": {"task": "embed"}}, "variants": [{"name": "k4", "weights": {"path": ".", "extra_magnets": {"draft": "magnet:?xt=urn:btih:x"}}}]});
+    assert!(launch(model, None, "--draft /x").is_empty());
 }
 #[test]
 fn hub_open_forwards_manifest() {
@@ -297,7 +297,7 @@ fn hub_open_forwards_manifest() {
     let (flags, o) = (ws(&raw), src.options(&ws(&raw)).unwrap());
     assert!(src.fetched.as_deref() == Some(demo.as_path()) && o.model == demo);
     assert!(o.manifest() == Some("k2") && o.also.len() == 1 && o.also[0].model == other);
-    assert_eq!(o.also[0].manifest(), Some("k4"));
+    assert!(o.also[0].manifest() == Some("k4") && o.name.as_deref() == Some("acme/demo"));
     let doc = json!({"schema": "2.0.1", "kind": "model", "model": {"id": "ov", "native_max_model_len": 4096}, "variants": [{"name": "k3", "default": true, "serve": {"manifest": "k3"}, "weights": {"hf": format!("acme/demo@{sha}")}}]});
     let mut rec = open_dir(&recipe_dir("hub-manifest-override", &[("model.json", doc)]));
     rec.cache = Some(cache);

@@ -161,20 +161,30 @@ impl<H: Host> Batch<'_, H> {
 
     /// Target position before prompt end for reuse or YOCO.
     fn exact_target(&self, seq: &Seq, fed: usize) -> Option<usize> {
-        let bounded = self.engine.bounded_plan().is_some();
-        if bounded || seq.prompt_len < 2 {
+        if seq.prompt_len < 2 {
             return None;
         }
+        let bounded = self.engine.bounded_plan().is_some();
         let yoco = if self.decoding() == 0 {
             self.engine.yoco_tail()
         } else {
             0
         };
-        let exact = usize::from(self.exact_reuse()) * exact_tail_split(&*self.engine);
+        let exact = usize::from(!bounded && self.exact_reuse()) * exact_tail_split(&*self.engine);
         if exact == 0 && yoco == 0 {
             return None;
         }
-        let chunk = self.rows().1.saturating_sub(self.decoding()).max(1);
+        let mut chunk = self.rows().1.saturating_sub(self.decoding()).max(1);
+        if let Some(plan) = self.engine.bounded_plan() {
+            let bcap = if fed == seq.fed {
+                self.engine
+                    .bounded_chunk_cap(seq.slot)
+                    .unwrap_or(plan.config.slack)
+            } else {
+                plan.config.slack
+            };
+            chunk = chunk.min(bcap).max(1);
+        }
         let split = yoco_tail_split(seq.prompt_len, seq.start_pos, fed, (chunk, yoco, exact));
         if split == 0 {
             return None;
@@ -185,7 +195,8 @@ impl<H: Host> Batch<'_, H> {
             1
         };
         let target = seq.prompt_len.saturating_sub(off);
-        let page_cut = if self.engine.stateful()
+        let page_cut = if !bounded
+            && self.engine.stateful()
             && self.engine.has_kv_store()
             && let Some(p) = self.engine.lanes().map(|l| l.page)
             && p > 0
@@ -654,7 +665,10 @@ impl<H: Host> Batch<'_, H> {
         let n = rows.len();
         let s = &self.active[at];
         let (fed0, sent0) = (s.fed, s.prompt_lp_sent);
-        let plan = PromptLpPlan::of(fed0, n, s.prompt_len, s.request.max_tokens, sent0);
+        let mut plan = PromptLpPlan::of(fed0, n, s.prompt_len, s.request.max_tokens, sent0);
+        // Targets stop at the last prompt token, before forced ones.
+        let end = s.request.tokens.len().saturating_sub(fed0 + 1);
+        plan.score_n = plan.score_n.min(end);
         if plan.pick_n == 0 || (plan.is_last && !plan.need_gen && plan.scored() == 0) {
             let mut seq = self.active.swap_remove(at);
             (seq.sink)(Event::Done(Reason::Length));

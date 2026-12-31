@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! CUDA and ROCm trellis matmul rules. Linking registers them.
 
 mod chain;
@@ -324,10 +325,11 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     } else {
         0
     };
-    let dec_tma = tile < 32
-        && tune.dec_tma() != 0
-        && ((d.k2 == 8 && !is_mul1_f16(d.book) && !is_q7x(d.book))
-            || (is_mul1_f16(d.book) && matches!(d.k2, 8 | 10 | 12) && !m1f_db_off));
+    let dec_tma = tune.dec_tma() != 0
+        && ((tile == 32 && mma::is_dtr_spec(d.k2, d.book))
+            || (tile < 32
+                && ((d.k2 == 8 && !is_mul1_f16(d.book) && !is_q7x(d.book))
+                    || (is_mul1_f16(d.book) && matches!(d.k2, 8 | 10 | 12) && !m1f_db_off))));
     let m1f_db = is_mul1_f16(d.book)
         && tile < 32
         && ((d.k2 == 12 && tune.m1f_db() != 0) || (dec_tma && matches!(d.k2, 8 | 10 | 12)));
@@ -339,6 +341,9 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
     }
     .or_else(|| tune.min_blocks())
     .map(|v| v as u32);
+    let early = tree.weighed(d.w)
+        && d.turn
+            .is_none_or(|[su, sv]| tree.weighed(su) && tree.weighed(sv));
     let mma = TrellisMma {
         m,
         n,
@@ -359,6 +364,7 @@ fn trellis_drafts(tree: &Tree, at: T, d: &Dense, epi: Epi) -> Option<Result<Vec<
         epi: epi.mode,
         o_bf16: epi.o_bf16,
         pre_rotated: d.pre_rotated,
+        early,
         form: d.form,
     };
     Some(Ok(vec![trellis_mma_epi_draft(d, epi, mma)]))
@@ -449,6 +455,7 @@ pub(crate) fn prep_entry(dual: bool, mx8: bool, x_bf16: bool) -> &'static str {
     launches = cast_bf16_launches,
     load = cast_bf16_load,
     load_key = tessera_lower::load_key((self.len, self.min_blocks)),
+    pdl,
 )]
 pub struct PtrCastBf16 {
     pub(crate) len: usize,

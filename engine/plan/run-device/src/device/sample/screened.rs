@@ -12,7 +12,7 @@ const THREADS: u32 = 256;
 const TILE: usize = 256;
 const WARPS: usize = 8;
 const CAP: usize = 65_536;
-const MAX_REQ: usize = 32;
+const MAX_REQ: usize = 64;
 const SCR_PARAM: usize = 32;
 
 /// Device pointers and geometry of one `cuda_dh_screen_ab` launch.
@@ -33,14 +33,7 @@ pub(crate) struct Samplers<D: Device> {
     screened: Option<Screened<D>>,
 }
 
-impl<D: Device> Default for Samplers<D> {
-    fn default() -> Self {
-        Self {
-            plain: None,
-            screened: None,
-        }
-    }
-}
+crate::device_default!(Samplers, plain, screened);
 
 /// Cached kernels and scratch buffers for exact screened sampling.
 struct Screened<D: Device> {

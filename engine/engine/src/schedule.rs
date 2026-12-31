@@ -115,10 +115,15 @@ impl Engine {
                     push(&sample, &picks, wants, true);
                     push(&sample, &picks, logits_wants, true);
                 }
-                let per_slot = self.warm_per_slot();
+                let (solo, cap) = (self.warm_solo_per_slot(), self.warm_per_slot());
                 let mut segs = 1usize;
                 while rows > segs && segs < self.slots {
-                    if rows <= self.launch_bucket(segs.saturating_mul(per_slot)) {
+                    let lim = if segs == 1 {
+                        solo
+                    } else {
+                        segs.saturating_mul(cap)
+                    };
+                    if rows <= self.launch_bucket(lim) {
                         let (seg_rows, seg_picks) =
                             sample_at(rows, false, segs, self.context, context);
                         push(&seg_rows, &seg_picks, wants, peek);
@@ -313,7 +318,32 @@ impl Host for Engine {
     fn load_weight(&mut self, at: u32, w: &Weight) -> Result<(), Error> {
         Engine::load_weight(self, at, w)
     }
+    fn steer_slot(
+        &mut self,
+        slot: u32,
+        steering: tessera_engine_hooks::steering::SteerSelection,
+    ) -> Result<(), Error> {
+        Engine::steer_slot(self, slot, steering)
+    }
     fn ready(&mut self) -> Result<(), Error> {
         Engine::ready(self)
+    }
+}
+
+impl crate::Engine {
+    /// Decodes greedily after `request.tokens`, one event per token.
+    pub fn generate(
+        &mut self,
+        request: crate::Request,
+        emit: &mut dyn FnMut(crate::Event),
+    ) -> Result<(), crate::Error> {
+        let (events, taken) = std::sync::mpsc::channel();
+        let mut batch = Batch::new(self, Box::new(Fair));
+        batch.submit(request, Box::new(move |e| events.send(e).is_ok()));
+        while batch.step()? {
+            taken.try_iter().for_each(&mut *emit);
+        }
+        taken.try_iter().for_each(emit);
+        Ok(())
     }
 }

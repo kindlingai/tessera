@@ -38,6 +38,8 @@ pub enum Home {
         index: u32,
         room: usize,
         info: KeptInfo,
+        /// Maximum pool pages when sized by `kept_alloc_rows`, else `0`.
+        pool_max_pages: usize,
     },
     /// Written by an op. Its buffer may be reused.
     Temp,
@@ -57,7 +59,7 @@ pub struct Value {
     pub share: Option<Share>,
     pub dims: u8,
     pub shape: [u32; 4],
-    /// Exact byte span when tighter than `form.bytes(len)`.
+    /// Byte span when it differs from `form.bytes(len)`.
     pub bytes: Option<usize>,
 }
 

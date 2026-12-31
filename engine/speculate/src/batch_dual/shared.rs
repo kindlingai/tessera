@@ -2,7 +2,7 @@ use super::interleave::{Cooldown, Interleave};
 use crate::batch_spec::{ActiveSeq, Admitted, BatchCore};
 use crate::dual::DualSelector;
 use crate::spec_len::{CostModel, SpecLen};
-use tessera_engine_hooks::{Error, ExactAdopt, Hooks, Kept, Lanes, Row, TapsBuf};
+use tessera_engine_hooks::{Error, Hooks, Kept, Lanes, Row, TapsBuf};
 use tessera_lower::Writer;
 use tessera_speculate_core::adaptive::{BatchAdaptive, SlotRates};
 pub(crate) use tessera_speculate_core::adaptive::{alloc_batch_drafts, init_adaptive, taps_slice};
@@ -144,7 +144,7 @@ pub fn dual_shrink_pool(core: &mut BatchCore<'_>, peer: &mut impl KeptPeer) -> R
     dual_shrink_pool_raw(&mut *core.target, &mut core.kept, peer, pct, idle)
 }
 
-pub(crate) fn dual_with_growth<P: KeptPeer>(
+pub fn dual_with_growth<P: KeptPeer>(
     core: &mut BatchCore<'_>,
     peer: &mut P,
     grow: impl FnMut(&mut BatchCore<'_>, &mut P) -> Result<(), Error>,
@@ -280,7 +280,7 @@ fn sync_kept_copies(
     res
 }
 
-pub(crate) fn dual_ensure_pages(
+pub fn dual_ensure_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     rows: &[Row],
@@ -295,7 +295,7 @@ pub(crate) fn dual_ensure_pages(
     })
 }
 
-pub(crate) fn dual_ensure_slot_pages(
+pub fn dual_ensure_slot_pages(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     slot: u32,
@@ -314,13 +314,14 @@ pub(crate) fn dual_ensure_slot_pages(
     })
 }
 
-pub(crate) fn admit_dual_queue<T: Default>(
+/// Admits waiting requests with their kept adopts.
+pub fn admit_kept_queue(
     core: &mut BatchCore<'_>,
     peer: &mut impl KeptPeer,
     already_busy: bool,
     reuse: bool,
-    mut try_admit: impl FnMut(&mut Kept, &[u32], usize) -> Option<(u32, T)>,
-) -> Result<Vec<(Admitted, T)>, Error> {
+) -> Result<Vec<Admitted>, Error> {
+    let exact = reuse && core.target.exact_tail_reusable();
     let mut out = Vec::new();
     let c_max = core.target.bounded_c_max();
     while let Some(raw_len) = core.waiting.front().map(|(r, _)| r.tokens.len()) {
@@ -337,48 +338,26 @@ pub(crate) fn admit_dual_queue<T: Default>(
             already_busy || !out.is_empty(),
             core.target.lanes().is_some() && c_max.is_none(),
         );
-        let limit_of = |r: &tessera_engine_hooks::Request| {
-            let ok = reuse && r.visual.is_none() && r.prompt_logprobs.is_none();
-            usize::from(ok) * r.tokens.len().saturating_sub(1)
-        };
-        let extra = match (&mut core.kept, core.waiting.front()) {
-            (Some(k), Some((req, _))) => {
-                let toks = &req.tokens[..front_len];
-                k.admit_need(toks, limit_of(req).min(front_len), 0)
-            }
-            _ => front_len,
-        };
-        let Some((slot, meta)) = core.admit_front((gated, busy, extra), |kept, req| {
-            try_admit(kept, &req.tokens, limit_of(req))
+        let (req, _) = core.waiting.front().expect("waiting request");
+        let ok = reuse && req.visual.is_none() && req.prompt_logprobs.is_none();
+        let limit = usize::from(ok) * raw_len.saturating_sub(1);
+        let ns = req.steering.namespace;
+        let extra = core.kept.as_mut().map_or(front_len, |k| {
+            k.admit_need(&req.tokens[..front_len], limit.min(front_len), 0, ns)
+        });
+        let Some((slot, adopt)) = core.admit_front((gated, busy, extra), |kept, req| {
+            kept.admit_scoped(&req.tokens, limit, (exact, 0), ns)
+                .map(|a| (a.slot, a))
         }) else {
             break;
         };
-        out.push((core.pop_admitted(0, slot, ExactAdopt::plain(slot, 0)), meta));
-    }
-    Ok(out)
-}
-
-/// Admits waiting requests with their kept adopts.
-pub(crate) fn admit_kept_queue(
-    core: &mut BatchCore<'_>,
-    peer: &mut impl KeptPeer,
-    busy: bool,
-    reuse: bool,
-) -> Result<Vec<Admitted>, Error> {
-    let exact = reuse && core.target.exact_tail_reusable();
-    let rows = admit_dual_queue(core, peer, busy, reuse, |kept, tokens, limit| {
-        kept.admit_any(tokens, limit, (exact, 0))
-            .map(|a| (a.slot, a))
-    })?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (item, adopt) in rows {
-        out.push(Admitted { adopt, ..item });
+        out.push(core.pop_admitted(0, slot, adopt));
     }
     Ok(out)
 }
 
 /// Feeds one verified round to the draft trackers.
-pub(crate) fn observe_verified(
+pub fn observe_verified(
     adaptive: &mut BatchAdaptive,
     (seq, rates, spec): (&mut ActiveSeq, &mut SlotRates, &mut SpecLen),
     (n, acc): (usize, usize),
@@ -455,7 +434,7 @@ impl DualCfg {
     }
 
     /// Re-derives `spec_len` from the boot policy, keeping learned timing.
-    pub(crate) fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
+    pub fn tune_spec_len(&mut self, knob: &dyn Fn(&str, &str) -> Option<usize>) {
         let timing = *self.spec_len.timing();
         let mut next = self.boot_spec.tuned(knob);
         next.sync_timing(&timing);
@@ -474,7 +453,7 @@ impl DualCfg {
 }
 
 /// Syncs learned step timing across `cfg` and active slots.
-pub(crate) fn sync_round_spec<S>(
+pub fn sync_round_spec<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -486,7 +465,7 @@ pub(crate) fn sync_round_spec<S>(
 }
 
 /// Applies one tagged single- or multi-slot timing sample.
-pub(crate) fn apply_round_timing<S>(
+pub fn apply_round_timing<S>(
     cfg: &mut DualCfg,
     active: &mut [super::round::Slot<S>],
     timing: &mut crate::spec_len::StepTiming,
@@ -517,7 +496,7 @@ pub(crate) fn apply_round_timing<S>(
 }
 
 /// Counts fixed rows, slots, and expected tokens outside `in_jobs`.
-pub(crate) fn fixed_batch_stats<S>(
+pub fn fixed_batch_stats<S>(
     cfg: &DualCfg,
     active: &[super::round::Slot<S>],
     max_ctx: usize,
@@ -537,7 +516,7 @@ pub(crate) fn fixed_batch_stats<S>(
 }
 
 /// Packs one single-slot or batched verify/draft timing sample.
-pub(crate) fn pack_round_timing(
+pub fn pack_round_timing(
     (s_count, rows, max_f, block): (usize, usize, usize, usize),
     (adaptive, any_draft, steady_all, verify_cold, draft_cold): (bool, bool, bool, bool, bool),
     (verify_ms, draft_ms): (f64, f64),
@@ -567,7 +546,7 @@ pub(crate) fn pack_round_timing(
 
 impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
     /// Warms PLE entries for live anchor (and draft) rows.
-    pub(crate) fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
+    pub fn warm_ple_rows(&mut self, finished: Option<&[bool]>, with_drafts: bool) {
         if !self.core.target.has_ple() {
             return;
         }
@@ -593,7 +572,61 @@ impl<'a, D: super::round::SlotDraft<'a>> super::round::Round<'a, D> {
         }
     }
 
-    pub(crate) fn warm_ple(&mut self, finished: Option<&[bool]>) {
+    pub fn warm_ple(&mut self, finished: Option<&[bool]>) {
         self.warm_ple_rows(finished, true);
+    }
+}
+
+impl<'a, D: super::round::RoundDraft<'a>> super::round::Round<'a, D> {
+    /// Runs tap-free prefill if every slice skips taps.
+    pub fn fill_if_no_taps(
+        &mut self,
+        rows: &[Row],
+        packed: &[super::round::Packed<D::Pre>],
+        floors: impl FnOnce(&mut D) -> &mut [usize],
+    ) -> Result<bool, Error> {
+        if packed
+            .iter()
+            .any(|s| D::taps_at(self, &s.seq, s.pos0 + s.len))
+        {
+            return Ok(false);
+        }
+        let early = self.core.target.yoco_tail() > 0
+            && packed.iter().all(|s| {
+                let need = D::yoco_tail(self, &s.seq);
+                need > 0 && s.seq.request.tokens.len().saturating_sub(s.pos0 + s.len) >= need
+            });
+        fill_yoco_prefill(
+            self.core.target,
+            rows,
+            packed,
+            Some(floors(&mut self.draft)),
+            early,
+        )?;
+        Ok(true)
+    }
+}
+
+/// Fills a tap-free prefill batch, using `Wants::EARLY` when `early`.
+pub(crate) fn fill_yoco_prefill<P>(
+    target: &mut dyn Hooks,
+    rows: &[Row],
+    packed: &[super::round::Packed<P>],
+    slot_floor: Option<&mut [usize]>,
+    early: bool,
+) -> Result<(), Error> {
+    if early {
+        let tail = target.yoco_tail();
+        if tail > 1
+            && let Some(floors) = slot_floor
+        {
+            for s in packed {
+                let f = &mut floors[s.seq.slot as usize];
+                *f = (*f).max(s.pos0 + s.len + tail - 1);
+            }
+        }
+        target.fill_early_local(rows)
+    } else {
+        target.fill_local(rows)
     }
 }

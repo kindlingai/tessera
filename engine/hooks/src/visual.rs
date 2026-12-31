@@ -87,8 +87,22 @@ pub(crate) fn fillable(role: Role) -> bool {
             | Role::Visual
             | Role::VisualMask
             | Role::FramePositions
+            | Role::Steer
             | Role::SlotBias
     )
+}
+
+/// Whether any row lands in an active visual span.
+pub fn has_visual_rows(slot_visual: &[Option<VisualPrompt>], rows: &[Row]) -> bool {
+    if slot_visual.iter().all(Option::is_none) {
+        return false;
+    }
+    rows.iter().any(|r| {
+        slot_visual
+            .get(r.slot as usize)
+            .and_then(Option::as_ref)
+            .is_some_and(|v| v.embed_at(r.position).is_some())
+    })
 }
 
 /// Fills a multimodal visual or M-RoPE input port.

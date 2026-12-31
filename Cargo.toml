@@ -12,6 +12,7 @@ members = [
     "engine/ir/*",
     "engine/models/*",
     "engine/plan/*",
+    "engine/plan/run/rank",
     "engine/registry",
     "engine/rules/*",
     "engine/settings",
@@ -19,6 +20,7 @@ members = [
     "engine/speculate/cases",
     "engine/speculate/core",
     "engine/speculate/draft",
+    "engine/speculate/flash",
     "engine/speculate/tree",
     "examples/recipes/*/model",
     "frontend/*",
@@ -86,6 +88,8 @@ tessera-frontend-registry = { path = "frontend/registry" }
 tessera-frontend-settings = { path = "frontend/settings" }
 tessera-dl = { path = "engine/gpu/dl" }
 tessera-ax8860 = { path = "engine/gpu/ax8860" }
+tessera-ax8860-axk = { path = "engine/rules/ax8860-axk" }
+tessera-ax8860-linear = { path = "engine/rules/ax8860-linear" }
 tessera-gpukit = { path = "engine/gpu/gpukit" }
 tessera-bundle = { path = "frontend/bundle/bundle" }
 tessera-bundle-core = { path = "frontend/bundle/core" }
@@ -99,6 +103,7 @@ tessera-loopguard = { path = "frontend/loopguard" }
 tessera-graph = { path = "engine/ir/graph" }
 tessera-graph-passes = { path = "engine/ir/graph-passes" }
 tessera-guest = { path = "engine/rules/guest" }
+tessera-ibv = { path = "engine/ir/ibv" }
 tessera-interp = { path = "engine/ir/interp" }
 tessera-host = { path = "engine/plan/host" }
 tessera-jit = { path = "engine/plan/jit" }
@@ -150,12 +155,15 @@ tessera-linear = { path = "engine/rules/linear" }
 tessera-metal-attention = { path = "engine/rules/metal-attention" }
 tessera-metal-attention-tx = { path = "engine/rules/metal-attention-tx" }
 tessera-metal-delta = { path = "engine/rules/metal-delta" }
+tessera-metal-ds41 = { path = "engine/rules/metal-ds41" }
 tessera-metal-flash = { path = "engine/rules/metal-flash" }
 tessera-metal-kernels = { path = "engine/rules/metal-kernels" }
 tessera-metal-linear = { path = "engine/rules/metal-linear" }
+tessera-metal-linear-tx = { path = "engine/rules/metal-linear-tx" }
 tessera-metal-mhc = { path = "engine/rules/metal-mhc" }
 tessera-metal-trellis = { path = "engine/rules/metal-trellis" }
 tessera-metal-trellis-a8 = { path = "engine/rules/metal-trellis-a8" }
+tessera-metal-trellis-pg = { path = "engine/rules/metal-trellis-pg" }
 tessera-overlay = { path = "frontend/overlay" }
 tessera-p2p-ce = { path = "engine/rules/p2p-ce" }
 tessera-rocm-dflash = { path = "engine/rules/rocm-dflash" }
@@ -176,6 +184,7 @@ tessera-models-dense = { path = "engine/models/dense" }
 tessera-models-diffusion = { path = "engine/models/diffusion" }
 tessera-models-ds41 = { path = "engine/models/ds41" }
 tessera-models-encoders = { path = "engine/models/encoders" }
+tessera-models-mistral5 = { path = "engine/models/mistral5" }
 tessera-models-moe = { path = "engine/models/moe" }
 tessera-platform = { path = "engine/gpu/platform" }
 tessera-realtime = { path = "frontend/realtime" }
@@ -185,7 +194,9 @@ tessera-routes = { path = "frontend/routes" }
 tessera-parity = { path = "tools/parity" }
 tessera-profile = { path = "engine/plan/profile" }
 tessera-run = { path = "engine/plan/run" }
+tessera-resident = { path = "engine/rules/resident" }
 tessera-run-device = { path = "engine/plan/run-device" }
+tessera-run-rank = { path = "engine/plan/run/rank" }
 tessera-script = { path = "frontend/script" }
 tessera-serve = { path = "frontend/serve" }
 tessera-speech = { path = "frontend/speech" }
@@ -195,6 +206,7 @@ tessera-speculate = { path = "engine/speculate" }
 tessera-speculate-cases = { path = "engine/speculate/cases" }
 tessera-speculate-core = { path = "engine/speculate/core" }
 tessera-speculate-draft = { path = "engine/speculate/draft" }
+tessera-speculate-flash = { path = "engine/speculate/flash" }
 tessera-speculate-tree = { path = "engine/speculate/tree" }
 tessera-steps = { path = "engine/plan/steps" }
 tessera-work = { path = "engine/gpu/work" }

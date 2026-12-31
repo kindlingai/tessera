@@ -38,8 +38,14 @@ use tessera_lower::form::{F16_FORM, Load as Stored};
 use tessera_lower::{Arg, Compute, Draft, Kernel, Launch, Load, Needs, Read, Shape, Step, T, Tree};
 
 const LINEAR: &str = include_str!("linear.cu");
+const F32_W8: &str = include_str!("f32_w8.cu");
 const BF16: &str = include_str!("bf16.cu");
 const INT4: &str = include_str!("int4.cu");
+const INT4_N64: &str = include_str!("int4_n64.cuh");
+fn int4_text() -> &'static str {
+    static TEXT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| Box::leak(INT4.replace("// @int4_n64", INT4_N64).into_boxed_str()))
+}
 const MX8: &str = include_str!("mx8.cu");
 pub(super) const MX64_SMEM: usize = (64 * 140 + 64 * 36 + 64) * 4;
 pub(super) const MX64_DBUF_SMEM: usize = (2 * 64 * 68 + 2 * 64 * 36 + 2 * 64) * 4;
@@ -48,8 +54,9 @@ pub(super) const fn mx_small_smem(dbuf: bool) -> usize {
 }
 
 tessera_device::device_module!(pub(crate) linear_source, linear_source_with = Cuda("linear.kernel", LINEAR, crate::LOCAL));
+tessera_device::device_module!(pub(crate) f32_w8_source, f32_w8_source_with = Cuda("f32_w8.kernel", F32_W8, crate::LOCAL));
 tessera_device::device_module!(pub(crate) bf16_source, bf16_source_with = Cuda("bf16_mm.kernel", BF16, crate::LOCAL));
-tessera_device::device_module!(pub(crate) int4_source, int4_source_with = Cuda("int4.kernel", INT4, crate::LOCAL));
+tessera_device::device_module!(pub(crate) int4_source, int4_source_with = Cuda("int4.kernel", int4_text(), crate::LOCAL));
 const MX8_LOCAL: &[(&str, &str)] = &[
     ("common.cuh", include_str!("../common.cuh")),
     ("mx8_r64.cuh", include_str!("mx8_r64.cuh")),
@@ -89,6 +96,7 @@ pub(super) enum MmKind {
     Int4Tall,
     Int4TallSplit,
     F32Narrow,
+    F32NarrowW8,
     Bf16Narrow,
 }
 
@@ -106,7 +114,7 @@ impl MmKind {
             }
             Int4 | Int4Tc | Int4Wide | Int4Tall => "fast_mm_int4",
             Int4Split | Int4TcSplit | Int4WideSplit | Int4TallSplit => "fast_mm_int4_sk",
-            F32Narrow => "fast_mm_f32",
+            F32Narrow | F32NarrowW8 => "fast_mm_f32",
         }
     }
 
@@ -158,7 +166,7 @@ impl MmKind {
         [blk, evict]: [Option<u32>; 2],
         [xb, yb, ob]: [bool; 3],
         [xf, yf, of]: [bool; 3],
-        [dbuf, w8a16, w_f16]: [bool; 3],
+        [dbuf, w8a16, w_f16, i4_n64]: [bool; 4],
         mode: u32,
         rms_eps: Option<f32>,
         form: &dyn Stored,
@@ -197,6 +205,9 @@ impl MmKind {
             if let Some(ev) = evict {
                 defs.push(("MM_I4_EVICT", ev as usize));
             }
+            if i4_n64 {
+                defs.push(("MM_I4_R16_N64", 1));
+            }
             defs.extend(crate::rocmfpx_code(form, "MM_I4_FORM"));
             return int4_source_with(self.entry(form), defs);
         }
@@ -212,6 +223,9 @@ impl MmKind {
         if let Some(eps) = rms_eps {
             defs.push(("RMS_EPS_BITS", eps.to_bits() as usize));
         }
+        if self == MmKind::F32NarrowW8 {
+            return f32_w8_source_with(self.entry(form), defs);
+        }
         defs.extend(mx8_code(form));
         if planar {
             defs.push(("MM_MX_PLANAR", 1));
@@ -224,7 +238,7 @@ impl MmKind {
         match self {
             Bf16Tall | Bf16TallSplit | Bf16Wide | Bf16Big | Mxint8 | Mxint8Split | Mxint8Big
             | Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit | Int4Tall
-            | Int4TallSplit | F32Narrow | Bf16Narrow => 256,
+            | Int4TallSplit | F32Narrow | F32NarrowW8 | Bf16Narrow => 256,
             Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit
                 if form.name() == "int4_g32" =>
             {
@@ -234,7 +248,7 @@ impl MmKind {
         }
     }
 
-    fn smem(self, x_bf16: bool, dbuf: bool, form: &dyn Stored) -> usize {
+    fn smem(self, x_bf16: bool, dbuf: bool, i4_n64: bool, form: &dyn Stored) -> usize {
         use MmKind::*;
         let xp = if x_bf16 { 1 } else { 2 };
         let mx = mx_small_smem(dbuf);
@@ -253,10 +267,12 @@ impl MmKind {
             Mxfp8TallSplit => MX64_SMEM + 16,
             Mxfp8TallDbuf | Mxfp8TallDbufSplit => 0,
             Int4 | Int4Split if i4g => (if x_bf16 { 8 * 512 } else { 0 } + 8 * 296) * 4,
+            Int4Wide | Int4WideSplit if i4g && i4_n64 => (64 * 36 + 16 * 132) * 4,
             Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit if i4g => 16 * 148 * 4,
             Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => 16 * 76 * 4,
             Int4Tall | Int4TallSplit => (128 * 36 + 2 * 64 * 32) * 4,
             F32Narrow => 8 * 17 * 4,
+            F32NarrowW8 => 2 * 8 * 256 * 4,
             Bf16Narrow => 8 * 2 * 4,
         }
     }
@@ -282,7 +298,7 @@ impl MmKind {
         }
     }
 
-    fn grid(self, m: usize, n: usize, k: usize, ks: usize) -> (usize, usize) {
+    fn grid(self, m: usize, n: usize, k: usize, ks: usize, i4_n64: bool) -> (usize, usize) {
         use MmKind::*;
         match self {
             Bf16 => (
@@ -291,6 +307,8 @@ impl MmKind {
             ),
             Bf16Split => (n.div_ceil(16), m.div_ceil(16)),
             Bf16SplitK => (n.div_ceil(16) * ks, m.div_ceil(16)),
+            Int4Wide if i4_n64 => (n.div_ceil(64), m.div_ceil(16)),
+            Int4WideSplit if i4_n64 => (n.div_ceil(64) * ks, m.div_ceil(16)),
             Mxfp8Wide | Int4Wide => (n / 16, m.div_ceil(16)),
             Mxfp8WideSplit | Int4WideSplit => ((n / 16) * ks, m.div_ceil(16)),
             Mxfp8Mid => (n / 16, m.div_ceil(32)),
@@ -314,6 +332,7 @@ impl MmKind {
                     (m, 1)
                 }
             }
+            F32NarrowW8 => (m.div_ceil(8), 1),
             Bf16Narrow => (n, m),
         }
     }
@@ -325,6 +344,7 @@ impl MmKind {
             Bf16Split | Bf16SplitK => 128.0,
             Bf16Big | Mxint8 | Mxint8Split | Mxint8Big => 32.0,
             F32Narrow => 1024.0,
+            F32NarrowW8 => 256.0,
             Bf16Narrow => 2048.0,
             _ => 256.0,
         }
@@ -369,21 +389,21 @@ impl MmKind {
         [self.min_blocks, self.evict],
         [self.x_bf16 || self.x_pairs, self.y_bf16, self.o_bf16],
         self.f16_io,
-        [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form)],
+        [self.k.is_multiple_of(512), self.w8a16, is_f16(self.form), self.i4_n64],
         self.mode,
         self.rms_eps,
         self.form,
     ),
     launches = mm_launches,
     shape = Shape::grid(
-        self.kind.grid(self.m, self.n, self.k, self.ks),
+        self.kind.grid(self.m, self.n, self.k, self.ks, self.i4_n64),
         self.kind.threads(self.form),
     ),
     load = mm_load,
     load_key = tessera_lower::load_key((
         self.m, self.n, self.k, self.ks, self.mode, self.min_blocks, self.evict, self.kind,
         self.form.name(), self.f16_io,
-        (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.w8a16, self.rms_eps.map(f32::to_bits)),
+        (self.x_bf16, self.x_pairs, self.y_bf16, self.o_bf16, self.w8a16, self.i4_n64, self.rms_eps.map(f32::to_bits)),
     )),
     unproven,
 )]
@@ -402,6 +422,7 @@ struct FastMm {
     o_bf16: bool,
     f16_io: [bool; 3],
     w8a16: bool,
+    i4_n64: bool,
     form: &'static dyn Stored,
     /// Input 0 holds BF16 pairs in an f32 scratch buffer.
     x_pairs: bool,
@@ -409,6 +430,23 @@ struct FastMm {
 
 fn is_f16(form: &dyn Stored) -> bool {
     form.name() == F16_FORM.name()
+}
+
+pub(super) fn use_i4_n64(
+    tree: &Tree,
+    target: tessera_lower::module::Target<'_>,
+    form: &dyn Stored,
+    kind: MmKind,
+    n: usize,
+) -> bool {
+    form.name() == "int4_g32"
+        && matches!(kind, MmKind::Int4Wide | MmKind::Int4WideSplit)
+        && Int4Tune::at(&tree.knobs, target).n64() != 0
+        && (n >= 16384
+            || tree
+                .knobs
+                .lookup_at("fast_mm_int4", "n64", &target)
+                .is_some())
 }
 
 fn mm_accepts(k: &FastMm, input: usize, form: &dyn Stored) -> bool {
@@ -425,7 +463,12 @@ fn mm_needs(k: &FastMm) -> Needs {
         && k.kind.is_int4()
         && !matches!(k.kind, MmKind::Int4Tall | MmKind::Int4TallSplit);
     Needs {
-        fp16_tile: !mxfp8 && !i4g_sm && !matches!(k.kind, MmKind::F32Narrow | MmKind::Bf16Narrow),
+        fp16_tile: !mxfp8
+            && !i4g_sm
+            && !matches!(
+                k.kind,
+                MmKind::F32Narrow | MmKind::F32NarrowW8 | MmKind::Bf16Narrow
+            ),
         bf16_tile: i4g_sm
             && matches!(
                 k.kind,
@@ -438,6 +481,7 @@ fn mm_needs(k: &FastMm) -> Needs {
             k.kind.smem(
                 k.x_bf16 || k.f16_io[0] || w_f16,
                 k.k.is_multiple_of(512),
+                k.i4_n64,
                 k.form,
             ),
             k.kind.threads(k.form),
@@ -449,7 +493,10 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
     use MmKind::*;
     let w_f16 = is_f16(k.form);
     let x_half = k.x_bf16 || k.f16_io[0] || k.x_pairs;
-    let ((across, down), threads) = (k.kind.grid(k.m, k.n, k.k, k.ks), k.kind.threads(k.form));
+    let ((across, down), threads) = (
+        k.kind.grid(k.m, k.n, k.k, k.ks, k.i4_n64),
+        k.kind.threads(k.form),
+    );
     let x_bytes = (if x_half { 2 } else { 4 } * k.m * k.k) as f64;
     let tall_f16 = w_f16 && k.m > k.n * 8;
     let tall_wide = tall_f16 || (k.form.name() == "bf16" && k.m > k.n * 8 && k.k >= 512);
@@ -508,14 +555,16 @@ fn mm_load(k: &FastMm, _: usize) -> Option<Load> {
         }
         Mxfp8Tall | Mxfp8TallSplit | Mxfp8TallDbuf | Mxfp8TallDbufSplit => {
             let dbuf = matches!(k.kind, Mxfp8TallDbuf | Mxfp8TallDbufSplit);
-            let smem = k.kind.smem(k.x_bf16, k.k.is_multiple_of(512), k.form);
+            let smem = k
+                .kind
+                .smem(k.x_bf16, k.k.is_multiple_of(512), k.i4_n64, k.form);
             mx8::mx64_tile_ops(&mut load, dbuf, smem, xt > 0);
         }
         Int4 | Int4Split | Int4Tc | Int4TcSplit | Int4Wide | Int4WideSplit => {
             mx8::int4_small_load(t, k.kind, k.m, k.form.name() == "int4_g32");
         }
         Int4Tall | Int4TallSplit => set(t, 16384, 20.5),
-        F32Narrow => {
+        F32Narrow | F32NarrowW8 => {
             let cols = if k.m <= 32 { 1 } else { k.n };
             (t.loads, t.width, t.float) = ((1 + cols) as f64, 16.0, (4 * cols) as f64);
         }
@@ -737,7 +786,14 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
                 x_bf16 = tree.node(xi).form.name() == "bf16";
                 rms_eps = Some(eps);
             }
-            (MmKind::F32Narrow, 1)
+            (
+                if m >= 512 {
+                    MmKind::F32NarrowW8
+                } else {
+                    MmKind::F32Narrow
+                },
+                1,
+            )
         }
         "f32" if n <= 128 => return None,
         other => {
@@ -769,6 +825,7 @@ fn check_mm(tree: &Tree, mat: T, allow_mx8: bool) -> Option<Result<MmSite, Strin
         x_f16,
         x_mx8,
         w8a16: kind.is_mx_small() && (exact_f32_x || tune::mx_w8a16(&tree.knobs, target, m)),
+        i4_n64: use_i4_n64(tree, target, form, kind, n),
         form,
         x_pairs: matches!(
             kind,
@@ -805,7 +862,7 @@ pub(crate) fn propose_mm(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     use MmKind::*;
     let (mut site, epi) = match_site_io(tree, at, mm_site)?;
     let code = epilogue::code(epi.mode);
-    let narrow = matches!(site.kind, F32Narrow | Bf16Narrow);
+    let narrow = matches!(site.kind, F32Narrow | F32NarrowW8 | Bf16Narrow);
     if ((site.kind.is_mx_small() || narrow)
         && (matches!(
             code,

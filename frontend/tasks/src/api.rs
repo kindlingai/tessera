@@ -99,6 +99,7 @@ pub struct ToolSpec {
 /// Settings for one answer, beyond the prompt.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Params {
+    pub steering: tessera_engine::SteerSelection,
     pub max_tokens: usize,
     pub min_tokens: usize,
     /// Strings that end the answer, excluded from its text.
@@ -140,6 +141,7 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
+            steering: Default::default(),
             max_tokens: 0,
             min_tokens: 0,
             stop: Vec::new(),
@@ -575,9 +577,33 @@ pub struct Image {
 }
 
 impl Image {
+    /// Decodes PNG, JPEG, WebP, or GIF bytes into RGBA.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Image, Error> {
+        let (width, height, rgba) = tessera_engine::codec::decode_rgba(bytes)?;
+        Ok(Image {
+            width,
+            height,
+            rgba,
+        })
+    }
+
     /// The picture as an 8-bit RGBA PNG.
     pub fn png(&self) -> Result<Vec<u8>, Error> {
         tessera_engine::codec::encode_png(self.width, self.height, &self.rgba)
+    }
+
+    /// Bilinearly resizes RGBA pixels to `width` by `height`.
+    pub fn resize(&self, width: usize, height: usize) -> Image {
+        let rgba = tessera_engine::codec::resize_rgba(
+            &self.rgba,
+            [self.width, self.height],
+            [width, height],
+        );
+        Image {
+            width,
+            height,
+            rgba,
+        }
     }
 
     /// Each pixel as a `k` by `k` block.
@@ -643,6 +669,30 @@ pub fn fresh() -> u32 {
     since.map_or(0, |d| d.subsec_nanos())
 }
 
+/// One reference image with optional spatial placement and strength.
+#[derive(Clone, Debug)]
+pub struct EditRef {
+    pub image: Image,
+    pub strength: f32,
+    pub origin: [u32; 2],
+    pub crop: Option<[usize; 4]>,
+    pub stride: [u32; 2],
+}
+
+/// Parameters for image-to-image and multi-reference editing.
+#[derive(Clone, Debug)]
+pub struct EditRequest {
+    pub prompt: String,
+    pub refs: Vec<EditRef>,
+    pub n: usize,
+    pub seed: u32,
+    pub size: [usize; 2],
+    /// Noise fraction in `[0, 1]`. `1.0` uses pure noise.
+    pub noise_strength: f32,
+    /// Optional sigma schedule truncation start in `[0, 1]`.
+    pub schedule_truncation: Option<f32>,
+}
+
 /// Prompts to pictures. Calls can block.
 pub trait GenerateImage: Send + Sync {
     fn sizes(&self) -> Sizes;
@@ -654,6 +704,10 @@ pub trait GenerateImage: Send + Sync {
         seed: u32,
         size: [usize; 2],
     ) -> Result<Vec<Image>, Error>;
+    /// `n` edited pictures from reference images.
+    fn edit(&self, _req: EditRequest) -> Result<Vec<Image>, Error> {
+        Err("this image model does not support editing".into())
+    }
 }
 
 /// A clip request.
@@ -800,6 +854,7 @@ pub trait Recall: Send + Sync {
 
 /// A loaded model: each trait it serves.
 pub struct Model {
+    pub steering: tessera_engine::SteeringPlan,
     pub info: Info,
     /// Unix timestamp in seconds when the model loaded.
     pub created: u64,
@@ -850,6 +905,7 @@ impl Model {
             chat: None,
             default_effort: None,
             default_thinking_budget: None,
+            steering: Default::default(),
             default_sampling: SamplingDefaults::default(),
             slots: None,
             kv_cache_tokens: None,

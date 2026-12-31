@@ -549,7 +549,7 @@ pub(crate) fn stage(
     n: &Numerics,
     s: &Stage,
     x: &Tensor,
-    operand: Option<&Tensor>,
+    operands: &[&Tensor],
     share: (usize, usize),
 ) -> Result<Tensor, Error> {
     let acc = Acc::new(n.accumulate)?;
@@ -557,9 +557,58 @@ pub(crate) fn stage(
     let (_, width) = x.rows();
     let operand = || {
         let missing = || Error::Mismatch(format!("{s:?} is missing its operand"));
-        operand.ok_or_else(missing)
+        operands.first().copied().ok_or_else(missing)
     };
     match s {
+        Stage::Steer => {
+            let controls = operands[0].indices()?;
+            let params = operands[2].floats()?;
+            for (row, &[slot, bits]) in out.chunks_mut(width).zip(controls.as_chunks::<2>().0) {
+                let scale = f32::from_bits(bits as u32);
+                if scale == 0.0 || slot >= params.len() / 2 {
+                    continue;
+                }
+                let eff = scale * params[2 * slot];
+                if eff == 0.0 {
+                    continue;
+                }
+                let d = &operands[1].floats()?[slot * width..][..width];
+                let mode = params[2 * slot + 1];
+                if mode == 2.0 {
+                    let mut dot = 0.0f64;
+                    let mut y2 = 0.0f64;
+                    for (&v, &w) in row.iter().zip(d) {
+                        let vf = f64::from(v);
+                        dot += vf * f64::from(w);
+                        y2 += vf * vf;
+                    }
+                    let r2 = y2 - dot * dot;
+                    if y2 > 0.0 && r2 > 1e-12 * y2 {
+                        let theta = f64::from(eff) * (dot / y2.sqrt());
+                        let (sn, cs) = theta.sin_cos();
+                        let inv_r = 1.0 / r2.sqrt();
+                        let a = cs + (dot * inv_r) * sn;
+                        let b = -(y2 * inv_r) * sn;
+                        for (v, &w) in row.iter_mut().zip(d) {
+                            *v = (a * f64::from(*v) + b * f64::from(w)) as f32;
+                        }
+                    }
+                    continue;
+                }
+                let mut gain = f64::from(eff);
+                if mode == 0.0 {
+                    let dot = row
+                        .iter()
+                        .zip(d)
+                        .map(|(&v, &w)| f64::from(v) * f64::from(w))
+                        .sum::<f64>();
+                    gain *= -dot;
+                }
+                for (v, &w) in row.iter_mut().zip(d) {
+                    *v = (f64::from(*v) + gain * f64::from(w)) as f32;
+                }
+            }
+        }
         Stage::Add | Stage::Mul => {
             let o = operand()?.floats()?;
             for (i, v) in out.iter_mut().enumerate() {

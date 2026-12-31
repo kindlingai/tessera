@@ -94,6 +94,11 @@ pub(crate) fn decode_launch(
             groups: across * down,
             threads,
         },
+        Shape::Indirect { .. } => {
+            return Err(Error::Gpu(tessera_gpukit::Error::Gpu(
+                "indirect dispatch is not supported on CPU",
+            )));
+        }
         Shape::Runtime(_) => unreachable!("bound before running"),
     };
     Ok((slices, args, grid))
@@ -518,6 +523,21 @@ impl Run for Runner {
         self.stash_token = None;
         self.stash = Vec::new();
         self.base.sync_ledger(0);
+    }
+
+    fn zero_slot(&mut self, slot: tessera_lower::Slot) -> Result<bool, Error> {
+        self.check_ready()?;
+        if slot.form.block() != 1 || slot.form.bytes(1) != slot.form.dtype().bytes() {
+            return Ok(false);
+        }
+        let bytes = slot.len * slot.form.dtype().bytes();
+        if bytes > 0 {
+            self.base
+                .held
+                .mapped_mut(&[(slot.buffer, slot.start(), bytes)])[0]
+                .fill(0);
+        }
+        Ok(true)
     }
 }
 

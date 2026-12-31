@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tessera_engine::DType;
 use tessera_engine::comm::{
-    CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Error as CommError, Fabric, Transport,
-    Verbs,
+    CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Error as CommError, Fabric, RoundLimit,
+    Transport, Verbs,
 };
 use tessera_engine::progress::{Progress, Unit};
 use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::mentat::{ClusterSession, MentatConfig, ResolvedCluster, ShapeMode};
 use tessera_frontend_comm::{
-    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join, meet, p2p, ports, resident,
-    resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
+    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join_with_round, meet, p2p, ports,
+    resident, resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
 };
 use tessera_frontend_settings::MentatEnv;
 
@@ -151,7 +151,7 @@ pub struct Ranks {
     /// The dtype unpinned sums' parts cross as. `None`: the transport's.
     sum_wire: Option<DType>,
     /// The recipe's resident grid runs each step, sums inside.
-    whole: bool,
+    pub(crate) whole: bool,
     /// How routed experts split across ranks.
     moe: MoeShard,
     /// A bound listener for this rank. `None`: bind at join.
@@ -335,7 +335,7 @@ impl Ranks {
         Ok(())
     }
 
-    /// Connects pre-load peer sockets with `PATIENCE`, keeping them open.
+    /// Connects pre-load peer sockets, keeping them open.
     pub fn meet_peers(&mut self, progress: &Progress) -> Result<Option<PeerLink>, String> {
         if self.alone() || tessera_engine::sizer::counting() {
             return Ok(None);
@@ -488,6 +488,14 @@ impl Ranks {
         self.sum_wire
     }
 
+    /// The verbs round limit, raised by `--join-timeout`.
+    pub(crate) fn round_limit(&self) -> RoundLimit {
+        self.mentat
+            .join_timeout
+            .map(RoundLimit::from_secs)
+            .unwrap_or_default()
+    }
+
     /// Each rank's share of split weights, from `--parts`.
     pub fn parts(&self) -> &[u32] {
         &self.parts
@@ -578,6 +586,7 @@ impl Ranks {
             return Err("--sums grid, arx or whole needs --verbs or --ring".into());
         }
         let mut met = self.met(wait)?;
+        let round = self.round_limit();
         let fabric = match &self.session {
             Some(session) => session.agree_fabric(&mut *met, self.fabric.as_ref())?,
             None => self.cabled()?,
@@ -597,7 +606,7 @@ impl Ranks {
                 .map_err(|e| e.to_string())?;
             let link = resolve_link(&mut *met, Sums::Grid, &caps, Some(fabric))
                 .map_err(|e| e.to_string())?;
-            let both = connect_links(met, Some(fabric), &steps)?;
+            let both = connect_links(met, Some(fabric), &steps, round)?;
             return Ok((both, steps, link));
         }
         let auto = self.sums == Sums::Auto;
@@ -629,7 +638,7 @@ impl Ranks {
         if self.rank == 0 {
             self.log_comms(auto, chosen, &grids, link);
         }
-        let both = connect_links(met, fabric, &grids)?;
+        let both = connect_links(met, fabric, &grids, round)?;
         Ok((both, grids, link))
     }
 
@@ -783,15 +792,17 @@ fn connect_links(
     mut met: Box<dyn Transport>,
     fabric: Option<&Fabric>,
     grids: &Grids,
+    round: RoundLimit,
 ) -> Result<[Box<dyn Transport>; 2], String> {
     match control_mode(!matches!(grids, Grids::None), fabric.is_some()) {
-        ControlMode::HostOnly => join(met, None).map_err(|e| e.to_string()),
-        ControlMode::FullFabric => join(met, fabric).map_err(|e| e.to_string()),
+        ControlMode::HostOnly => join_with_round(met, None, round).map_err(|e| e.to_string()),
+        ControlMode::FullFabric => join_with_round(met, fabric, round).map_err(|e| e.to_string()),
         ControlMode::ControlFabric => {
             let fabric = fabric.expect("fabric checked");
             let (rank, ranks) = (met.rank(), met.ranks());
-            let verbs = Verbs::connect(rank, ranks, fabric, CONTROL_CAPACITY, &mut *met)
+            let mut verbs = Verbs::connect(rank, ranks, fabric, CONTROL_CAPACITY, &mut *met)
                 .map_err(|e| e.to_string())?;
+            verbs.set_round_limit(round);
             if rank == 0 {
                 eprintln!(
                     "rank 0: control over {} RDMA lanes ({CONTROL_MAX_INLINE}B inline)",
@@ -827,6 +838,11 @@ pub struct RankConfig {
     pub kv_dtype: Option<String>,
     #[serde(default)]
     pub clamp_kv: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steering: bool,
+    pub sum_wire: Option<DType>,
+    pub parts: Vec<u32>,
+    pub moe: String,
 }
 
 impl RankConfig {
@@ -838,6 +854,10 @@ impl RankConfig {
             kv_cache_tokens: o.kv_cache_tokens,
             kv_dtype: o.kv_dtype.clone(),
             clamp_kv: o.clamp_kv,
+            steering: o.steers(),
+            sum_wire: o.ranks.sum_wire(),
+            parts: o.ranks.parts().to_vec(),
+            moe: format!("{:?}", o.ranks.moe()),
         }
     }
 }
@@ -852,6 +872,9 @@ struct KvSync {
 fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
     if configs.is_empty() {
         return Ok(());
+    }
+    if configs.iter().any(|c| c.steering != configs[0].steering) {
+        return Err("rank configuration mismatch: steering".into());
     }
     let rows = [
         (
@@ -889,6 +912,18 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
             "clamp_kv",
             configs.iter().map(|c| c.clamp_kv.to_string()).collect(),
         ),
+        (
+            "sum_wire",
+            configs
+                .iter()
+                .map(|c| c.sum_wire.map_or("auto", DType::name).into())
+                .collect(),
+        ),
+        (
+            "parts",
+            configs.iter().map(|c| format!("{:?}", c.parts)).collect(),
+        ),
+        ("moe", configs.iter().map(|c| c.moe.clone()).collect()),
     ];
     let mut diffs = Vec::new();
     for (name, vals) in rows {
@@ -910,7 +945,7 @@ fn diff_configs(configs: &[RankConfig]) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies ranks agree on KV and slot settings before compiling.
+/// Verifies ranks agree on `RankConfig` before compiling.
 pub(crate) fn check_config(
     links: &mut Option<Links>,
     o: &crate::start::Options,

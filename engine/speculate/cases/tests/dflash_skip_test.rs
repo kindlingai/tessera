@@ -7,13 +7,14 @@ use tessera_engine_hooks::Error;
 use tessera_models::decoder::{Config, stepper};
 use tessera_models::dflash;
 use tessera_models::shared::Swiglu;
-use tessera_speculate::{BatchDFlash, Drafter, Speculate};
+use tessera_speculate::{Drafter, Speculate};
 use tessera_speculate_cases::testing::d2d::fast_skip_policy;
 use tessera_speculate_cases::testing::tp_kv_grow::CollectiveKvHooks;
 use tessera_speculate_cases::testing::{
     asks, dflash2_cfg, ids_of, open_dflash as open_dr, open_tp_pair, ranks, run_all, spec_events,
     target_spec, toy_dflash_pair, toy_tapped,
 };
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 use tessera_trace::Norm;
 #[test]
@@ -201,6 +202,7 @@ check_tests! {
     glm53f_tree_verify => run_glm53f_tree;
     mistral5_tree_verify => run_mistral5_tree;
     bailing_tree_verify => run_bailing_tree;
+    bailing_tree_reuse => tree_reuse::bailing_tree_reuse;
     mla_tree_shards => mla_tree_shards;
     mla_tree_parity => mla_tree_parity;
     stateful_tree_verify => stateful_tree_verify;

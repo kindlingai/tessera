@@ -7,7 +7,6 @@ use std::ops::Range;
 use tessera_gpukit::device::{COPY_LANE, Device, DeviceBuffer};
 use tessera_lower::kernels::{Ring, place};
 use tessera_lower::{Plan, Slot};
-use tessera_mem::Backing;
 use tessera_run::Error;
 use tessera_run::held::Held;
 use tessera_steps::paging::{
@@ -28,7 +27,7 @@ pub(crate) fn bound(what: &str, off: usize, len: usize, alloc: usize) {
 }
 
 /// Sum of `plan`'s buffer sizes.
-fn planned(plan: &Plan) -> u64 {
+pub(crate) fn planned(plan: &Plan) -> u64 {
     plan.buffers.iter().map(|&b| b as u64).sum()
 }
 
@@ -945,23 +944,18 @@ impl<D: Device> Pager<D> {
         let ended_loans = self.or_abort(ctx, ended_loans)?;
         self.retarget(ended_loans);
         // The copies run beside the next step.
-        let (had_swaps, lane) = (!queued_swaps.is_empty(), ctx.active_lane());
-        if had_swaps {
-            ctx.set_lane(COPY_LANE);
-        }
+        let had_swaps = !queued_swaps.is_empty();
         let mut queued = Ok(());
         for (weight, cold, vram_at) in queued_swaps {
             let entry = &self.entries[weight];
             let (stride, host_mem) = (entry.spec.stride, entry.host());
             let off = cold * stride;
             bound("swap host", off, stride, host_mem.len());
-            queued = ctx.queue_upload(vram_at, &host_mem[off..off + stride]);
+            let bytes = &host_mem[off..off + stride];
+            queued = ctx.on_lane(COPY_LANE, || ctx.queue_upload(vram_at, bytes));
             if queued.is_err() {
                 break;
             }
-        }
-        if had_swaps {
-            ctx.set_lane(lane);
         }
         self.or_abort(ctx, queued)?;
         self.retarget(moved);

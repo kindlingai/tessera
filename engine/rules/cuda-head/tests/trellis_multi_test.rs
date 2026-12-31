@@ -4,11 +4,9 @@ use tessera_cuda_head as _;
 use tessera_gpukit::backend::{Backend::Cuda, picked};
 use tessera_graph::{Act, DType::F32, Dim, DimName::Rows, Graph, PathSeg::Field, TensorType as TT};
 use tessera_interp::Tensor;
+use tessera_lower::Compute::{Bf16, Exact};
 use tessera_lower::form::{BF16_FORM, Weight, named};
-use tessera_lower::{
-    Compute::{Bf16, Exact},
-    Device, Pins, Platform, Shape, Source, lower,
-};
+use tessera_lower::{Device, Pins, Platform, Shape, Source, lower};
 use tessera_mem::trellis::{INPUT_SIDE, packed};
 use tessera_rules as _;
 use tessera_run::open;
@@ -85,22 +83,21 @@ fn trellis_multi_evict_knobs() {
             assert!(k0 != ku && k1 != ku && k1 != k0);
         }
     }
-    let mut wide = base.clone();
-    wide.knobs.set(&format!("{RULE}:max_rows"), 40).unwrap();
     let has = |h: &str, k: &str, v| h.contains(&format!("#define {k} {v}"));
     for (r, nt, db, ch, ds, d) in [
         (1, 1, 0, 4, 0, &base),
         (16, 2, 1, 2, 0, &base),
         (24, 3, 1, 2, 1, &base),
-        (32, 4, 1, 2, 1, &wide),
-        (40, 5, 1, 1, 1, &wide),
+        (32, 4, 1, 2, 1, &base),
+        (40, 5, 1, 1, 1, &base),
+        (48, 6, 0, 1, 1, &base),
     ] {
         let h = probe(&g3, r, d, "tm_multi").0;
         assert!(has(h, "TM_NT", nt) && has(h, "TM_DB", db));
         assert!(has(h, "TM_CHUNK", ch) && has(h, "TM_DUAL_STAGE", ds));
     }
-    let p25 = lower(&g3, 0, &[(Rows, 25)], &base).unwrap();
-    assert!(!p25.steps.iter().any(|s| s.rule == RULE));
+    let p49 = lower(&g3, 0, &[(Rows, 49)], &base).unwrap();
+    assert!(!p49.steps.iter().any(|s| s.rule == RULE));
     let sm120 = base.clone().on(Platform::preset("cuda", "sm_120").unwrap());
     for (ns, k, swi, r, a) in [
         (&[12_288u64][..], 4096, true, 1, 768),
@@ -163,6 +160,44 @@ fn trellis_multi_evict_knobs() {
     assert!(has(probe(&g3, 16, &a, "tm_multi").0, "TM_MIN_BLK", 2));
 }
 
+fn check_trellis_runs(
+    rs: &mut [Box<dyn tessera_run::Run>; 2],
+    pns: &[u64],
+    fname: &str,
+    (k, k2, rows, bf16): (usize, usize, usize, bool),
+    (rng, seed): (&mut Noise, &mut u64),
+    tag: &str,
+) {
+    let fm = named(fname).unwrap();
+    let mut draw = |n: usize, sc: f32| (0..n).map(|_| rng.draw() * sc).collect::<Vec<_>>();
+    let mut byte = || {
+        *seed = seed.wrapping_mul(0x5851f42d4c957f2d) ^ 0x14057b7ef767814f;
+        (*seed >> 56) as u8
+    };
+    let mut sgn = |l| {
+        let sg = draw(l, 1.0).into_iter().map(f32::signum).collect();
+        Weight::Floats(Tensor::f32(vec![l], sg))
+    };
+    for (pi, &nu) in pns.iter().enumerate() {
+        let (n, bi) = (nu as usize, (pi * 3) as u32);
+        let mut codes = vec![0u8; n * (k / 16) * k2];
+        codes.fill_with(&mut byte);
+        let pk = Weight::Packed(fm, packed(k, n, INPUT_SIDE, &codes));
+        for (sub, wt) in [(0u32, sgn(k)), (1, sgn(n)), (2, pk)] {
+            rs[0].load_weight(bi + sub, &wt).unwrap();
+            rs[1].load_weight(bi + sub, &wt).unwrap();
+        }
+    }
+    let x = Tensor::f32(vec![rows, k], draw(rows * k, 0.5));
+    let [got, want] = rs.each_mut().map(|r| r.run(&[x.view()]).unwrap());
+    for (a, b) in got.iter().zip(&want) {
+        let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
+        let lim = if bf16 { 5e-2 } else { 1e-3 };
+        let ok = max_abs_diff(af, bf) < lim && cosine_f32(af, bf) > 0.9999;
+        assert!(ok, "{tag}");
+    }
+}
+
 #[test]
 fn trellis_multi_cuda() {
     let s = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
@@ -170,11 +205,6 @@ fn trellis_multi_cuda() {
         return;
     };
     let (mut rng, mut seed) = (Noise(0x7e55_0042), 0x1357_9bdf_u64);
-    let mut draw = |n: usize, sc: f32| (0..n).map(|_| rng.draw() * sc).collect::<Vec<_>>();
-    let mut byte = || {
-        seed = seed.wrapping_mul(0x5851f42d4c957f2d) ^ 0x14057b7ef767814f;
-        (seed >> 56) as u8
-    };
     let (n1, n3, n4): (&[u64], &[u64], &[u64]) = (&[256], &[256, 256, 512], &[256, 256, 512, 512]);
     let cases = [
         ("trellis_k4", 8usize, n4, -1.0f32, 1, true, 1, None),
@@ -191,6 +221,10 @@ fn trellis_multi_cuda() {
         ("trellis_k6_mul1_f16", 12, n1, 7.0, 4, true, 2, None),
         ("trellis_k6_mul1_f16", 12, n3, -1.0, 16, true, 2, None),
         ("trellis_k5_mul1_f16", 10, n1, 0.0, 1, false, 4, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 16, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 24, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 32, true, 1, None),
+        ("trellis_k5_mul1_f16", 10, n3, -1.0, 48, true, 1, None),
         ("trellis_k4p5_pmul1x_f16", 9, n1, 0.0, 4, true, 2, None),
         ("trellis_k4_pmul1x_f16", 8, n3, -1.0, 4, true, 2, None),
     ];
@@ -202,7 +236,7 @@ fn trellis_multi_cuda() {
         let pins = if bf16 { p.activations(BF16_FORM) } else { p };
         let comp = [Exact, Bf16][usize::from(fname.ends_with("_f16") || !k2.is_multiple_of(2))];
         let mut dev = Device::guess(&s).pinned(pins).with_compute(comp);
-        let def_max = [16u64, 24][usize::from(!swi && dev.platform.arch == "sm_121")];
+        let def_max = [16u64, 48][usize::from(!swi && dev.platform.arch == "sm_121")];
         let max_r = (rows as u64).max(def_max);
         dev.knobs.set(&format!("{RULE}:splits"), ks as u64).unwrap();
         dev.knobs.set(&format!("{RULE}:max_rows"), max_r).unwrap();
@@ -215,27 +249,53 @@ fn trellis_multi_cuda() {
         let has = |r, d| low(r, d).steps.iter().any(|x| x.rule == RULE);
         assert!(!has(rows as u64, &off) && !has(max_r + 1, &dev) && has(rows as u64, &dev));
         let mut rs = [&dev, &base_dev].map(|d| open(low(rows as u64, d), &s).unwrap());
-        let mut sgn = |l| {
-            let sg = draw(l, 1.0).into_iter().map(f32::signum).collect();
-            Weight::Floats(Tensor::f32(vec![l], sg))
-        };
-        for (pi, &nu) in pns.iter().enumerate() {
-            let (n, bi) = (nu as usize, (pi * 3) as u32);
-            let mut codes = vec![0u8; n * 32 * k2];
-            codes.fill_with(&mut byte);
-            let pk = Weight::Packed(fm, packed(512, n, INPUT_SIDE, &codes));
-            for (sub, wt) in [(0u32, sgn(512)), (1, sgn(n)), (2, pk)] {
-                rs[0].load_weight(bi + sub, &wt).unwrap();
-                rs[1].load_weight(bi + sub, &wt).unwrap();
-            }
-        }
-        let x = Tensor::f32(vec![rows, 512], draw(rows * 512, 0.5));
-        let [got, want] = rs.each_mut().map(|r| r.run(&[x.view()]).unwrap());
-        for (a, b) in got.iter().zip(&want) {
-            let (af, bf) = (a.floats().unwrap(), b.floats().unwrap());
-            let lim = if bf16 { 5e-2 } else { 1e-3 };
-            let ok = max_abs_diff(af, bf) < lim && cosine_f32(af, bf) > 0.9999;
-            assert!(ok, "{fname}:{rows}");
-        }
+        check_trellis_runs(
+            &mut rs,
+            &pns,
+            fname,
+            (512, k2, rows, bf16),
+            (&mut rng, &mut seed),
+            &format!("{fname}:{rows}"),
+        );
+    }
+}
+
+#[test]
+fn tm_k4_multichunk_cuda() {
+    let s = runs().into_iter().find(|s| s.gpu() == Some(Cuda));
+    let Some(s) = s.filter(|_| picked() == Some(Cuda)) else {
+        return;
+    };
+    let (mut rng, mut seed) = (Noise(0x7e55_0142), 0x2468_ace1_u64);
+    let (n1, n2): (&[u64], &[u64]) = (&[256], &[256, 256]);
+    // k=1280 (10 blocks): ks=2->5 (4+1), ks=1->10 (4+4+2).
+    let cases = [
+        ("trellis_k4_pmul1x_f16", n1, 0.0f32, 16usize, true, 2usize),
+        ("trellis_k4_pmul1x_f16", n2, -1.0, 16, true, 2),
+        ("trellis_k4", n1, 7.0, 12, false, 1),
+    ];
+    let k = 1280u64;
+    let ku = k as usize;
+    for &(fname, ns, clamp, rows, bf16, ks) in &cases {
+        let swi = clamp >= 0.0;
+        let (g, pns) = graph(ns, k, swi, clamp.max(0.0));
+        let fm = named(fname).unwrap();
+        let p = Pins::default().pin("*.w", fm);
+        let pins = if bf16 { p.activations(BF16_FORM) } else { p };
+        let comp = [Exact, Bf16][usize::from(fname.ends_with("_f16"))];
+        let mut dev = Device::guess(&s).pinned(pins).with_compute(comp);
+        dev.knobs.set(&format!("{RULE}:splits"), ks as u64).unwrap();
+        let base_dev = dev.clone().without(RULE);
+        let low = |d| lower(&g, 0, &[(Rows, rows as u64)], d).unwrap();
+        assert!(low(&dev).steps.iter().any(|x| x.rule == RULE));
+        let mut rs = [&dev, &base_dev].map(|d| open(low(d), &s).unwrap());
+        check_trellis_runs(
+            &mut rs,
+            &pns,
+            fname,
+            (ku, 8, rows, bf16),
+            (&mut rng, &mut seed),
+            &format!("{fname}:{rows}:ks={ks}"),
+        );
     }
 }

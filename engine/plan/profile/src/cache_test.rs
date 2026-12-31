@@ -1,22 +1,59 @@
 use crate::cache::{
-    CRITICAL_FLOOR_MAX, CacheTrim, GraphKey, GraphSet, LARGE_GRAPH_STEPS, LARGE_MAX_GRAPHS,
-    LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS,
-    PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS, UNIFIED_PREPARED_STEPS,
-    discrete_plan_budget, graph_budget, host_excess, prepared_budget, store_graph, unified_budget,
+    CRITICAL_FLOOR_MAX, CacheTrim, GraphKey, GraphRange, GraphSet, LARGE_GRAPH_STEPS,
+    LARGE_MAX_GRAPHS, LARGE_MEM_BYTES, Lru, MAX_GRAPH_STEPS, MAX_GRAPHS, MAX_PREPARED_STEPS,
+    MAX_UNIFIED_PLAN_STEPS, PRESSURE_FLOOR_MAX, UNIFIED_GRAPH_STEPS, UNIFIED_MAX_GRAPHS,
+    UNIFIED_PREPARED_STEPS, discrete_plan_budget, drain_dead_ranges, graph_budget, host_excess,
+    prepared_budget, rebind_ranges, rekey_graphs, same_kept_layout, store_range, unified_budget,
     unified_excess,
 };
+use std::collections::{HashMap, HashSet, VecDeque};
 use tessera_graph::DimName;
+use tessera_lower::{Plan, Slot};
+
+fn store_graph<G>(
+    graphs: &mut Lru<GraphKey, GraphSet<G>>,
+    key: GraphKey,
+    range: GraphRange,
+    ptrs: &[u64],
+    graph: G,
+) -> Vec<G> {
+    let (steps, max) = (range.1.saturating_sub(range.0), graphs.max_weight());
+    let mut evicted = Vec::new();
+    if let Some(set) = graphs.get_mut(&key) {
+        if set.ptrs != ptrs {
+            set.ptrs = ptrs.to_vec();
+            evicted.extend(std::mem::take(&mut set.ranges).into_values());
+            set.meta.clear();
+            set.order.clear();
+            set.steps = 0;
+        }
+        evicted.extend(set.insert_entry(range, graph, max));
+        let next = set.steps;
+        for old in graphs.set_weight(&key, next) {
+            evicted.extend(old.ranges.into_values());
+        }
+        return evicted;
+    }
+    let set = GraphSet {
+        ptrs: ptrs.to_vec(),
+        ranges: HashMap::from([(range, graph)]),
+        meta: HashMap::new(),
+        order: VecDeque::from([range]),
+        steps,
+    };
+    for old in graphs.insert_weighted(key, set, steps) {
+        evicted.extend(old.ranges.into_values());
+    }
+    evicted
+}
 
 #[test]
 fn graph_budget_memory() {
     let (ug, us) = (UNIFIED_MAX_GRAPHS, UNIFIED_GRAPH_STEPS);
     let (mg, ms) = (MAX_GRAPHS, MAX_GRAPH_STEPS);
     let (lg, ls) = (LARGE_MAX_GRAPHS, LARGE_GRAPH_STEPS);
-    let (up, mp, pf) = (
-        UNIFIED_PREPARED_STEPS,
-        MAX_UNIFIED_PLAN_STEPS,
-        PRESSURE_FLOOR_MAX,
-    );
+    let (up, mp) = (UNIFIED_PREPARED_STEPS, MAX_UNIFIED_PLAN_STEPS);
+    let pf = PRESSURE_FLOOR_MAX;
     let (g8, d0) = (8 << 30, MAX_PREPARED_STEPS);
     assert_eq!(graph_budget(0, false), (mg, ms));
     assert_eq!(graph_budget(LARGE_MEM_BYTES - 1, false), (mg, ms));
@@ -76,15 +113,11 @@ fn graph_budget_memory() {
 #[test]
 fn graph_step_eviction() {
     let mut graphs: Lru<GraphKey, GraphSet<u32>> = Lru::bounded(16, 100);
-    let k1: GraphKey = (1, vec![(DimName::Context, 256)]);
-    let k2: GraphKey = (2, vec![(DimName::Context, 256)]);
-    let k3: GraphKey = (3, vec![(DimName::Context, 256)]);
-
+    let [k1, k2, k3]: [GraphKey; 3] = [1, 2, 3].map(|id| (id, vec![(DimName::Context, 256)]));
     assert!(store_graph(&mut graphs, k1.clone(), (0, 60, false, 0, 0), &[10], 101).is_empty());
     // Stale ptrs replace the old graph and reset weight.
     let stale = store_graph(&mut graphs, k1.clone(), (0, 40, false, 0, 0), &[20], 102);
     assert_eq!(stale, vec![101]);
-
     // Total weight is now 40 + 40 = 80 <= 100.
     assert!(store_graph(&mut graphs, k2.clone(), (0, 40, false, 0, 0), &[20], 201).is_empty());
     // Adding k3 (50 steps) exceeds 100 and evicts k1.
@@ -100,7 +133,6 @@ fn graph_step_eviction() {
     assert_eq!(set.steps, 70);
     assert!(set.ranges.contains_key(&(50, 120, false, 0, 0)));
     assert!(!set.ranges.contains_key(&(0, 50, false, 0, 0)));
-
     // Draining all entries returns every key and resets total weight.
     let mut plans: Lru<u64, u64> = Lru::bounded(usize::MAX, 100);
     assert!(plans.insert_weighted(1, 10, 60).is_empty());
@@ -110,7 +142,6 @@ fn graph_step_eviction() {
     assert_eq!(drained, vec![10, 20]);
     assert!(plans.is_empty());
     assert!(plans.insert_weighted(3, 30, 90).is_empty());
-
     // Partial LRU trim preserves hottest keys and exact weight accounting.
     let mut hot: Lru<u64, u64> = Lru::bounded(16, 1000);
     for i in 1..=4 {
@@ -139,4 +170,57 @@ fn pressure_levels() {
     ] {
         assert_eq!(CacheTrim::unified(tot, avail), want);
     }
+}
+
+#[test]
+fn range_rebind_and_rekey() {
+    let mut g: Lru<GraphKey, GraphSet<(u32, bool)>> = Lru::bounded(16, 200);
+    let k1: GraphKey = (10, vec![(DimName::Context, 256)]);
+    let (r_kv, r_post) = ((0, 20, false, 0, 0), (20, 30, false, 0, 0));
+    let ptrs = [0x1000u64, 0x2000, 0x3000];
+    assert!(store_range(&mut g, k1.clone(), r_kv, vec![0, 1, 2], &ptrs, 0, (1, true)).is_empty());
+    assert!(store_range(&mut g, k1.clone(), r_post, vec![2], &ptrs, 0, (2, false)).is_empty());
+    // Non-KV range survives dead KV eviction while un-rebindable ranges drop.
+    let dead = HashSet::from([0x1000u64, 0x2000]);
+    assert!(drain_dead_ranges(&mut g, &dead, |&(_, ok)| ok).is_empty());
+    assert_eq!(g.total_weight(), 30);
+    // ABA swap relocates 0x1000 <-> 0x2000 cleanly without chaining corruption.
+    let swap = [
+        (0x1000, 0x1100, 0x2000, 0x200),
+        (0x2000, 0x2100, 0x1000, 0x200),
+    ];
+    assert!(rebind_ranges(&mut g, &swap, |(_, ok)| *ok).is_empty());
+    let next_ptrs = [0x2000u64, 0x1000, 0x3000];
+    let set = g.get(&k1).unwrap();
+    assert!(set.range_hits(&r_kv, &next_ptrs, 0) && set.range_hits(&r_post, &next_ptrs, 0));
+    // Re-keying moves surviving graphs to a fresh plan id.
+    let k2: GraphKey = (20, vec![(DimName::Context, 256)]);
+    assert!(rekey_graphs(&mut g, 10, 20).is_empty());
+    assert!(g.get(&k1).is_none() && g.get(&k2).unwrap().range_hits(&r_kv, &next_ptrs, 0));
+    // Failed rebind evicts the KV range, keeping non-KV alive.
+    let grow = [(0x2000, 0x2200, 0x4000, 0x400)];
+    let dropped = rebind_ranges(&mut g, &grow, |_| false);
+    assert_eq!(dropped, vec![(1, true)]);
+    let after = [0x4000u64, 0x1000, 0x3000];
+    assert_eq!(g.total_weight(), 10);
+    assert!(!g.get(&k2).unwrap().range_hits(&r_kv, &after, 0));
+    assert!(g.get(&k2).unwrap().range_hits(&r_post, &after, 0));
+    // Structural kept layout matches growth only, rejecting equal or shrink.
+    let base = Plan {
+        id: 1,
+        buffers: vec![1024, 256],
+        kept: vec![(0, Slot::floats(0, 64))],
+        pool_pages: 4,
+        ..Plan::default()
+    };
+    let with = |id, buffers, pool_pages| Plan {
+        id,
+        buffers,
+        pool_pages,
+        ..base.clone()
+    };
+    assert!(same_kept_layout(&base, &with(2, vec![4096, 256], 16)));
+    assert!(!same_kept_layout(&base, &base));
+    assert!(!same_kept_layout(&base, &with(3, vec![512, 256], 2)));
+    assert!(!same_kept_layout(&base, &with(4, vec![1024, 512], 4)));
 }

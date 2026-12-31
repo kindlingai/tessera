@@ -118,6 +118,7 @@ pub fn start_req(
         }
         map_solo_lanes(target);
     }
+    target.set_steering(0, request.steering);
     target.set_slot_visual(0, request.visual.clone());
     if target.rank() == Some(0) {
         let patches = target.lanes().map(Lanes::pending).unwrap_or_default();
@@ -150,6 +151,7 @@ pub fn follow_loop<T>(
                 lanes.apply(&patches);
             }
         }
+        target.set_steering(0, req.request.steering);
         let res = run(target, req, policy);
         target.clear_slot_visual_local(0);
         res?;
@@ -189,11 +191,7 @@ pub trait SoloDraft {
 
     /// Full-depth tail tokens required before `Wants::EARLY` is exact.
     fn yoco_tail(&self, target: &dyn Hooks, _prompt_len: usize, need_taps: bool) -> usize {
-        if need_taps || target.bounded_chunk_cap(0).is_some() {
-            0
-        } else {
-            target.yoco_tail()
-        }
+        if need_taps { 0 } else { target.yoco_tail() }
     }
 
     /// Takes one prefill chunk and its taps.
@@ -531,8 +529,8 @@ fn run_solo_inner<D: SoloDraft>(
                 }
                 pos += len;
                 if let Some(k) = drafter.kept() {
-                    if early {
-                        k.raise_floor(pos + raw_tail.saturating_sub(1));
+                    if early && raw_tail > 1 {
+                        k.raise_floor(pos + raw_tail - 1);
                     } else {
                         k.save(target, pos, n)?;
                     }
@@ -665,10 +663,11 @@ fn run_solo_inner<D: SoloDraft>(
                 break 'run Some(Reason::Context);
             }
             let remaining = request.max_tokens - st.sim_emitted;
+            let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
+            let q_fit = q_cap.min(bcap.saturating_sub(1));
             if let Some(g) = &mut guided
-                && g.queue().len() > q_cap
+                && g.queue().len() > q_fit
             {
-                let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
                 let take_n = q_cap.min(bcap).min(g.queue().len() - 1).max(1);
                 if remaining > 1 {
                     let res = drafter.draft(target, &mut state, (start, anchor, 0), None);
@@ -705,7 +704,6 @@ fn run_solo_inner<D: SoloDraft>(
                 anchor = chunk[take_n - 1];
                 continue;
             }
-            let bcap = target.bounded_chunk_cap(0).unwrap_or(usize::MAX);
             let speculate = bcap > 1
                 && guided
                     .as_ref()
@@ -763,8 +761,12 @@ fn run_solo_inner<D: SoloDraft>(
                         break;
                     }
                 }
-                end_round!('run, tree.tokens(), (tr.spec_acc, tr.bonus), ended);
                 let commit = tr.posterior.len();
+                if let Some(k) = drafter.kept() {
+                    let fed = tr.posterior[..commit - 1].iter().copied();
+                    k.feed([anchor].into_iter().chain(fed), start + tree.len());
+                }
+                end_round!('run, tree.tokens(), (tr.spec_acc, tr.bonus), ended);
                 let mut discard = SpecStats::default();
                 if let Some(kept) = tr.taps {
                     let s = st.sink(lead, &mut discard);

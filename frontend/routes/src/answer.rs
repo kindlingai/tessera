@@ -59,6 +59,7 @@ struct Started {
     id: String,
     model: String,
     prompt_tokens: usize,
+    stats: Arc<crate::steps::StepStats>,
     stream: bool,
     usage: bool,
     logprobs: bool,
@@ -205,7 +206,7 @@ fn start(
     if prompt.is_empty() {
         return Err(bad("the prompt is empty", "prompt"));
     }
-    let sampling = sampling!(model, common)?;
+    let (sampling, steering) = (sampling!(model, common)?, common.steering(model));
     let penalties = common.penalties()?;
     let thinking = common.thinking()?;
     let sequence = common.sequence()?;
@@ -230,6 +231,7 @@ fn start(
         return Err(bad("min_tokens must not exceed max_tokens", "min_tokens"));
     }
     let params = Params {
+        steering: steering.map_err(|(msg, field)| bad(msg, field))?,
         max_tokens,
         min_tokens,
         stop: common.stop.map(wire::Strings::list).unwrap_or_default(),
@@ -261,12 +263,12 @@ fn start(
             Some(why) => bad(why.0.clone(), why.1),
             None => refuse(500, e.to_string(), None),
         })?;
-    meter.admit();
     Ok(Started {
         kind,
         id,
         model: echoed,
         prompt_tokens,
+        stats: meter.admit(),
         stream: common.stream,
         usage: common.stream_options.is_some_and(|o| o.include_usage),
         logprobs: logprobs.is_some(),
@@ -504,18 +506,14 @@ impl Started {
             "model": self.model,
             "choices": choices,
         });
-        if let Some((tokens, reasoning, cached, spec)) = usage {
-            let mut u = json!({
-                "prompt_tokens": self.prompt_tokens,
-                "completion_tokens": tokens,
-                "total_tokens": self.prompt_tokens + tokens,
-                "prompt_tokens_details": {"cached_tokens": cached},
-            });
-            if *reasoning > 0 {
-                u["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
-            }
-            insert_spec(&mut u, spec.as_ref());
-            body["usage"] = u;
+        if let Some(counts) = usage {
+            body["usage"] = crate::echo::completion_usage(self.prompt_tokens, counts);
+        }
+        // Without usage, the finish choice ends the stream.
+        let last =
+            usage.is_some() || (!self.usage && body["choices"][0]["finish_reason"].is_string());
+        if last && let Some(timings) = self.stats.report(self.prompt_tokens) {
+            body["timings"] = timings;
         }
         body
     }

@@ -1,511 +1,446 @@
-//! AX8860P NPU backend. `libax_sys.so` and `libax_engine.so` load at runtime.
+//! AX8860P async NPU backend over `libax_sys.so` and `libax_interpreter.so`.
 
 mod runtime;
 #[cfg(test)]
 mod runtime_test;
 
-use std::collections::HashMap;
-use std::ffi::{c_char, c_void};
-use std::ptr::{NonNull, null_mut};
-use std::sync::{Arc, Mutex, OnceLock};
-
+use crate::backend::Backend;
 use crate::device::{Caches, Device};
-use crate::launch::{KernelArgs, Launch};
-use crate::platform::Asked;
-use crate::{Error, Limits, Platform, backend::Backend};
-use runtime::{Api, AxEngineIo, AxEngineIoBuffer, AxEngineIoInfo, check};
-
-const CMM_ALIGN: u32 = 128;
-const CMM_TAG: &[u8] = b"tessera_ax8860\0";
-
-/// Blocks SIGTERM and SIGINT during `AX_ENGINE_RunSync`.
-#[cfg(target_os = "linux")]
-struct RunSyncSignalGuard {
-    old: libc::sigset_t,
+use crate::launch::{Bound, KernelArgs, Launch};
+use crate::{Error, Limits, Platform, platform::Asked};
+use runtime::{
+    Api, AxNpuIoBuf, AxNpuStreamId, AxNpuTask, AxNpuTaskAttr, CmmBlock, CmmMap, CompletionToken,
+    check, err, need, raw_alloc, resolve_cmm,
+};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
+use std::ptr::{NonNull, copy, copy_nonoverlapping, null, null_mut, write_bytes};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+/// Hardware limits reported for one AX8860P Neutron v7 cluster.
+pub(super) const LIMITS: Limits = Limits {
+    lanes: 16,
+    group_bytes: 0,
+    group_threads: 1,
+    ..Limits::assumed()
+};
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-#[cfg(target_os = "linux")]
-impl RunSyncSignalGuard {
-    fn enter() -> Self {
-        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-        let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, libc::SIGTERM);
-            libc::sigaddset(&mut set, libc::SIGINT);
-            libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
-        }
-        Self { old }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for RunSyncSignalGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-struct RunSyncSignalGuard;
-
-#[cfg(not(target_os = "linux"))]
-impl RunSyncSignalGuard {
-    fn enter() -> Self {
-        Self
-    }
-}
-
-struct CmmBlock {
-    phy_addr: u64,
-    size: usize,
-}
-
-struct State {
-    api: &'static Api,
-    platform: Platform,
-    allocs: Mutex<HashMap<u64, CmmBlock>>,
-}
-
-/// A handle to the AX8860P NPU runtime and CMM allocator.
-#[derive(Clone)]
-pub struct Context(Arc<State>);
-
-/// A compiled `.axmodel` graph loaded on the AX8860P NPU.
-#[derive(Clone)]
-pub struct Kernel(Arc<ModelInner>);
-
-/// Placeholder graph type until multi-model capture is implemented.
-pub struct Graph;
-
-/// Tensor metadata reported by `AX_ENGINE_GetIOInfo`.
+/// Tensor metadata reported by `AX_NPU_Get_io_info`.
 #[derive(Clone, Debug)]
 pub struct IoSpec {
     pub name: String,
     pub bytes: u64,
     pub shape: Vec<i32>,
 }
-
-struct ModelInner {
-    api: &'static Api,
-    handle: *mut c_void,
-    inputs: Vec<IoSpec>,
-    outputs: Vec<IoSpec>,
-}
-
-unsafe impl Send for ModelInner {}
-unsafe impl Sync for ModelInner {}
-
+type Dim = (u32, u32, u32);
+type Specs = Vec<IoSpec>;
+type Slot = Option<(bool, usize, u64)>;
+type PtrPair = (Vec<u64>, Vec<u64>);
+type ShapeMap = HashMap<String, Vec<i32>>;
+struct ModelInner(Option<&'static Api>, u32, Specs, Specs, Vec<Slot>);
 impl Drop for ModelInner {
     fn drop(&mut self) {
-        if !self.handle.is_null() {
-            let _ = unsafe { (self.api.destroy_handle)(self.handle) };
+        if let Some(api) = self.0 {
+            let _ = unsafe { (api.destroy_handle)(self.1) };
         }
     }
 }
 
+/// Compiled `.neu` kernel loaded on the AX8860P NPU.
+#[derive(Clone)]
+pub struct Kernel(Arc<ModelInner>);
 impl Kernel {
     pub fn inputs(&self) -> &[IoSpec] {
-        &self.0.inputs
+        &self.0.2
     }
-
     pub fn outputs(&self) -> &[IoSpec] {
-        &self.0.outputs
+        &self.0.3
+    }
+}
+type Pending = (Kernel, Vec<AxNpuIoBuf>, u32, Option<Arc<CompletionToken>>);
+struct Queue(Option<AxNpuStreamId>, Vec<Pending>, u64, u64);
+struct State {
+    api: &'static Api,
+    platform: Platform,
+    allocs: Mutex<CmmMap>,
+    zero: (u64, u64),
+    queue: Mutex<Queue>,
+    pending: AtomicUsize,
+    drain_fails: AtomicU64,
+}
+impl State {
+    fn drain(&self, close: bool) -> Result<(), Error> {
+        if !close && self.pending.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let mut q = lock(&self.queue);
+        let (tasks, mut first) = (std::mem::take(&mut q.1), None);
+        self.pending.store(0, Ordering::Release);
+        for t in &tasks {
+            if let Some(tok) = &t.3
+                && let Err(e) = tok.wait(q.2, q.3)
+            {
+                let _ = unsafe { (self.api.cancel_task)(t.2) };
+                first = first.or(Some(e));
+            }
+        }
+        if close && let Some(sid) = q.0.take() {
+            let _ = unsafe { (self.api.destroy_stream)(&sid) };
+        }
+        if let Some(e) = first {
+            self.drain_fails.fetch_add(1, Ordering::AcqRel);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        let _ = self.drain(true);
+        if self.zero.0 != 0 {
+            let _ = unsafe { (self.api.free)(self.zero.1, self.zero.0 as *mut c_void) };
+        }
     }
 }
 
-fn read_io_specs(ptr: *mut runtime::AxEngineIoMeta, count: u32) -> Vec<IoSpec> {
-    let mut specs = Vec::with_capacity(count as usize);
-    for i in 0..count as usize {
-        let meta = unsafe { &*ptr.add(i) };
-        let shape = if !meta.p_shape.is_null() && meta.n_shape_size > 0 {
-            unsafe { std::slice::from_raw_parts(meta.p_shape, meta.n_shape_size as usize) }.to_vec()
-        } else {
-            Vec::new()
-        };
-        let name = if !meta.p_name.is_null() {
-            unsafe { std::ffi::CStr::from_ptr(meta.p_name) }
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            String::new()
-        };
-        specs.push(IoSpec {
-            name,
-            bytes: meta.n_size,
-            shape,
-        });
-    }
-    specs
+/// Handle to the AX8860P async NPU runtime and CMM allocator.
+#[derive(Clone)]
+pub struct Context(Arc<State>);
+pub(super) type GraphStep = (Kernel, Vec<u64>, Vec<u64>);
+/// Captured AX8860P kernel dispatches for pipelined async replay.
+#[derive(Clone, Default)]
+pub struct Graph(pub(super) Vec<GraphStep>);
+thread_local! {
+    static CAPTURING: RefCell<Option<Vec<GraphStep>>> = const { RefCell::new(None) };
 }
-
-fn build_platform(api: &Api) -> Platform {
-    let memory = crate::platform::host_memory();
-    Platform::new(Asked {
-        backend: Backend::Ax8860.name(),
-        arch: "neutron-v7".to_string(),
-        name: "AX8860P".to_string(),
-        driver: api.version.clone(),
-        limits: Limits {
-            lanes: 16,
-            group_bytes: 0,
-            group_threads: 1,
-            compiler: false,
-            msl_bfloat: true,
-            tensor_ops: true,
-            ..Limits::assumed()
-        },
-        units: 4,
-        bandwidth: 0.0,
-        integrated: true,
-        memory,
+struct CaptureGuard;
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURING.with(|c| c.borrow_mut().take());
+    }
+}
+pub(super) fn push_captured(k: &Kernel, ins: &[u64], outs: &[u64]) -> bool {
+    CAPTURING.with(|c| {
+        c.borrow_mut().as_mut().is_some_and(|v| {
+            v.push((k.clone(), ins.to_vec(), outs.to_vec()));
+            true
+        })
     })
+}
+pub(super) fn capture_graph<E: From<Error>>(f: impl FnOnce() -> Result<(), E>) -> Result<Graph, E> {
+    need(CAPTURING.with(|c| c.borrow().is_none()), "capture active")?;
+    CAPTURING.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    let _g = CaptureGuard;
+    f()?;
+    let v = CAPTURING
+        .with(|c| c.borrow_mut().take())
+        .unwrap_or_default();
+    Ok(Graph(v))
 }
 
 impl Context {
     pub fn new(ordinal: usize) -> Result<Self, Error> {
-        if ordinal != 0 {
-            return Err(Error::Ax8860(format!(
-                "AX8860P device ordinal {ordinal} is unavailable (single NPU device)"
-            )));
-        }
+        need(ordinal == 0, "AX8860P ordinal unavailable")?;
         let api = runtime::api()?;
+        let (zv, zp, _) = raw_alloc(api, 64, false)?;
+        let (mut sid, aligned) = (AxNpuStreamId::default(), zp != 0 && (zp & 0x1f) == 0);
+        let rc = if aligned {
+            unsafe { (api.create_stream)(&[0, 0], &mut sid) }
+        } else {
+            -1
+        };
+        if rc != 0 {
+            let _ = unsafe { (api.free)(zp, zv as *mut c_void) };
+            return Err(err(format!("stream init: {rc:#x}")));
+        }
+        unsafe { write_bytes(zv as *mut u8, 0, 64) };
         Ok(Self(Arc::new(State {
-            platform: build_platform(api),
             api,
-            allocs: Mutex::new(HashMap::new()),
+            platform: Platform::new(Asked {
+                backend: Backend::Ax8860.name(),
+                arch: "neutron-v7".into(),
+                name: "AX8860P".into(),
+                driver: "ax_interpreter".into(),
+                limits: LIMITS,
+                units: 4,
+                bandwidth: 0.0,
+                integrated: true,
+                memory: crate::platform::host_memory(),
+            }),
+            allocs: Mutex::default(),
+            zero: (zv, zp),
+            queue: Mutex::new(Queue(Some(sid), vec![], 200, 30_000)),
+            pending: AtomicUsize::new(0),
+            drain_fails: AtomicU64::new(0),
         })))
     }
-
+    /// Tunes sync spin microseconds and timeout (`0` disables timeout).
+    pub fn set_wait_tuning(&self, spin_us: u64, timeout_ms: u64) {
+        let mut q = lock(&self.0.queue);
+        (q.2, q.3) = (spin_us, timeout_ms);
+    }
+    fn alloc_cmm(&self, sz: usize, cached: bool) -> Result<u64, Error> {
+        let (vir, phy, size) = raw_alloc(self.0.api, sz, cached)?;
+        lock(&self.0.allocs).insert(vir, CmmBlock(phy, size, cached));
+        Ok(vir)
+    }
     /// Allocate cacheable CMM memory for fast CPU reads.
-    fn alloc_with(
-        &self,
-        size: usize,
-        alloc_fn: runtime::MemAllocFn,
-        op: &str,
-    ) -> Result<u64, Error> {
-        let alloc_size = size.max(64);
-        let mut phy: u64 = 0;
-        let mut vir: *mut c_void = null_mut();
-        check(
-            unsafe {
-                alloc_fn(
-                    &mut phy,
-                    &mut vir,
-                    alloc_size as u64,
-                    CMM_ALIGN,
-                    CMM_TAG.as_ptr() as *const c_char,
-                )
-            },
-            op,
-        )?;
-        if vir.is_null() {
-            return Err(Error::Ax8860(format!("{op} returned null virtual address")));
-        }
-        let addr = vir as u64;
-        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs.insert(
-            addr,
-            CmmBlock {
-                phy_addr: phy,
-                size: alloc_size,
-            },
-        );
-        Ok(addr)
-    }
-
     pub fn alloc_cached(&self, size: usize) -> Result<u64, Error> {
-        let alloc_fn =
-            self.0.api.mem_alloc_cached.ok_or_else(|| {
-                Error::Ax8860("AX_SYS_MemAllocCached symbol unavailable".to_string())
-            })?;
-        self.alloc_with(size, alloc_fn, "AX_SYS_MemAllocCached")
+        self.alloc_cmm(size, true)
     }
-
-    /// Flush dirty CPU cache lines to CMM.
-    pub fn flush_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
-        let flush_fn =
-            self.0.api.mflush_cache.ok_or_else(|| {
-                Error::Ax8860("AX_SYS_MflushCache symbol unavailable".to_string())
-            })?;
-        let phy = self.resolve_span(vir_ptr, size)?;
-        check(
-            unsafe { flush_fn(phy, vir_ptr as *mut c_void, size as u64) },
-            "AX_SYS_MflushCache",
-        )
-    }
-
-    /// Invalidate CPU cache lines before reading CMM.
-    pub fn invalidate_cache(&self, vir_ptr: u64, size: usize) -> Result<(), Error> {
-        let inv_fn = self.0.api.minvalidate_cache.ok_or_else(|| {
-            Error::Ax8860("AX_SYS_MinvalidateCache symbol unavailable".to_string())
-        })?;
-        let phy = self.resolve_span(vir_ptr, size)?;
-        check(
-            unsafe { inv_fn(phy, vir_ptr as *mut c_void, size as u64) },
-            "AX_SYS_MinvalidateCache",
-        )
-    }
-
-    /// Resolves a base or interior CMM span to physical address.
-    fn resolve_span(&self, vir_ptr: u64, size: usize) -> Result<u64, Error> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = allocs.get(&vir_ptr) {
-            if size <= b.size {
-                return Ok(b.phy_addr);
-            }
-            return Err(Error::Ax8860(format!(
-                "CMM span out of bounds: {vir_ptr:#x}+{size} > {}",
-                b.size
-            )));
+    fn cache_op(&self, vir: u64, sz: usize, flush: bool, only_cached: bool) -> Result<(), Error> {
+        if sz == 0 {
+            return Ok(());
         }
-        for (&base, b) in allocs.iter() {
-            if vir_ptr >= base
-                && let Some(off) = vir_ptr.checked_sub(base)
-                && let Some(end) = (off as usize).checked_add(size)
-                && end <= b.size
-            {
-                return Ok(b.phy_addr + off);
-            }
+        let CmmBlock(phy, _, cached) = resolve_cmm(&lock(&self.0.allocs), vir, sz)?;
+        if only_cached && !cached {
+            return Ok(());
         }
-        Err(Error::Ax8860(format!(
-            "unknown CMM span {vir_ptr:#x}+{size}"
-        )))
-    }
-
-    /// Physical address of a buffer from `Device::alloc`.
-    pub fn phys_addr(&self, vir_ptr: u64) -> Result<u64, Error> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        allocs
-            .get(&vir_ptr)
-            .map(|b| b.phy_addr)
-            .ok_or_else(|| Error::Ax8860(format!("unknown CMM pointer {vir_ptr:#x}")))
-    }
-
-    /// Load a compiled `.axmodel` binary into the NPU engine.
-    pub fn load_axmodel(&self, bytes: &[u8]) -> Result<Kernel, Error> {
-        let size = u32::try_from(bytes.len())
-            .map_err(|_| Error::Ax8860("axmodel exceeds u32 API size limit".to_string()))?;
-        let mut handle: *mut c_void = null_mut();
-        check(
-            unsafe { (self.0.api.create_handle)(&mut handle, bytes.as_ptr().cast(), size) },
-            "AX_ENGINE_CreateHandle",
-        )?;
-        if handle.is_null() {
-            return Err(Error::Ax8860(
-                "AX_ENGINE_CreateHandle returned null handle".to_string(),
-            ));
-        }
-        let mut model = ModelInner {
-            api: self.0.api,
-            handle,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
+        let (f, op) = match flush {
+            true => (self.0.api.flush, "Mflush"),
+            false => (self.0.api.invalidate, "Minval"),
         };
-        check(
-            unsafe { (self.0.api.create_context)(model.handle) },
-            "AX_ENGINE_CreateContext",
-        )?;
-        let mut info_ptr: *mut AxEngineIoInfo = null_mut();
-        check(
-            unsafe { (self.0.api.get_io_info)(model.handle, &mut info_ptr) },
-            "AX_ENGINE_GetIOInfo",
-        )?;
-        if info_ptr.is_null() {
-            return Err(Error::Ax8860(
-                "AX_ENGINE_GetIOInfo returned null pointer".to_string(),
-            ));
+        let f = f.ok_or_else(|| err(format!("{op} unavailable")))?;
+        check(unsafe { f(phy, vir as *mut c_void, sz as u64) }, op)
+    }
+    /// Flush dirty CPU cache lines to CMM.
+    pub fn flush_cache(&self, vir: u64, size: usize) -> Result<(), Error> {
+        self.cache_op(vir, size, true, false)
+    }
+    /// Invalidate CPU cache lines before reading CMM.
+    pub fn invalidate_cache(&self, vir: u64, size: usize) -> Result<(), Error> {
+        self.cache_op(vir, size, false, false)
+    }
+    /// Resolve a base or interior CMM span to `(phy_addr, available_bytes)`.
+    pub fn resolve_span(&self, vir: u64, size: usize) -> Result<(u64, usize), Error> {
+        let CmmBlock(phy, avail, _) = resolve_cmm(&lock(&self.0.allocs), vir, size)?;
+        Ok((phy, avail))
+    }
+    /// Physical address of a buffer from `Device::alloc`.
+    pub fn phys_addr(&self, vir: u64) -> Result<u64, Error> {
+        Ok(self.resolve_span(vir, 0)?.0)
+    }
+    /// Load a raw `.neu` FlatBuffer directly into `libax_interpreter.so`.
+    pub fn load_neu(&self, neu: &[u8]) -> Result<Kernel, Error> {
+        self.load_neu_shaped(neu, None)
+    }
+    /// Load an `.axmodel` container by extracting its `.neu` payload.
+    pub fn load_axmodel(&self, bytes: &[u8]) -> Result<Kernel, Error> {
+        need(!bytes.is_empty(), "axmodel payload empty")?;
+        let s = ax_tinyc::axmodel::find_dot_neu_span(bytes).map_err(err)?;
+        self.load_neu(&bytes[s.offset..s.offset + s.len])
+    }
+    fn load_neu_shaped(&self, neu: &[u8], shapes: Option<&ShapeMap>) -> Result<Kernel, Error> {
+        need(!neu.is_empty(), "neu payload empty")?;
+        let (api, mut h) = (self.0.api, 0u32);
+        let len = u32::try_from(neu.len()).map_err(|_| err("neu > u32"))?;
+        let rc = unsafe { (api.create_handle)(&mut h, neu.as_ptr().cast(), len, null()) };
+        check(rc, "Create_handle")?;
+        let mut model = ModelInner(Some(api), h, vec![], vec![], vec![]);
+        let ip = unsafe { (api.get_io_info)(h) };
+        need(!ip.is_null(), "Get_io_info null")?;
+        let (mp, n) = unsafe { ((*ip).0, (*ip).1 as usize) };
+        need(n == 0 || !mp.is_null(), "Get_io_info null meta")?;
+        let metas = if n == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(mp, n) }
+        };
+        for m in metas {
+            let name: String = match m.0.is_null() {
+                true => String::new(),
+                false => unsafe { CStr::from_ptr(m.0) }.to_string_lossy().into(),
+            };
+            if m.3 == 0 && name.ends_with("_offset") && m.1 == 4 {
+                model.4.push(None);
+                continue;
+            }
+            let (is_in, dst) = (m.3 == 0, if m.3 == 0 { &mut model.2 } else { &mut model.3 });
+            let sh = shapes
+                .and_then(|s| s.get(&name).cloned())
+                .unwrap_or_default();
+            model.4.push(Some((is_in, dst.len(), m.1)));
+            dst.push(IoSpec {
+                name,
+                bytes: m.1,
+                shape: sh,
+            });
         }
-        let info = unsafe { &*info_ptr };
-        model.inputs = read_io_specs(info.p_inputs, info.n_input_size);
-        model.outputs = read_io_specs(info.p_outputs, info.n_output_size);
         Ok(Kernel(Arc::new(model)))
     }
-
-    /// Execute a loaded `.axmodel` synchronously using CMM buffer virtual addresses.
-    pub fn run_sync(&self, kernel: &Kernel, inputs: &[u64], outputs: &[u64]) -> Result<(), Error> {
-        let model = &kernel.0;
-        if inputs.len() != model.inputs.len() {
-            return Err(Error::Ax8860(format!(
-                "input count mismatch: got {}, expected {}",
-                inputs.len(),
-                model.inputs.len()
-            )));
+    fn resolve_io(&self, k: &Kernel, ins: &[u64], outs: &[u64]) -> Result<Vec<AxNpuIoBuf>, Error> {
+        let m = &k.0;
+        let ok = ins.len() == m.2.len() && outs.len() == m.3.len();
+        need(ok, "io count mismatch")?;
+        let (allocs, (zv, zp)) = (lock(&self.0.allocs), self.0.zero);
+        let mut bufs = Vec::with_capacity(m.4.len());
+        for &slot in &m.4 {
+            let Some((is_in, idx, min_b)) = slot else {
+                bufs.push(AxNpuIoBuf(zp, zv as *mut c_void, 64));
+                continue;
+            };
+            let req = usize::try_from(min_b).map_err(|_| err("io size overflow"))?;
+            let vir = if is_in { ins[idx] } else { outs[idx] };
+            let CmmBlock(phy, avail, _) = resolve_cmm(&allocs, vir, req)?;
+            need(phy != 0 && (phy & 0x1f) == 0, "unaligned io phy addr")?;
+            bufs.push(AxNpuIoBuf(phy, vir as *mut c_void, avail as u64));
         }
-        if outputs.len() != model.outputs.len() {
-            return Err(Error::Ax8860(format!(
-                "output count mismatch: got {}, expected {}",
-                outputs.len(),
-                model.outputs.len()
-            )));
+        Ok(bufs)
+    }
+    fn submit_batch(&self, steps: Vec<(Kernel, Vec<AxNpuIoBuf>)>) -> Result<(), Error> {
+        if steps.is_empty() {
+            return Ok(());
         }
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let mut in_bufs = Vec::with_capacity(inputs.len());
-        for (i, &vir) in inputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown input[{i}] CMM ptr {vir:#x}")))?;
-            let need = model.inputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "input[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
+        let (mut q, last) = (lock(&self.0.queue), steps.len() - 1);
+        let attr = AxNpuTaskAttr(0, 0, q.0.ok_or_else(|| err("stream closed"))?, 0);
+        for (i, (k, bufs)) in steps.into_iter().enumerate() {
+            let tok = (i == last).then(|| Arc::new(CompletionToken::new()));
+            let cb = tok.as_ref().map(|_| runtime::on_task_finish as _);
+            let ud = tok
+                .as_ref()
+                .map_or(null_mut(), |t| Arc::into_raw(t.clone()) as *mut c_void);
+            let (desc, mut tid) = (AxNpuTask(bufs.as_ptr(), bufs.len() as u32, 0, cb, ud), 0u32);
+            let rc = unsafe { (self.0.api.create_task)(k.0.1, &desc, &attr, &mut tid) };
+            if rc != 0 {
+                if !ud.is_null() {
+                    unsafe { drop(Arc::from_raw(ud.cast::<CompletionToken>())) };
+                }
+                return Err(err(format!("Create_task: {rc:#x}")));
             }
-            in_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
-                p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
-                ..Default::default()
-            });
+            q.1.push((k, bufs, tid, tok));
+            self.0.pending.fetch_add(1, Ordering::Release);
         }
-        let mut out_bufs = Vec::with_capacity(outputs.len());
-        for (i, &vir) in outputs.iter().enumerate() {
-            let block = allocs
-                .get(&vir)
-                .ok_or_else(|| Error::Ax8860(format!("unknown output[{i}] CMM ptr {vir:#x}")))?;
-            let need = model.outputs[i].bytes as usize;
-            if block.size < need {
-                return Err(Error::Ax8860(format!(
-                    "output[{i}] buffer too small: {} < {need}",
-                    block.size
-                )));
-            }
-            out_bufs.push(AxEngineIoBuffer {
-                phy_addr: block.phy_addr,
-                p_vir_addr: vir as *mut c_void,
-                n_size: block.size as u64,
-                ..Default::default()
-            });
-        }
-        drop(allocs);
-
-        let mut io = AxEngineIo {
-            p_inputs: in_bufs.as_mut_ptr(),
-            n_input_size: in_bufs.len() as u32,
-            p_outputs: out_bufs.as_mut_ptr(),
-            n_output_size: out_bufs.len() as u32,
-            n_batch_size: 0,
-            p_io_setting: null_mut(),
-            u64_reserved: [0; 11],
-        };
-        let _sig_guard = RunSyncSignalGuard::enter();
-        check(
-            unsafe { (model.api.run_sync)(model.handle, &mut io) },
-            "AX_ENGINE_RunSync",
-        )
+        Ok(())
     }
-
-    fn checked_span(&self, ptr: u64, len: usize) -> Result<(), Error> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let block = allocs
-            .get(&ptr)
-            .ok_or_else(|| Error::Ax8860(format!("unknown CMM pointer {ptr:#x}")))?;
-        if len > block.size {
-            return Err(Error::Ax8860(format!(
-                "CMM access out of bounds: {len} > {}",
-                block.size
-            )));
+    /// Asynchronously enqueues `kernel` on the default NPU stream.
+    pub fn enqueue(&self, k: &Kernel, ins: &[u64], outs: &[u64]) -> Result<(), Error> {
+        let bufs = self.resolve_io(k, ins, outs)?;
+        if !push_captured(k, ins, outs) {
+            self.submit_batch(vec![(k.clone(), bufs)])?;
+        }
+        Ok(())
+    }
+    /// Enqueues `kernel` and waits until completion.
+    pub fn run_sync(&self, k: &Kernel, ins: &[u64], outs: &[u64]) -> Result<(), Error> {
+        self.enqueue(k, ins, outs)?;
+        if !self.capturing() {
+            self.0.drain(false)?;
+        }
+        Ok(())
+    }
+    fn host_write(&self, ptr: u64, n: usize, f: impl FnOnce(*mut u8)) -> Result<(), Error> {
+        if n > 0 {
+            self.0.drain(false)?;
+            self.resolve_span(ptr, n)?;
+            f(ptr as *mut u8);
+            self.cache_op(ptr, n, true, true)?;
         }
         Ok(())
     }
 }
 
-/// Process-wide cached context, opened lazily on first call.
-pub fn cached_context() -> Result<Context, Error> {
-    static CTX: OnceLock<Result<Context, String>> = OnceLock::new();
-    CTX.get_or_init(|| Context::new(crate::device::ordinal()).map_err(|e| e.to_string()))
-        .as_ref()
-        .cloned()
-        .map_err(|msg| Error::Ax8860(msg.clone()))
+/// The process-wide context, opened on first use.
+pub fn cached_context() -> Result<&'static Context, Error> {
+    crate::device::cached_context()
 }
-
-impl Device for Context {
-    crate::device_platform_methods!(Backend::Ax8860, Error::Ax8860, cached_context());
-
-    fn alloc(&self, size: usize) -> Result<u64, Error> {
-        self.alloc_with(size, self.0.api.mem_alloc, "AX_SYS_MemAlloc")
-    }
-
-    fn free(&self, ptr: u64) {
-        let mut allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(block) = allocs.remove(&ptr) {
-            let _ = unsafe { (self.0.api.mem_free)(block.phy_addr, ptr as *mut c_void) };
+/// Split pointer arguments in `args` into `(inputs, outputs)`.
+pub(crate) fn split_launch_ptrs(a: &KernelArgs, ni: usize, no: usize) -> Result<PtrPair, Error> {
+    let mut ptrs = Vec::with_capacity(ni + no);
+    for arg in a.bound() {
+        if let Bound::Pointer(p) = arg {
+            ptrs.push(p);
         }
     }
-
-    fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
-        let allocs = self.0.allocs.lock().unwrap_or_else(|e| e.into_inner());
-        let block = allocs.get(&ptr)?;
-        if size > block.size {
-            return None;
-        }
-        NonNull::new(ptr as *mut u8)
-    }
-
-    fn upload(&self, ptr: u64, bytes: &[u8]) -> Result<(), Error> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.checked_span(ptr, bytes.len())?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
-        Ok(())
-    }
-
-    fn download(&self, ptr: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.checked_span(ptr, bytes.len())?;
-        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
-        Ok(())
-    }
-
-    fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
-        if size == 0 {
-            return Ok(());
-        }
-        self.checked_span(ptr, size)?;
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, size) };
-        Ok(())
-    }
-
-    fn copy_d2d(&self, dst: u64, src: u64, size: usize) -> Result<(), Error> {
-        if size == 0 || dst == src {
-            return Ok(());
-        }
-        self.checked_span(dst, size)?;
-        self.checked_span(src, size)?;
-        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, size) };
-        Ok(())
-    }
-
-    fn compile(&self, _source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
-        Err(Error::Ax8860(
-            "source compilation is unsupported; use Context::load_axmodel".to_string(),
-        ))
-    }
-
-    fn finish(&self) -> Result<Option<f64>, Error> {
-        Ok(None)
-    }
+    need(ptrs.len() == ni + no, "launch pointer count mismatch")?;
+    let outs = ptrs.split_off(ni);
+    Ok((ptrs, outs))
 }
-
 impl Launch for Context {
     type Kernel = Kernel;
-
-    fn launch(
-        &self,
-        _kernel: &Self::Kernel,
-        _grid: (u32, u32, u32),
-        _block: (u32, u32, u32),
-        _shared_bytes: u32,
-        _args: &mut KernelArgs,
-    ) -> Result<(), Error> {
-        Err(Error::Ax8860(
-            "generic grid launch is unsupported; use Context::run_sync".to_string(),
-        ))
+    fn launch(&self, k: &Kernel, _: Dim, _: Dim, _: u32, a: &mut KernelArgs) -> Result<(), Error> {
+        let (ins, outs) = split_launch_ptrs(a, k.inputs().len(), k.outputs().len())?;
+        self.enqueue(k, &ins, &outs)
+    }
+}
+impl Device for Context {
+    crate::device_platform_methods!(
+        Backend::Ax8860,
+        Error::Ax8860,
+        Self::new(crate::device::ordinal())
+    );
+    fn alloc(&self, size: usize) -> Result<u64, Error> {
+        self.alloc_cmm(size, false)
+    }
+    fn free(&self, ptr: u64) {
+        let _ = self.0.drain(false);
+        if let Some(CmmBlock(phy, _, _)) = lock(&self.0.allocs).remove(&ptr) {
+            let _ = unsafe { (self.0.api.free)(phy, ptr as *mut c_void) };
+        }
+    }
+    fn mapped(&self, ptr: u64, size: usize) -> Option<NonNull<u8>> {
+        self.resolve_span(ptr, size).ok()?;
+        NonNull::new(ptr as *mut u8)
+    }
+    fn upload(&self, ptr: u64, b: &[u8]) -> Result<(), Error> {
+        self.host_write(ptr, b.len(), |d| unsafe {
+            copy_nonoverlapping(b.as_ptr(), d, b.len())
+        })
+    }
+    fn download(&self, ptr: u64, b: &mut [u8]) -> Result<(), Error> {
+        if !b.is_empty() {
+            self.0.drain(false)?;
+            self.cache_op(ptr, b.len(), false, true)?;
+            unsafe { copy_nonoverlapping(ptr as *const u8, b.as_mut_ptr(), b.len()) };
+        }
+        Ok(())
+    }
+    fn zero(&self, ptr: u64, size: usize) -> Result<(), Error> {
+        self.host_write(ptr, size, |d| unsafe { write_bytes(d, 0, size) })
+    }
+    fn copy_d2d(&self, dst: u64, src: u64, n: usize) -> Result<(), Error> {
+        if n > 0 && dst != src {
+            self.0.drain(false)?;
+            self.cache_op(src, n, false, true)?;
+            self.host_write(dst, n, |d| unsafe { copy(src as *const u8, d, n) })?;
+        }
+        Ok(())
+    }
+    fn compile(&self, source: &str, _entry: &str) -> Result<Self::Kernel, Error> {
+        let m = ax_tinyc::asm::parse(source).map_err(err)?;
+        let c = ax_tinyc::asm::write_axmodel(&m).map_err(err)?;
+        let s = ax_tinyc::axmodel::find_dot_neu_span(&c).map_err(err)?;
+        let mut shapes = ShapeMap::new();
+        for a in m.inputs.iter().chain(&m.outputs) {
+            shapes.insert(a.name.clone(), a.shape.iter().map(|&d| d as i32).collect());
+        }
+        self.load_neu_shaped(&c[s.offset..s.offset + s.len], Some(&shapes))
+    }
+    fn finish(&self) -> Result<Option<f64>, Error> {
+        self.0.drain(false).map(|()| None)
+    }
+    fn drain_failures(&self) -> u64 {
+        self.0.drain_fails.load(Ordering::Acquire)
+    }
+    fn close(&self) -> Result<(), Error> {
+        self.0.drain(true)
+    }
+    fn graphs(&self) -> bool {
+        true
+    }
+    fn capturing(&self) -> bool {
+        CAPTURING.with(|c| c.borrow().is_some())
+    }
+    fn capture<E: From<Error>>(&self, f: impl FnOnce() -> Result<(), E>) -> Result<Self::Graph, E> {
+        capture_graph(f)
+    }
+    fn replay(&self, graph: &Self::Graph) -> Result<(), Error> {
+        let mut steps = Vec::with_capacity(graph.0.len());
+        for (k, ins, outs) in &graph.0 {
+            steps.push((k.clone(), self.resolve_io(k, ins, outs)?));
+        }
+        self.submit_batch(steps)
     }
 }

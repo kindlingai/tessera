@@ -259,6 +259,18 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -296,6 +308,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -725,6 +741,18 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -762,6 +790,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -1277,6 +1309,18 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -1314,6 +1358,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -1498,6 +1546,24 @@
         },
         {
           "flag": "--join-timeout",
+          "takes": true
+        }
+      ],
+      "words": false,
+      "commands": {}
+    },
+    "steer-dump": {
+      "flags": [
+        {
+          "flag": "--seqs",
+          "takes": true
+        },
+        {
+          "flag": "--out",
+          "takes": true
+        },
+        {
+          "flag": "--overlay",
           "takes": true
         }
       ],
@@ -1821,6 +1887,18 @@
           "takes": false
         },
         {
+          "flag": "--steering-profile",
+          "takes": true
+        },
+        {
+          "flag": "--steering-force",
+          "takes": true
+        },
+        {
+          "flag": "--steering-mode",
+          "takes": true
+        },
+        {
           "flag": "--bounded-kv",
           "takes": true
         },
@@ -1858,6 +1936,10 @@
         },
         {
           "flag": "--vision-path",
+          "takes": true
+        },
+        {
+          "flag": "--vision-max-tokens",
           "takes": true
         },
         {
@@ -2064,6 +2146,18 @@
               "takes": false
             },
             {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
+            },
+            {
+              "flag": "--steering-mode",
+              "takes": true
+            },
+            {
               "flag": "--bounded-kv",
               "takes": true
             },
@@ -2101,6 +2195,10 @@
             },
             {
               "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--vision-max-tokens",
               "takes": true
             },
             {
@@ -2162,6 +2260,18 @@
               "takes": false
             },
             {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
+            },
+            {
+              "flag": "--steering-mode",
+              "takes": true
+            },
+            {
               "flag": "--bounded-kv",
               "takes": true
             },
@@ -2199,6 +2309,10 @@
             },
             {
               "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--vision-max-tokens",
               "takes": true
             },
             {
@@ -2287,6 +2401,18 @@
             },
             {
               "flag": "--clip",
+              "takes": true
+            },
+            {
+              "flag": "--ref",
+              "takes": true
+            },
+            {
+              "flag": "--noise-strength",
+              "takes": true
+            },
+            {
+              "flag": "--schedule-trunc",
               "takes": true
             },
             {
@@ -2549,6 +2675,18 @@
               "takes": false
             },
             {
+              "flag": "--steering-profile",
+              "takes": true
+            },
+            {
+              "flag": "--steering-force",
+              "takes": true
+            },
+            {
+              "flag": "--steering-mode",
+              "takes": true
+            },
+            {
               "flag": "--bounded-kv",
               "takes": true
             },
@@ -2586,6 +2724,10 @@
             },
             {
               "flag": "--vision-path",
+              "takes": true
+            },
+            {
+              "flag": "--vision-max-tokens",
               "takes": true
             },
             {
@@ -2829,6 +2971,7 @@
     "TESSERA_ROUTER_MODEL",
     "TESSERA_STAGE_WEIGHTS",
     "TESSERA_VERBS",
+    "TESSERA_VISION_MAX_TOKENS",
     "TESSERA_VISION_PATH"
   ],
   "routes": [
@@ -2914,6 +3057,12 @@
       "method": "POST",
       "path": "/v1/embeddings",
       "workload": "embed",
+      "generation": false
+    },
+    {
+      "method": "POST",
+      "path": "/v1/images/edits",
+      "workload": "image",
       "generation": false
     },
     {
@@ -3011,7 +3160,6 @@
       "kv_keep",
       "kv_system_after",
       "layers",
-      "loop_guard",
       "manifest",
       "max_batch_rows",
       "max_connections",
@@ -3039,6 +3187,7 @@
       "sums",
       "swap_quantum",
       "task",
+      "vision_max_tokens",
       "voc_strides",
       "weight_dtype"
     ],
@@ -3049,6 +3198,7 @@
       "draft",
       "kv_store",
       "live_tts_ahead_ms",
+      "loop_guard",
       "tts_context",
       "tts_manifest",
       "tts_slots",

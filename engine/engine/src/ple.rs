@@ -1,10 +1,22 @@
 //! Engine glue for host PLE embedding stores.
 
-use crate::{PleStore, Row, ranks};
+use crate::{PleConfig, PleStore, Row, ranks};
 pub(crate) use tessera_engine_hooks::ple::owned_slice;
-use tessera_engine_hooks::ple::{f32_ne_bytes, ple_is_owned, scatter_head_shards};
+use tessera_engine_hooks::ple::{
+    f32_ne_bytes, ple_is_owned, scatter_head_shards, scatter_packed_shards,
+};
 use tessera_graph::{DType, Role};
 use tessera_mem::Tensor;
+
+tessera_lower::knob_table! {
+    kernel "ple" as PleKnobs;
+    // Packed Role::Ple upload: 0=off, 1=cuda, 2=all.
+    packed = 1, knob 0..=2;
+    // Per-table host PLE cache rows override (0 keeps default).
+    cache_rows = 0, knob 0..=usize::MAX as u64;
+    // Total host PLE cache MiB override (0 keeps default).
+    cache_mib = 0, knob 0..=usize::MAX as u64;
+}
 
 /// This rank's rows of an even `nf` split, if partial.
 fn even_own_range(dev: &tessera_lower::Device, nf: usize) -> Option<(usize, usize)> {
@@ -38,24 +50,73 @@ impl crate::Engine {
         let _ = self.attach_ple(store, false);
     }
 
+    /// Applies `ple:cache_rows` or `ple:cache_mib` knobs to `cfg`.
+    pub fn size_ple(&self, cfg: &mut PleConfig) {
+        let k = PleKnobs::at(
+            &self.device.knobs,
+            tessera_lower::module::Target {
+                rows: 0,
+                chip: &self.device.platform.arch,
+            },
+        );
+        if k.cache_rows() > 0 {
+            cfg.set_cache_rows(k.cache_rows());
+        } else if k.cache_mib() > 0 {
+            cfg.set_cache_mib(k.cache_mib());
+        }
+    }
+
+    fn ple_ports_align(&self, form: &'static dyn tessera_lower::form::Load) -> bool {
+        let mut ports = self
+            .graph
+            .entries
+            .iter()
+            .flat_map(|e| e.inputs.iter().filter(|p| p.role == Role::Ple))
+            .peekable();
+        ports.peek().is_some()
+            && ports.all(|p| {
+                p.ty.dtype.is_float()
+                    && p.ty
+                        .shape
+                        .0
+                        .last()
+                        .and_then(|d| d.value(&self.graph.dims, &|_| None))
+                        .is_some_and(|w| (w as usize).is_multiple_of(form.align()))
+            })
+    }
+
     fn attach_ple(&mut self, mut store: PleStore, enforce: bool) -> Result<(), crate::Error> {
-        let rank = self.device.rank as usize;
-        let world = self.device.ranks();
-        let sizing = self.runner.device().contains("sizing");
-        if world > 1 && !sizing {
+        let (rank, world) = (self.device.rank as usize, self.device.ranks());
+        if world > 1 && !self.runner.device().contains("sizing") {
             store.set_rank_shard(rank, world);
         }
         let host = store.host_bytes();
+        let res = self.runner.set_host_pool(host);
         if enforce {
-            self.runner.set_host_pool(host)?;
-        } else {
-            let _ = self.runner.set_host_pool(host);
+            res?;
         }
+        let t = tessera_lower::module::Target {
+            rows: 0,
+            chip: &self.device.platform.arch,
+        };
+        let mode = PleKnobs::at(&self.device.knobs, t).packed();
+        let want = mode == 2 || (mode == 1 && self.runner.platform().backend == "cuda");
+        let form = want
+            .then(|| store.packed_form())
+            .flatten()
+            .and_then(tessera_lower::form::named)
+            .filter(|&f| self.ple_ports_align(f));
+        if form.map(|f| f.name()) != self.device.pins.ple.map(|f| f.name()) {
+            let mut pins = self.device.pins.clone();
+            pins.ple = form;
+            self.device = self.device.clone().pinned(pins);
+            self.plans.clear();
+        }
+        store.set_packed_prefetch(form.is_some());
         self.stateful |= store.is_stateful();
-        self.ple_guard = None;
-        if tessera_run::sizer::counting() {
-            self.ple_guard = tessera_run::sizer::track_ple(host);
-        }
+        self.ple_guard = tessera_run::sizer::counting()
+            .then(|| tessera_run::sizer::track_ple(host))
+            .flatten();
         self.ple = Some(store);
         Ok(())
     }
@@ -221,17 +282,28 @@ impl crate::Engine {
         }
     }
 
+    /// Zeroes skipped `Role::Visual` slots directly on device.
+    fn zero_vis_slots(&mut self, vis_zero: &[usize]) -> Result<(), crate::Error> {
+        for &idx in vis_zero {
+            let slot = self.runner.plan().inputs[idx];
+            if !self.runner.zero_slot(slot)? {
+                let z = Tensor::zeros(vec![slot.len], slot.form.dtype());
+                self.runner.write(slot, z.view())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Feeds non-skipped entry inputs and syncs `Role::SlotBias`.
     fn feed_inputs(
         &mut self,
         feeds: &[Tensor],
-        ple_skip: &[usize],
-        bias_feeds: &[usize],
+        (ple_skip, bias_feeds, vis_zero): (&[usize], &[usize], &[usize]),
         prev_plan_id: u64,
     ) -> Result<(), crate::Error> {
-        if bias_feeds.is_empty() {
+        let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+        if bias_feeds.is_empty() && vis_zero.is_empty() {
             self.invalidate_bias_upload();
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
             if ple_skip.is_empty() {
                 self.runner.feed(&views)?;
             } else {
@@ -243,17 +315,25 @@ impl crate::Engine {
             }
             return Ok(());
         }
+        if bias_feeds.is_empty() {
+            self.invalidate_bias_upload();
+        }
         let res = (|| -> Result<(), crate::Error> {
-            if feeds.len() == self.runner.plan().inputs.len() {
+            if !bias_feeds.is_empty() && feeds.len() == self.runner.plan().inputs.len() {
                 self.check_bias_slots(bias_feeds)?;
             }
             let mut skip = vec![false; feeds.len()];
-            for &idx in ple_skip.iter().chain(bias_feeds) {
-                skip[idx] = true;
-            }
-            let views: Vec<_> = feeds.iter().map(Tensor::view).collect();
+            ple_skip
+                .iter()
+                .chain(bias_feeds)
+                .chain(vis_zero)
+                .for_each(|&i| skip[i] = true);
             self.runner.feed_skip(&views, &skip)?;
-            self.sync_slot_bias(prev_plan_id, bias_feeds)
+            self.zero_vis_slots(vis_zero)?;
+            if !bias_feeds.is_empty() {
+                self.sync_slot_bias(prev_plan_id, bias_feeds)?;
+            }
+            Ok(())
         })();
         if res.is_err() {
             self.invalidate_bias_upload();
@@ -261,12 +341,37 @@ impl crate::Engine {
         res
     }
 
-    /// Completes `Role::Ple` feeds and uploads every entry input.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn feed_with_ple(
+    /// Uploads raw bytes to each `ple_feeds` slot at `lo`.
+    fn upload_ple_slots(
         &mut self,
         ple_feeds: &[usize],
-        bias_feeds: &[usize],
+        filled: usize,
+        (lo, out_rows): (usize, usize),
+        raw: &[u8],
+    ) -> Result<(), crate::Error> {
+        let slots: Vec<_> = ple_feeds
+            .iter()
+            .map(|&i| self.runner.plan().inputs[i])
+            .collect();
+        for (&idx, slot) in ple_feeds.iter().zip(slots) {
+            let row_bytes = (filled > 0 && slot.len.is_multiple_of(filled))
+                .then(|| slot.form.bytes(slot.len / filled));
+            let Some(rb) = row_bytes.filter(|&rb| raw.len() == out_rows * rb) else {
+                self.invalidate_bias_upload();
+                return Err(tessera_run::Error::InputShape(idx).into());
+            };
+            if let Err(e) = self.runner.write_at(slot, lo * rb, raw) {
+                self.invalidate_bias_upload();
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn feed_packed_ple(
+        &mut self,
+        (ple_feeds, bias_feeds, vis_zero): (&[usize], &[usize], &[usize]),
         prev_plan_id: u64,
         rows: &[crate::Row],
         filled: usize,
@@ -274,13 +379,79 @@ impl crate::Engine {
         inv: Option<&[u32]>,
         feeds: &mut [Tensor],
     ) -> Result<std::time::Duration, crate::Error> {
-        if ple_feeds.is_empty() {
-            self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+        let ins = &self.runner.plan().inputs;
+        let slice_own = own.filter(|&(lo, hi)| lo < hi && hi <= filled).filter(|_| {
+            ple_feeds.iter().all(|&i| {
+                ins.get(i).is_some_and(|s| {
+                    filled > 0
+                        && s.len.is_multiple_of(filled)
+                        && (s.len / filled).is_multiple_of(s.form.block())
+                })
+            })
+        });
+        let (rank, world) = (self.device.rank as usize, self.device.ranks());
+        let use_shard = slice_own.is_none()
+            && inv.is_none()
+            && self.control.is_some()
+            && filled <= tessera_engine_hooks::ple::HEAD_SHARD_MAX_ROWS
+            && self.ple.as_ref().is_some_and(|p| p.can_head_shard(world));
+        let t0 = std::time::Instant::now();
+        let raw = if use_shard {
+            let used = rows.len();
+            let mine = self
+                .ple
+                .as_mut()
+                .expect("ple")
+                .fill_packed_shard(rows, used, rank, world);
+            let parts = match mine {
+                Ok(m) => self.exchange(&m)?,
+                Err(e) => {
+                    let _ = self.exchange(&[]);
+                    return Err(e.into());
+                }
+            };
+            let (meta, rb) = self.ple.as_ref().expect("ple").packed_layout();
+            scatter_packed_shards(meta, &parts, (used, filled), rb, world)?
+        } else {
+            self.ple
+                .as_mut()
+                .expect("ple")
+                .fill_packed(rows, filled, slice_own, inv)?
+        };
+        let dt = t0.elapsed();
+        self.runner.note("engine: ple", dt.as_secs_f64());
+        self.feed_inputs(feeds, (ple_feeds, bias_feeds, vis_zero), prev_plan_id)?;
+        let span = slice_own.map_or((0, filled), |(lo, hi)| (lo, hi - lo));
+        self.upload_ple_slots(ple_feeds, filled, span, &raw)?;
+        Ok(dt)
+    }
+
+    /// Completes `Role::Ple` feeds and uploads every entry input.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn feed_with_ple(
+        &mut self,
+        (pf, bf, vz, prev): (&[usize], &[usize], &[usize], u64),
+        (rows, filled, own, inv): (&[crate::Row], usize, Option<(usize, usize)>, Option<&[u32]>),
+        feeds: &mut [Tensor],
+    ) -> Result<std::time::Duration, crate::Error> {
+        if pf.is_empty() {
+            self.feed_inputs(feeds, (&[], bf, vz), prev)?;
             return Ok(std::time::Duration::ZERO);
+        }
+        if let Some(want) = self.ple.as_ref().and_then(PleStore::packed_form)
+            && pf.iter().all(|&i| {
+                self.runner
+                    .plan()
+                    .inputs
+                    .get(i)
+                    .is_some_and(|s| s.form.name() == want)
+            })
+        {
+            return self.feed_packed_ple((pf, bf, vz), prev, rows, filled, own, inv, feeds);
         }
         let slice_own = own.filter(|&(lo, hi)| lo < hi && hi <= filled).filter(|_| {
             let ins = &self.runner.plan().inputs;
-            ple_feeds.iter().all(|&i| {
+            pf.iter().all(|&i| {
                 ins.get(i).is_some_and(|s| {
                     s.form.block() == 1
                         && s.form.dtype() == DType::F32
@@ -333,30 +504,16 @@ impl crate::Engine {
         let dt = t0.elapsed();
         self.runner.note("engine: ple", dt.as_secs_f64());
         if let Some((lo, hi)) = slice_own {
-            self.feed_inputs(feeds, ple_feeds, bias_feeds, prev_plan_id)?;
+            self.feed_inputs(feeds, (pf, bf, vz), prev)?;
             let raw = out.view().packed().map_err(tessera_run::Error::from)?;
-            let slots: Vec<_> = ple_feeds
-                .iter()
-                .map(|&i| self.runner.plan().inputs[i])
-                .collect();
-            for (&idx, slot) in ple_feeds.iter().zip(slots) {
-                let width = slot.len / filled;
-                if out.len() != (hi - lo) * width {
-                    self.invalidate_bias_upload();
-                    return Err(tessera_run::Error::InputShape(idx).into());
-                }
-                if let Err(e) = self.runner.held_mut().upload_at(slot, lo * width * 4, &raw) {
-                    self.invalidate_bias_upload();
-                    return Err(e.into());
-                }
-            }
+            self.upload_ple_slots(pf, filled, (lo, hi - lo), &raw)?;
             return Ok(dt);
         }
-        for &idx in &ple_feeds[1..] {
+        for &idx in &pf[1..] {
             feeds[idx] = out.clone();
         }
-        feeds[ple_feeds[0]] = out;
-        self.feed_inputs(feeds, &[], bias_feeds, prev_plan_id)?;
+        feeds[pf[0]] = out;
+        self.feed_inputs(feeds, (&[], bf, vz), prev)?;
         Ok(dt)
     }
 }

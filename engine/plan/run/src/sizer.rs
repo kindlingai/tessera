@@ -1,7 +1,7 @@
 //! Runners that count the bytes of plans, and allocate nothing.
 
 use crate::Error;
-use crate::run::{Base, Run, device_reserve, reserve_charge};
+use crate::run::{Base, Run};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -23,6 +23,8 @@ pub struct Sizes {
     pub scratch: u64,
     /// The largest weight, which a load may copy.
     pub largest: u64,
+    /// Largest single buffer allocation across weights, kept, and scratch.
+    pub max_buffer: u64,
     /// Host PLE cache and resident scale tables.
     pub ple: u64,
     /// Peak unified-memory footprint while weights are loading.
@@ -38,6 +40,7 @@ impl Add for Sizes {
             kept: self.kept + o.kept,
             scratch: self.scratch + o.scratch,
             largest: self.largest.max(o.largest),
+            max_buffer: self.max_buffer.max(o.max_buffer),
             ple: self.ple + o.ple,
             load_peak: 0,
         }
@@ -93,10 +96,12 @@ impl Tracked {
         let run_now = now.run_total();
         self.peak_load = self.peak_load.max(run_now.saturating_add(active_copy));
         let largest = self.peak.largest.max(now.largest);
+        let max_buffer = self.peak.max_buffer.max(now.max_buffer);
         if run_now >= self.peak.run_total() {
             self.peak = now;
         }
         self.peak.largest = largest;
+        self.peak.max_buffer = max_buffer;
     }
 
     fn record(&mut self, at: usize, sizes: Sizes, load_copy: u64, extra_copy: u64) {
@@ -107,6 +112,7 @@ impl Tracked {
                     kept: sizes.kept.max(prev.sizes.kept),
                     scratch: sizes.scratch,
                     largest: sizes.largest.max(prev.sizes.largest),
+                    max_buffer: sizes.max_buffer.max(prev.sizes.max_buffer),
                     ple: prev.sizes.ple.max(sizes.ple),
                     load_peak: 0,
                 },
@@ -446,6 +452,10 @@ pub fn host_id() -> u64 {
     }
 }
 
+pub use crate::held_var::kept_grow_overlap;
+
+pub use crate::run::budget::StageReject;
+
 /// Projected unified-RAM peak if staging `net_extra` fits, else `None`.
 pub fn stage_fits(
     runner: &dyn Run,
@@ -453,127 +463,22 @@ pub fn stage_fits(
     full: [u64; 5],
     reserves: (u64, u64),
 ) -> Option<u64> {
+    stage_fit_check(runner, extra, full, full[0], reserves).ok()
+}
+
+/// Like `stage_fits`, returning rejection details on failure.
+pub fn stage_fit_check(
+    runner: &dyn Run,
+    extra: (u64, u64),
+    full: [u64; 5],
+    kept_overlap: u64,
+    reserves: (u64, u64),
+) -> Result<u64, StageReject> {
     let platform = runner.platform();
     let unified = platform.integrated || platform.backend == "host";
     let live =
         (unified && !runner.device().contains("sizing") && host_memory() > 0).then(host_headroom);
-    stage_fits_at(runner, extra, full, (reserves, live))
-}
-
-/// Like `stage_fits`, with injected host headroom when live checking.
-pub(crate) fn stage_fits_at(
-    runner: &dyn Run,
-    (net_extra, largest): (u64, u64),
-    full: [u64; 5],
-    ((knob_reserve, held_reserve), live_avail): ((u64, u64), Option<u64>),
-) -> Option<u64> {
-    let pending = runner.held().pending_var_bytes();
-    if net_extra == 0 && pending == 0 {
-        return Some(0);
-    }
-    let base = runner.base();
-    let Some(budget) = base.budget() else {
-        return Some(0);
-    };
-    let platform = runner.platform();
-    let beside = runner
-        .base()
-        .beside
-        .saturating_add(runner.base().stage)
-        .saturating_add(runner.base().host_pool);
-    let [bw, bk, bt, bn, bc, bp] = plan_parts(runner.plan());
-    let rounded_base = [bw, pending, bk, bt, bn, bc, bp, beside]
-        .into_iter()
-        .fold(0u64, u64::saturating_add);
-    let base_bytes = runner
-        .held()
-        .total()
-        .saturating_add(pending)
-        .saturating_add(beside)
-        .max(rounded_base)
-        .max(runner.base().planned().saturating_add(pending));
-    // Non-zoned scratch drops before growing, avoiding overlap spikes.
-    let grow = |full: u64, base: u64| {
-        if full > base {
-            full.saturating_mul(2).saturating_sub(base)
-        } else {
-            0
-        }
-    };
-    let sgrow: fn(u64, u64) -> u64 = if runner.plan().zoned() {
-        grow
-    } else {
-        u64::saturating_sub
-    };
-    let [fk, ft, fn_, fc, fp] = full;
-    let (gk, gt, gn) = (grow(fk, bk), grow(ft, bt), grow(fn_, bn));
-    let (gc, gp) = (sgrow(fc, bc), sgrow(fp, bp));
-    let need_extra = [net_extra, gk, gt, gn, gc, gp]
-        .into_iter()
-        .fold(0u64, u64::saturating_add);
-    let peak = base.reserve.max(knob_reserve);
-    let held = base.reserve_held.max(held_reserve).min(peak);
-    let leased = if base.device_memory {
-        base.reserve_attic.min(peak)
-    } else {
-        0
-    };
-    let memory = if base.device_memory {
-        Memory::Device
-    } else {
-        Memory::Off
-    };
-    let charged = reserve_charge(memory, peak, leased);
-    let (peers, peer_attic) = base.other_pair();
-    let attic_delta = peer_attic.saturating_sub(base.attic_open);
-    let total = if base.device_memory {
-        charged
-            .max(peers)
-            .max(base.live)
-            .saturating_add(attic_delta)
-    } else {
-        charged.max(peers).saturating_add(attic_delta)
-    };
-    let mem = platform.memory;
-    if platform.integrated || platform.backend == "host" {
-        // Unified RAM also holds OS, load copies, and drafters.
-        let spare = device_reserve(mem, platform.integrated);
-        let base_cap = if mem > 0 {
-            budget.min(mem.saturating_sub(spare))
-        } else {
-            budget
-        };
-        let mut cap = base_cap.saturating_sub(total);
-        let unheld = peak.saturating_sub(held);
-        if let Some(avail) = live_avail {
-            let held_now = runner
-                .held()
-                .total()
-                .saturating_add(runner.base().host_pool);
-            let live_spare = spare.min(device_reserve(
-                avail.saturating_add(held_now),
-                platform.integrated,
-            ));
-            let live = avail
-                .saturating_add(held_now)
-                .saturating_sub(live_spare)
-                .saturating_sub(unheld);
-            cap = cap.min(live);
-        }
-        let load_pk = base_bytes.saturating_add(net_extra).saturating_add(largest);
-        let run_pk = base_bytes.saturating_add(need_extra);
-        let projected = if runner.held().weights_loaded() {
-            run_pk
-        } else {
-            load_pk.max(run_pk)
-        };
-        return (projected <= cap).then_some(if live_avail.is_some() {
-            projected.saturating_add(unheld)
-        } else {
-            0
-        });
-    }
-    (base_bytes.saturating_add(need_extra) <= budget.saturating_sub(total)).then_some(0)
+    crate::run::budget::stage_fits_res(runner, extra, (full, kept_overlap), (reserves, live))
 }
 
 /// The platform a runner for `settings` would report.
@@ -592,7 +497,10 @@ pub fn attic(settings: &Settings) -> u64 {
     if settings.gpu() != Some(tessera_engine_settings::Backend::Cuda) {
         return 0;
     }
-    tessera_gpukit::attic::available(settings)
+    settings
+        .attic
+        .as_ref()
+        .map_or(0, tessera_gpukit::attic::available)
 }
 
 /// Callback invoked when a dry-run runner stages alternate-plan weights.
@@ -655,6 +563,7 @@ struct Counter {
     held_weights: u64,
     /// Largest single weight slot across base and staged plans.
     held_largest: u64,
+    held_max_buffer: u64,
     /// Whether this runner has not yet finished loading its weights.
     loading: bool,
     /// GPU runners hold a state stage.
@@ -675,6 +584,8 @@ impl Counter {
             .max()
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
+        let max_buf = plan.buffers.iter().map(|&b| b as u64).max().unwrap_or(0);
+        self.held_max_buffer = self.held_max_buffer.max(max_buf);
         let delta = stage_plan_delta(base, plan);
         if delta > 0 {
             self.held_weights = self.held_weights.saturating_add(delta);
@@ -724,9 +635,12 @@ impl Counter {
         self.held_weights = self.held_weights.max(sizes.weights);
         sizes.weights = self.held_weights;
         sizes.scratch = self.scratch.values().flatten().sum();
-        if self.staged {
-            sizes.kept += crate::run::stage_bytes(plan) as u64;
-        }
+        let stage = if self.staged {
+            crate::run::stage_bytes(plan) as u64
+        } else {
+            0
+        };
+        sizes.kept += stage;
         let largest = plan
             .weights
             .iter()
@@ -741,6 +655,16 @@ impl Counter {
             .unwrap_or(0);
         self.held_largest = self.held_largest.max(largest);
         sizes.largest = self.held_largest;
+        let max_buf = plan
+            .buffers
+            .iter()
+            .map(|&b| b as u64)
+            .chain(self.scratch.values().flatten().copied())
+            .chain([stage, sizes.largest])
+            .max()
+            .unwrap_or(0);
+        self.held_max_buffer = self.held_max_buffer.max(max_buf);
+        sizes.max_buffer = self.held_max_buffer;
         let load_copy = if self.loading { sizes.largest } else { 0 };
         self.tracked
             .lock()
@@ -823,6 +747,7 @@ impl Sizer {
             scratch: HashMap::new(),
             held_weights: 0,
             held_largest: 0,
+            held_max_buffer: 0,
             loading: true,
             staged: settings.gpu().is_some(),
         }));

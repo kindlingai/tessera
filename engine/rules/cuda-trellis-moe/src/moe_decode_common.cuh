@@ -27,12 +27,13 @@ constexpr u32 DEC_X_ROUND_BF16 = 1u << 4u, DEC_UP_SOFTCAP = 1u << 5u, DEC_UP_Y_B
 constexpr u32 DEC_GATE_SOFTCAP = 1u << 7u, DEC_INNER_BF16 = 1u << 8u, DEC_PLAIN_RELU2 = 1u << 9u;
 constexpr u32 DEC_UP_CLAMP = 1u << 10u, DEC_GATE_CLAMP = 1u << 11u, DEC_COMPACT_ONE = 1u << 12u;
 constexpr u32 DEC_GSU_SHIFT = 13u, DEC_GSV_SHIFT = 15u, DEC_USU_SHIFT = 17u, DEC_USV_SHIFT = 19u, DEC_DSU_SHIFT = 21u;
+constexpr u32 DEC_GATE_SILU_CLAMP = 1u << 23u;
 #endif
 #if !defined(DEC_ONLY_KIND) || DEC_ONLY_KIND == 2 || DEC_ONLY_KIND == 3
 constexpr u32 DEC_HAS_SIGNS_OUT = 1u << 3u, DEC_SIGNS_OUT_BF16 = 1u << 4u;
 constexpr u32 DEC_DOWN_Y_BF16 = 1u << 5u, DEC_W_BF16 = 1u << 6u, DEC_NO_MIX = 1u << 7u;
 constexpr u32 DEC_OUT_BF16 = 1u << 8u, DEC_DOWN_COMPACT_ONE = 1u << 9u;
-constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_DSV_SHIFT = 11u, DEC_ZERO_PHASE = 1u << 24u;
+constexpr u32 DEC_FIXED_MIX = 1u << 10u, DEC_DSV_SHIFT = 11u, DEC_ZERO_PHASE = 1u << 24u, DEC_EARLY_PDL = 1u << 25u;
 #endif
 }  // namespace
 
@@ -165,17 +166,41 @@ static __device__ __forceinline__ void dec_load_scale4(const void* p, u64 off, u
 #define DEC_WT(K2) (((DEC_USE_REG8 && (K2) == 8u) || (DEC_USE_REG12 && (K2) == 12u)) ? 0u : (256u * (K2)))
 #define DEC_FC1_WT(K2) ((DEC_USE_REG_FC1 && DEC_REG_K2(K2)) ? 0u : (256u * (K2)))
 #define DEC_GU_WT(K2) ((DEC_USE_REG_GU && (K2) == 8u) ? 0u : (256u * (K2)))
-// Names a hand entry from `DEC_ONLY_K`, as `dec_fc1_k4_pmul1x_v3`.
+// Names a hand entry from `DEC_ONLY_BOOK` and `DEC_ONLY_K2`.
+#define DEC_CAT2(a, b) a##b
+#define DEC_NAME2(a, b) DEC_CAT2(a, b)
 #define DEC_CAT3(a, b, c) a##b##c
 #define DEC_NAME3(a, b, c) DEC_CAT3(a, b, c)
-#define DEC_DN_EMITX(S, K2, B, W) DEC_DN_EMIT(S, K2, B, W)
-#if defined(DEC_ONLY_BOOK) && DEC_ONLY_BOOK == 6 && defined(DEC_ONLY_K2)
-#if DEC_ONLY_K2 == 3
-#define DEC_Q7X_TAG k0p75
-#elif DEC_ONLY_K2 == 4
-#define DEC_Q7X_TAG k1
-#else
-#define DEC_Q7X_TAG k1p25
+#if defined(DEC_ONLY_BOOK) && defined(DEC_ONLY_K2)
+#if DEC_ONLY_BOOK == 6 && DEC_ONLY_K2 == 3
+#define DEC_K_TAG k0p75
+#elif DEC_ONLY_BOOK == 6 && DEC_ONLY_K2 == 4
+#define DEC_K_TAG k1
+#elif DEC_ONLY_BOOK == 6
+#define DEC_K_TAG k1p25
+#elif defined(DEC_ONLY_K)
+#define DEC_K_TAG DEC_NAME2(k, DEC_ONLY_K)
+#elif DEC_ONLY_K2 == 3
+#define DEC_K_TAG k1p5
+#elif DEC_ONLY_K2 == 5
+#define DEC_K_TAG k2p5
+#elif DEC_ONLY_K2 == 9
+#define DEC_K_TAG k4p5
+#endif
+#if DEC_ONLY_BOOK == 0
+#define DEC_FAST_APPLY(F) F(_mcg_v3, trellis::BOOK_MCG)
+#elif DEC_ONLY_BOOK == 1
+#define DEC_FAST_APPLY(F) F(_mul1_v3, trellis::BOOK_MUL1)
+#elif DEC_ONLY_BOOK == 2
+#define DEC_FAST_APPLY(F) F(_pmcgx_v3, trellis::BOOK_PMCGX)
+#elif DEC_ONLY_BOOK == 3
+#define DEC_FAST_APPLY(F) F(_pmul1x_f16_v3, trellis::BOOK_PMUL1X_F16)
+#elif DEC_ONLY_BOOK == 4
+#define DEC_FAST_APPLY(F) F(_pmul1x_v3, trellis::BOOK_PMUL1X)
+#elif DEC_ONLY_BOOK == 5
+#define DEC_FAST_APPLY(F) F(_mul1_f16_v3, trellis::BOOK_MUL1_F16)
+#elif DEC_ONLY_BOOK == 6
+#define DEC_FAST_APPLY(F) F(_q7x_v3, trellis::BOOK_Q7X)
 #endif
 #endif
 
@@ -503,11 +528,12 @@ static __device__ __forceinline__ void dec_reg_chunk(
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg8(
     const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact, bool keep_l2,
-    u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    bool early, u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = dec_reg_wp<8u>(base0, j, lane);
     u64 pol = dec_reg_pol(!dec_keep_l2(keep_l2));
     u32 raw_w[4];
     if (n_c > 0u) dec_reg_load4<8u>(wp, lane, pol, raw_w);
+    if (early) TESSERA_PDL_WAIT();
     dec_down_reg_loop<WT_WORDS, true>(bbase, bstride, n_c, compact, tid, sm, [&](bool more, const u32* bt) {
         const u8* wn = wp + sG;
         dec_reg_k4_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, raw_w, acc0[0]);
@@ -589,12 +615,13 @@ static __device__ __forceinline__ void dec_reg12_chunk(
 template <u32 BOOK, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_reg12(
     const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 n_c, bool compact, bool keep_l2,
-    u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
+    bool early, u32 tid, u32 j, u32 lane, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     const u8* wp = base0 + j * 192u + lane * 8u;
     u64 pol = dec_reg_pol(!dec_keep_l2(keep_l2));
     dec_reg12_map rm = make_reg12_map(lane);
     uint2 raw_w[3];
     if (n_c > 0u) dec_reg12_load3(wp, lane, pol, raw_w);
+    if (early) TESSERA_PDL_WAIT();
     dec_down_reg_loop(bbase, bstride, n_c, compact, tid, sm, [&](bool more, const u32* bt) {
         const u8* wn = wp + sG;
         dec_reg12_chunk<BOOK>(wp, wn, more, pol, bt, lane, compact, rm, raw_w, acc0);
@@ -649,8 +676,8 @@ static __device__ __forceinline__ void dec_down_mma(
 template <u32 K2, u32 BOOK, bool DUAL, u32 WT_WORDS>
 static __device__ __forceinline__ void dec_down_tma(
     const u8* base0, const u8* base1, const u32* bbase, u64 sG, u32 bstride, u32 n_c, u32 n_v4,
-    bool has1, bool compact, bool keep_l2, u32 tid, u32 j, u32 lane, const trellis::word_map& wm,
-    dec_down_smem<WT_WORDS>& sm, float acc0[1][4], float acc1[1][4]) {
+    bool has1, bool compact, bool keep_l2, bool early, u32 tid, u32 j, u32 lane,
+    const trellis::word_map& wm, dec_down_smem<WT_WORDS>& sm, float acc0[1][4], float acc1[1][4]) {
     constexpr u32 TILE_BYTES = 64u * trellis::tile_bytes_b<K2, BOOK>;
     bool aln = ((reinterpret_cast<u64>(base0) | sG) & 15ull) == 0ull &&
                (!(DUAL && has1) || (reinterpret_cast<u64>(base1) & 15ull) == 0ull);
@@ -664,6 +691,7 @@ static __device__ __forceinline__ void dec_down_tma(
             dec_tma_issue(sm.k.wtiles[1], base0 + sG, TILE_BYTES, &sm.k.mbar[1], pol);
         }
     }
+    if (early) TESSERA_PDL_WAIT();
     if (n_c == 0u) return;
     bool preload_bt = compact && n_c <= 16u;
     if (!aln) {
@@ -905,24 +933,25 @@ static __device__ __forceinline__ void dec_zero_off(
 template <u32 K2, u32 BOOK, u32 WT_WORDS, bool PRELOAD>
 static __device__ __forceinline__ void dec_down_par(
     const u8* base0, const u32* bbase, u64 sG, u32 bstride, u32 blk_chunks, u32 chunks, u32 n_v4,
-    bool hi, u32 ltid, bool aln_p, bool compact, u32 j, u32 lane,
+    bool hi, u32 ltid, bool aln_p, bool compact, bool early, u32 j, u32 lane,
     const trellis::word_map& wm, dec_down_smem<WT_WORDS>& sm, float acc0[1][4]) {
     constexpr u32 S = DEC_WIDE_PAR ? 2u : 1u, STEP = 2u * S;
     constexpr bool EVICT = DEC_EVICT_CONST;
     u32 nw[S][trellis::blk_regs_b<K2, BOOK>];
     uint4 bv[PRELOAD ? 1u : S];
+    const u8* gb = base0 + (hi ? sG : 0ull);
+#pragma unroll
+    for (u32 q = 0u; q < S; q++) trellis::blk_load_b<K2, BOOK, EVICT>(gb + u64(2u * q) * sG, ltid, aln_p, nw[q]);
+    if (early) TESSERA_PDL_WAIT();
     if constexpr (PRELOAD) {
         u32 ck = threadIdx.x >> 4u, sub = threadIdx.x & 15u;
         if (ck < chunks) {
             reinterpret_cast<uint4*>(sm.k.btab[0] + ck * 64u)[sub] =
                 reinterpret_cast<const uint4*>(bbase + u64(ck) * bstride)[sub];
         }
-    }
-    const u8* gb = base0 + (hi ? sG : 0ull);
+    } else {
 #pragma unroll
-    for (u32 q = 0u; q < S; q++) {
-        trellis::blk_load_b<K2, BOOK, EVICT>(gb + u64(2u * q) * sG, ltid, aln_p, nw[q]);
-        if constexpr (!PRELOAD) {
+        for (u32 q = 0u; q < S; q++) {
             bv[q] = (ltid < n_v4)
                 ? reinterpret_cast<const uint4*>(bbase + u64(2u * q + u32(hi)) * bstride)[ltid]
                 : make_uint4(0u, 0u, 0u, 0u);

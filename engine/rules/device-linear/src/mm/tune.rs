@@ -92,6 +92,8 @@ tessera_lower::knob_table! {
     wide_min_blocks, knob 1..=6, unset;
     tall_min_blocks, knob 1..=2, unset;
     evict, knob 0..=1, unset;
+    n64 = 0, knob 0..=1;
+    n64 = 1, chip "sm_120";
 }
 
 tessera_lower::knob_table! {
@@ -153,7 +155,7 @@ impl MmKind {
             Mxint8Split => Bf16SkTune::at(knobs, target).bf64_min_blocks(),
             Bf16Wide | Mxint8 => Bf16Tune::at(knobs, target).bf128_min_blocks(),
             Bf16Big | Mxint8Big => Bf16Tune::at(knobs, target).bf128x128_min_blocks(),
-            F32Narrow => F32Tune::at(knobs, target).min_blocks(),
+            F32Narrow | F32NarrowW8 => F32Tune::at(knobs, target).min_blocks(),
             Mxfp8 => Mxfp8Tune::at(knobs, target).min_blocks(),
             Mxfp8Split => Mxfp8SkTune::at(knobs, target).min_blocks(),
             Mxfp8Wide | Mxfp8Mid => Mxfp8Tune::at(knobs, target).wide_min_blocks(),

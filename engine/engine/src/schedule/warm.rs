@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use tessera_engine_forward::probe::{sample_at, sample_segmented};
 use tessera_engine_forward::recipe;
-use tessera_engine_hooks::{EXACT_TAIL_SPLIT, entries::conf_k, row_bucket};
+use tessera_engine_hooks::{EXACT_TAIL_SPLIT, context_bucket, entries::conf_k, row_bucket};
 use tessera_graph::DimName::{self, Context, Rows, Segments};
 use tessera_graph::Role;
 use tessera_lower::{Plan, Wants};
@@ -41,28 +41,31 @@ impl Engine {
         self.row_bucket_ctx().fine
     }
 
-    /// Max decode verify rows per slot warmed for sub-slot batches.
-    pub(super) fn warm_per_slot(&self) -> usize {
+    /// Uncapped single-slot decode verify rows warmed for suffix flushes.
+    pub(crate) fn warm_solo_per_slot(&self) -> usize {
         let knob = self.knob_reader();
-        let suf_max = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
-            knob("spec", "suffix_max").unwrap_or(15)
+        let raw = if knob("spec", "suffix_min").unwrap_or(4) > 0 {
+            knob("spec", "suffix_max")
+                .unwrap_or(15)
+                .max(15)
+                .saturating_add(1)
         } else {
-            0
+            1
         };
-        let raw = suf_max.max(15).saturating_add(1);
-        let capped = match knob("warm", "per_slot_cap") {
-            Some(cap) => raw.min(cap.max(1)),
-            None => raw,
-        };
-        capped.min(self.context.max(16))
+        raw.min(self.context.max(16))
+    }
+
+    /// Max decode verify rows per slot warmed for sub-slot batches.
+    pub(crate) fn warm_per_slot(&self) -> usize {
+        let raw = self.warm_solo_per_slot();
+        self.knob_reader()("warm", "per_slot_cap").map_or(raw, |cap| raw.min(cap.max(1)))
     }
 
     /// Context checkpoints to warm for a `(rows, prefill, context)` bucket.
     pub(crate) fn warm_contexts(&self, rows: usize, prefill: bool, context: usize) -> Vec<usize> {
         let period = usize::from(self.recurrent) * self.zigzag_ratio;
         let wide = (prefill && rows == self.chunk(self.prefill_chunk))
-            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail))
-            || rows == EXACT_TAIL_SPLIT;
+            || (self.yoco_tail > 0 && rows == self.launch_bucket(self.yoco_tail));
         let period_b = !prefill && period > 1 && rows == period;
         let max = self.context;
         recipe::warm_contexts(rows, prefill, context, max, (wide, period_b))
@@ -74,7 +77,12 @@ impl Engine {
         warms: impl IntoIterator<Item = (usize, bool, usize)>,
     ) -> Result<(), Error> {
         if let Some(steps) = self.runner.sync_cache_budget()? {
-            self.plans.set_max_steps(steps);
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
         }
         let _trim = tessera_run::TrimGuard;
         let mut jobs = Vec::new();
@@ -177,6 +185,11 @@ impl Engine {
             .collect()
     }
 
+    /// Reclaims oversized scratch buffers on unified memory after warming.
+    pub fn trim_scratch(&mut self) -> Result<(), Error> {
+        self.runner.trim_scratch().map_err(Error::from)
+    }
+
     /// Lowers and compiles plans for `rows` rows.
     pub fn warm(&mut self, rows: usize, prefill: bool) -> Result<(), Error> {
         let at = if prefill { rows } else { 1 };
@@ -211,6 +224,14 @@ impl Engine {
 
     /// Lowers and compiles plans for `rows` rows at `context`.
     pub fn warm_at(&mut self, rows: usize, prefill: bool, context: usize) -> Result<(), Error> {
+        if let Some(steps) = self.runner.sync_cache_budget()? {
+            let floor = if self.runner.platform().integrated {
+                tessera_run::lowered_unified_floor()
+            } else {
+                0
+            };
+            self.plans.set_max_steps(steps.max(floor));
+        }
         let _trim = tessera_run::TrimGuard;
         let res = (|| {
             let (mut entries, mut checks) = (Vec::new(), Vec::new());
@@ -256,15 +277,20 @@ impl Engine {
     ) {
         let fold = self.fold_cap();
         let floor = EXACT_TAIL_SPLIT / 4;
-        if self.slots <= 1 || rows < floor * 2 || rows > fold || context > fold {
+        if self.slots <= 1 || rows < floor * 2 || rows > fold {
             return;
         }
         let b = self.row_bucket_ctx();
+        let ctx_bucket = context_bucket(context.min(self.context), self.context);
         let max_segs = self.slots.min(rows / floor);
         let mut segs = 2usize;
         while segs <= max_segs {
             let (sample, seg_ends) = sample_segmented(rows, segs, self.context);
-            let (sizes, [filled, _]) = launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            let (mut sizes, [filled, _]) =
+                launch_of(&sample, &seg_ends, self.slots, self.context, b);
+            if let Some((_, c)) = sizes.iter_mut().find(|(d, _)| *d == Context) {
+                *c = (*c).max(ctx_bucket);
+            }
             entries.push(WarmEntry {
                 sizes,
                 filled,

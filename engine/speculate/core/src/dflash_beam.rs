@@ -356,6 +356,36 @@ pub fn has_cached_entry(graph: &Graph) -> bool {
             .any(|o| o.role == Role::Candidates)
 }
 
+/// Whether `graph` supports Entry-1 cached-KV block chaining (`Role::Tokens` or `Role::Candidates`).
+pub fn has_cached_chain_entry(graph: &Graph) -> bool {
+    graph.entries.len() >= 2
+        && graph.entries[1].inputs.len() >= 6
+        && graph.entries[1]
+            .outputs
+            .iter()
+            .any(|o| matches!(o.role, Role::Tokens | Role::Candidates))
+}
+
+/// Computes `(start, seed)` for zero-MASK causal KV refill before chaining.
+pub fn chain_refill_seed(
+    anchor: u32,
+    d_new: usize,
+    toks: &[u32],
+    block: usize,
+) -> (usize, Vec<u32>) {
+    if toks.len() >= block {
+        (
+            d_new + toks.len() - block + 1,
+            toks[toks.len() - block..].to_vec(),
+        )
+    } else {
+        let mut seed = Vec::with_capacity(toks.len() + 1);
+        seed.push(anchor);
+        seed.extend_from_slice(toks);
+        (d_new, seed)
+    }
+}
+
 /// Input sizes for an Entry-1 cached-KV launch (`Rows` omitted).
 pub fn cached_sizes(slots: usize, ctx_bucket: u64, picks: usize) -> [(DimName, u64); 4] {
     [

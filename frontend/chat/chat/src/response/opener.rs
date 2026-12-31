@@ -1,7 +1,7 @@
 //! Compiled block openers: literal strings or regex patterns.
 
 use super::closer::{find_literals_for, tail_hold};
-use super::pattern::{opener_branches, split_opt_prefix};
+use super::pattern::{opener_branches, split_opt_prefix, trailing_lookahead_literal};
 use super::spec::Strings;
 use fancy_regex::Regex;
 use std::collections::BTreeMap;
@@ -18,6 +18,8 @@ pub(super) enum Opener {
         alt_opens: Vec<String>,
         alt_needles: Vec<String>,
         regex: Box<Regex>,
+        /// `regex` or empty, so searches stop at byte zero.
+        at_zero: Option<Box<Regex>>,
     },
 }
 
@@ -34,6 +36,7 @@ impl Opener {
                 (Vec::new(), Vec::new())
             };
             let regex = Box::new(Regex::new(&pat)?);
+            let at_zero = Regex::new(&format!("(?:{pat})|()")).ok().map(Box::new);
             return Ok(Some(Opener::Pattern {
                 opt_prefix,
                 prefix,
@@ -41,6 +44,7 @@ impl Opener {
                 alt_opens,
                 alt_needles,
                 regex,
+                at_zero,
             }));
         }
         let mut opens = open.map(Strings::list).unwrap_or_default();
@@ -166,6 +170,14 @@ impl Opener {
         }
     }
 
+    /// Literal that satisfies the pattern's trailing lookahead.
+    pub(super) fn lookahead_literal(&self) -> Option<String> {
+        match self {
+            Opener::Pattern { regex, .. } => trailing_lookahead_literal(regex.as_str()),
+            _ => None,
+        }
+    }
+
     /// Strips the opener at byte zero and returns captures.
     pub(super) fn strip<'a>(&self, block: &'a str) -> Option<(BTreeMap<String, String>, &'a str)> {
         match self {
@@ -173,10 +185,11 @@ impl Opener {
                 let rest = opens.iter().find_map(|s| block.strip_prefix(s.as_str()))?;
                 Some((BTreeMap::new(), rest))
             }
-            Opener::Pattern { regex, .. } => {
-                let caps = regex.captures(block).ok()??;
+            Opener::Pattern { regex, at_zero, .. } => {
+                let search = at_zero.as_deref().unwrap_or(regex);
+                let caps = search.captures(block).ok()??;
                 let whole = caps.get(0)?;
-                if whole.start() != 0 {
+                if whole.start() != 0 || caps.get(regex.captures_len()).is_some() {
                     return None;
                 }
                 let mut map = BTreeMap::new();

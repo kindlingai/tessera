@@ -273,6 +273,8 @@ pub(crate) struct JsonSchema {
 /// Fields completions and chat share.
 #[derive(Deserialize)]
 pub(crate) struct Common {
+    pub(crate) steering_profile: Option<String>,
+    pub(crate) steering_scale: Option<f64>,
     pub(crate) max_tokens: Option<usize>,
     pub(crate) min_tokens: Option<usize>,
     #[serde(default, deserialize_with = "nullable")]
@@ -360,6 +362,14 @@ impl Common {
                 Err(bad(why, KEY))
             }
         }
+    }
+
+    pub(crate) fn steering(
+        &self,
+        m: &Model,
+    ) -> Result<tessera_engine::SteerSelection, (String, &'static str)> {
+        m.steering
+            .resolve(self.steering_profile.as_deref(), self.steering_scale)
     }
 
     fn nested(&self) -> Vec<String> {
@@ -768,6 +778,49 @@ pub(crate) struct Images {
 }
 
 impl Bagged for Images {
+    fn bags(&self) -> (&Bag, Vec<String>) {
+        (&self.extra, Vec::new())
+    }
+}
+
+/// One reference entry in `/v1/images/edits`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EditImageItem {
+    Uri(String),
+    Spec {
+        image: String,
+        strength: Option<f32>,
+        origin: Option<[u32; 2]>,
+        crop: Option<[usize; 4]>,
+        stride: Option<[u32; 2]>,
+    },
+}
+
+/// Single or multiple reference images in `/v1/images/edits`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum EditImages {
+    One(EditImageItem),
+    Many(Vec<EditImageItem>),
+}
+
+/// The `/v1/images/edits` JSON body.
+#[derive(Deserialize)]
+pub(crate) struct ImageEdits {
+    pub(crate) prompt: String,
+    pub(crate) image: EditImages,
+    pub(crate) n: Option<usize>,
+    pub(crate) size: Option<String>,
+    pub(crate) response_format: Option<String>,
+    pub(crate) seed: Option<u32>,
+    pub(crate) noise_strength: Option<f32>,
+    pub(crate) schedule_truncation: Option<f32>,
+    #[serde(flatten)]
+    extra: Bag,
+}
+
+impl Bagged for ImageEdits {
     fn bags(&self) -> (&Bag, Vec<String>) {
         (&self.extra, Vec::new())
     }

@@ -239,15 +239,14 @@ impl PageStore {
     pub fn open_mode(dir: &Path, max_bytes: u64, persist: bool) -> io::Result<Self> {
         crate::file_at::private_dirs(dir)?;
         let mut found: Vec<(SystemTime, PageKey, u64)> = Vec::new();
-        for bucket in fs::read_dir(dir)? {
-            let bucket = bucket?;
-            if !bucket.file_type()?.is_dir() {
-                continue;
-            }
-            for item in fs::read_dir(bucket.path())? {
+        for bucket in crate::file_at::buckets(dir)? {
+            for item in fs::read_dir(bucket)? {
                 let item = item?;
                 let name = item.file_name();
                 let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".kv")) else {
+                    if name.to_str().is_some_and(crate::file_at::is_temp_page) {
+                        let _ = fs::remove_file(item.path());
+                    }
                     continue;
                 };
                 let Some(key) = PageKey::from_hex(stem) else {
@@ -614,6 +613,11 @@ pub struct KvStore {
 }
 
 impl KvStore {
+    /// Shared page keys do not carry steering identities.
+    pub fn accepts(namespace: crate::SteerNamespace) -> bool {
+        namespace == crate::SteerNamespace::default()
+    }
+
     /// Opens a tiered cache from `cfg` for `rank`/`ranks` and layout.
     pub fn open_config(
         cfg: &crate::spec::KvConfig,
@@ -638,11 +642,7 @@ impl KvStore {
             return None;
         }
         let (seed, page_bytes, state_bytes) = layout_seed(rank, ranks, page, meta, state_meta)?;
-        let state_chunks = if state_bytes == 0 {
-            0
-        } else {
-            state_bytes.div_ceil(page_bytes)
-        };
+        let state_chunks = state_bytes.div_ceil(page_bytes);
         Some(
             crate::tier::TieredStore::open_sized(cfg, rank, ranks, Some(page_bytes)).map(|store| {
                 Self {

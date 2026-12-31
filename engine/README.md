@@ -32,6 +32,7 @@ and tokens.
 <tr><td colspan="3"><a href="ir"><b>ir/</b></a></td></tr>
 <tr><td>&emsp;<a href="ir/graph">graph/</a></td><td>tessera-graph</td><td>The model graph: typed nodes, symbolic shapes, a JSON form</td></tr>
 <tr><td>&emsp;<a href="ir/graph-passes">graph-passes/</a></td><td>tessera-graph-passes</td><td>Graph passes: tensor and expert parallel splits, owned rows</td></tr>
+<tr><td>&emsp;<a href="ir/ibv">ibv/</a></td><td>tessera-ibv</td><td>Types and constants of infiniband/verbs.h</td></tr>
 <tr><td>&emsp;<a href="ir/interp">interp/</a></td><td>tessera-interp</td><td>The CPU reference for every plan: runs a graph op by op</td></tr>
 <tr><td>&emsp;<a href="ir/kv">kv/</a></td><td>tessera-kv</td><td>Pages of kept rows, shared between runs by refcount</td></tr>
 <tr><td>&emsp;<a href="ir/mem">mem/</a></td><td>tessera-mem</td><td>Buffers in zones, typed views onto them, and storage forms</td></tr>
@@ -45,6 +46,7 @@ and tokens.
 <tr><td>&emsp;<a href="models/diffusion">diffusion/</a></td><td>tessera-models-diffusion</td><td>Diffusion model descriptions and their text and image coders</td></tr>
 <tr><td>&emsp;<a href="models/ds41">ds41/</a></td><td>tessera-models-ds41</td><td>DeepSeek-V4.1-Flash and ERNIE 5.5 Flash models, DSpark drafter, and vision descriptions</td></tr>
 <tr><td>&emsp;<a href="models/encoders">encoders/</a></td><td>tessera-models-encoders</td><td>Embedding, document and tagging model descriptions</td></tr>
+<tr><td>&emsp;<a href="models/mistral5">mistral5/</a></td><td>tessera-models-mistral5</td><td>Mistral 5 model description with its MTP drafter</td></tr>
 <tr><td>&emsp;<a href="models/models">models/</a></td><td>tessera-models</td><td>Model descriptions, traced into graphs</td></tr>
 <tr><td>&emsp;<a href="models/moe">moe/</a></td><td>tessera-models-moe</td><td>Latent-attention and routed-expert model descriptions</td></tr>
 <tr><td colspan="3"><a href="plan"><b>plan/</b></a></td></tr>
@@ -57,12 +59,16 @@ and tokens.
 <tr><td>&emsp;<a href="plan/profile">profile/</a></td><td>tessera-profile</td><td>Kernel timing, ptxas checks, kernel and graph caches, kernel overrides, fusion checks</td></tr>
 <tr><td>&emsp;<a href="plan/registry">registry/</a></td><td>tessera-kernel-registry</td><td>Registered kernel knobs, bases and backend files</td></tr>
 <tr><td>&emsp;<a href="plan/run">run/</a></td><td>tessera-run</td><td>Runs lowered plans on the host, Metal, CUDA or ROCm</td></tr>
+<tr><td colspan="3">&emsp;<a href="plan/run"><b>run/</b></a></td></tr>
+<tr><td>&emsp;&emsp;<a href="plan/run/rank">rank/</a></td><td>tessera-run-rank</td><td>Runs one rank of a plan, or all ranks in one process</td></tr>
 <tr><td>&emsp;<a href="plan/run-device">run-device/</a></td><td>tessera-run-device</td><td>Runs lowered plans on a live Metal, CUDA or ROCm GPU</td></tr>
 <tr><td>&emsp;<a href="plan/sim">sim/</a></td><td>tessera-sim</td><td>Analytic models of GPUs: what a launch should cost</td></tr>
 <tr><td>&emsp;<a href="plan/steps">steps/</a></td><td>tessera-steps</td><td>A plan of kernel launches, with its slots and hazards</td></tr>
 <tr><td><a href="registry">registry/</a></td><td>tessera-registry</td><td>Link-time registries: declaration, selection and faults</td></tr>
 <tr><td colspan="3"><a href="rules"><b>rules/</b></a></td></tr>
 <tr><td>&emsp;<a href="rules/attention">attention/</a></td><td>tessera-attention</td><td>Attention kernels for the CPU and the GPU, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/ax8860-axk">ax8860-axk/</a></td><td>tessera-ax8860-axk</td><td>Builds AX8860P kernels from .axk files for lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/ax8860-linear">ax8860-linear/</a></td><td>tessera-ax8860-linear</td><td>AX8860P Neutron v7 linear matmul lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cases">cases/</a></td><td>tessera-rule-cases</td><td>Runs JSON lowering cases: pick checks and GPU parity</td></tr>
 <tr><td>&emsp;<a href="rules/composites">composites/</a></td><td>tessera-composites</td><td>Named composites: the ports and values a rule reads, checked against traces</td></tr>
 <tr><td>&emsp;<a href="rules/cpu">cpu/</a></td><td>tessera-cpu</td><td>CPU kernels for matmuls: short bodies over a dot primitive</td></tr>
@@ -94,7 +100,7 @@ and tokens.
 <tr><td>&emsp;<a href="rules/cuda-trellis-a8">cuda-trellis-a8/</a></td><td>tessera-cuda-trellis-a8</td><td>CUDA int8 activation path for rotated pmul1x-f16 trellis prefill</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-trellis-moe">cuda-trellis-moe/</a></td><td>tessera-cuda-trellis-moe</td><td>CUDA fused trellis MoE decode and prefill kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/cuda-trellis-relu2">cuda-trellis-relu2/</a></td><td>tessera-cuda-trellis-relu2</td><td>CUDA MoE kernels: fused ReLU^2 trellis</td></tr>
-<tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers, import scanner, host proxy and launcher for recipe kernels</td></tr>
+<tr><td>&emsp;<a href="rules/device">device/</a></td><td>tessera-device</td><td>Device headers and import scanner for recipe kernels</td></tr>
 <tr><td>&emsp;<a href="rules/device-grid">device-grid/</a></td><td>tessera-device-grid</td><td>Persistent-grid collectives and the resident whole-step decoder</td></tr>
 <tr><td>&emsp;<a href="rules/device-linear">device-linear/</a></td><td>tessera-device-linear</td><td>CUDA and ROCm dense and GEMV matmul rules</td></tr>
 <tr><td>&emsp;<a href="rules/fused">fused/</a></td><td>tessera-fused</td><td>DSL fused row kernels</td></tr>
@@ -109,18 +115,23 @@ and tokens.
 <tr><td>&emsp;<a href="rules/metal-attention">metal-attention/</a></td><td>tessera-metal-attention</td><td>Metal attention and indexer kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-attention-tx">metal-attention-tx/</a></td><td>tessera-metal-attention-tx</td><td>Metal 4 tensor-op kernels for attention and group indexing</td></tr>
 <tr><td>&emsp;<a href="rules/metal-delta">metal-delta/</a></td><td>tessera-metal-delta</td><td>Metal Gated DeltaNet, KDA and causal conv kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/metal-ds41">metal-ds41/</a></td><td>tessera-metal-ds41</td><td>Metal rules for DeepSeek-V4.1 attention, sparse indexing and routing</td></tr>
 <tr><td>&emsp;<a href="rules/metal-flash">metal-flash/</a></td><td>tessera-metal-flash</td><td>Metal flash attention kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-kernels">metal-kernels/</a></td><td>tessera-metal-kernels</td><td>Metal argmax, batched matmul, convolution and rope kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-linear">metal-linear/</a></td><td>tessera-metal-linear</td><td>Metal matmul, stacked and MoE kernels, registered as lowering rules</td></tr>
+<tr><td>&emsp;<a href="rules/metal-linear-tx">metal-linear-tx/</a></td><td>tessera-metal-linear-tx</td><td>Metal 4 tensor-op stacked and linear lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-mhc">metal-mhc/</a></td><td>tessera-metal-mhc</td><td>Metal HyperConn, mHC, norm-gate and wide-residual kernels, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-trellis">metal-trellis/</a></td><td>tessera-metal-trellis</td><td>Metal dense and picked trellis matmuls, registered as lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/metal-trellis-a8">metal-trellis-a8/</a></td><td>tessera-metal-trellis-a8</td><td>Metal int8 activation prefill for rotated pmul1x-f16 trellis on tensor ops</td></tr>
+<tr><td>&emsp;<a href="rules/metal-trellis-pg">metal-trellis-pg/</a></td><td>tessera-metal-trellis-pg</td><td>Metal 4 picked-group trellis tensor-op and split-NR lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/p2p-ce">p2p-ce/</a></td><td>tessera-p2p-ce</td><td>Copy-Engine DMA collectives, pluggable wire codecs and grid sums</td></tr>
+<tr><td>&emsp;<a href="rules/resident">resident/</a></td><td>tessera-resident</td><td>Runs one persistent kernel per rank, with its host proxy</td></tr>
 <tr><td>&emsp;<a href="rules/rocm-dflash">rocm-dflash/</a></td><td>tessera-rocm-dflash</td><td>ROCm fused DFlash bridge and refine kernels</td></tr>
 <tr><td>&emsp;<a href="rules/rocm-kernels">rocm-kernels/</a></td><td>tessera-rocm-kernels</td><td>ROCm kernel files and their lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/rocm-linear">rocm-linear/</a></td><td>tessera-rocm-linear</td><td>ROCm linear matmul, trellis MMA, and MoE lowering rules</td></tr>
 <tr><td>&emsp;<a href="rules/rows">rows/</a></td><td>tessera-rows</td><td>Portable row norm, softmax, sum, mean and L2 clip rules</td></tr>
 <tr><td>&emsp;<a href="rules/rules">rules/</a></td><td>tessera-rules</td><td>Links every lowering rule crate</td></tr>
+<tr><td>&emsp;<a href="rules/sites">sites/</a></td><td>tessera-sites</td><td>Patterns that lowering rules match at tree nodes</td></tr>
 <tr><td>&emsp;<a href="rules/tree-attn">tree-attn/</a></td><td>tessera-tree-attn</td><td>Exact tree-topology MLA/GQA/DSA attention, tree-causal masking, and accepted-path KV compaction rules</td></tr>
 <tr><td>&emsp;<a href="rules/tree-kda">tree-kda/</a></td><td>tessera-tree-kda</td><td>CPU and CUDA tree-topology KDA and conv verification kernels</td></tr>
 <tr><td>&emsp;<a href="rules/views">views/</a></td><td>tessera-views</td><td>Portable view, gather, cast, mask and Hadamard rules</td></tr>
@@ -131,5 +142,6 @@ and tokens.
 <tr><td>&emsp;<a href="speculate/cases">cases/</a></td><td>tessera-speculate-cases</td><td>Runs JSON speculative decoding cases against greedy target answers</td></tr>
 <tr><td>&emsp;<a href="speculate/core">core/</a></td><td>tessera-speculate-core</td><td>Draft length, guided verify and draft policy state shared by speculative decoders</td></tr>
 <tr><td>&emsp;<a href="speculate/draft">draft/</a></td><td>tessera-speculate-draft</td><td>Draft model runners for DFlash, MTP and DFly speculative decoders</td></tr>
+<tr><td>&emsp;<a href="speculate/flash">flash/</a></td><td>tessera-speculate-flash</td><td>Batched DFlash and DFly speculative decoders over the shared batch round</td></tr>
 <tr><td>&emsp;<a href="speculate/tree">tree/</a></td><td>tessera-speculate-tree</td><td>Best-first Markov speculative trees and exact lossless verification</td></tr>
 </table>

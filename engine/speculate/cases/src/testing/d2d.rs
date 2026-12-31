@@ -5,8 +5,9 @@ use super::{open_dflash as open_dr, open_tp_pair, spec_events, toy_dflash_pair};
 use tessera_engine::comm::Sockets;
 use tessera_engine::testing::{collect_ids, gen_ids, open_target, req};
 use tessera_engine_hooks::{Hooks, Row, TapsIn};
-use tessera_speculate::{BatchDFlash, CostModel, SpecLen, Speculate};
+use tessera_speculate::{CostModel, SpecLen, Speculate};
 use tessera_speculate_core::spec_len::StagedTaps;
+use tessera_speculate_flash::BatchDFlash;
 use tessera_testkit::{Noise, weights};
 
 /// Builds an adaptive policy tuned to trigger `k=0` skips.
@@ -37,6 +38,11 @@ fn check_stages(tag: &str, gpu: bool, stats: [(u64, u64); 3]) {
     for (got, (dev, host)) in stats.into_iter().zip(want) {
         assert_eq!((got.0 > 0, got.1 > 0), (dev, host), "{tag} {stats:?}");
     }
+}
+
+/// Turns overlap off. Overlap ingests taps, so skips stage none.
+fn no_overlap(_: &str, name: &str) -> Option<usize> {
+    (name == "dflash_overlap").then_some(0)
 }
 
 /// Verifies D2D tap staging parity on CPU, GPU, and TP=2.
@@ -111,6 +117,7 @@ pub fn dflash_staged_d2d_parity() {
                 Speculate::new(&mut te, &mut dr)
                     .unwrap()
                     .with_spec_len(sl)
+                    .with_knobs(no_overlap)
                     .generate(req(prompts[0].0, prompts[0].1), e)
             });
             (collect_ids(&ev), dr.launches(), dr.stage_stats())
@@ -130,6 +137,7 @@ pub fn dflash_staged_d2d_parity() {
             let mut batch = BatchDFlash::new(&mut te, &mut dr)
                 .unwrap()
                 .with_spec_len(fast_skip_policy(3, true))
+                .with_knobs(no_overlap)
                 .with_prefill_chunk(3);
             let outs = drain_batch(&mut batch, &prompts);
             (outs, dr.launches(), dr.stage_stats())

@@ -40,6 +40,18 @@ static __device__ __forceinline__ u32 pack4(int v0, int v1, int v2, int v3) {
 // Decodes pair words to int8 A words, two rows.
 template <u32 K2>
 static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8, u32& hi8) {
+    u32 q[8];
+    if constexpr (K2 == 6u) {
+        u32 hi = trellis::shf_l(b, a, sh), w3;
+        asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(w3) : "r"(b), "r"(a), "r"(26u - sh));
+        pair_b1(hi >> 12u, q[0], q[1]);
+        pair_b1((hi >> 6u) & 0xFFFFFu, q[2], q[3]);
+        pair_b1(hi & 0xFFFFFu, q[4], q[5]);
+        pair_b1(w3 & 0xFFFFFu, q[6], q[7]);
+        lo8 = pack4_b1(q[0], q[1], q[2], q[3]);
+        hi8 = pack4_b1(q[4], q[5], q[6], q[7]);
+        return;
+    }
     u32 hi = trellis::shf_l(b, a, (K2 == 8u) ? 20u : sh), lo = (K2 == 8u) ? 0u : (b << sh);
     auto st = [&](u32 n) {
     #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -53,7 +65,6 @@ static __device__ __forceinline__ void tile_words(u32 a, u32 b, u32 sh, u32& lo8
         }
         return trellis::word_at<12u>(hi, lo, n);
     };
-    u32 q[8];
     pair_b1(st(0u), q[0], q[1]);
     pair_b1(st(K2), q[2], q[3]);
     pair_b1(st(2u * K2), q[4], q[5]);
@@ -135,6 +146,34 @@ static __device__ __forceinline__ void ld_v4_pol(const u8* p, u32 dst[4], u64 po
     trellis::ld_nc_v4<false>(p, dst);
 #endif
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+static __device__ __forceinline__ u32 tma_smem_addr(const void* p) {
+    return static_cast<u32>(__cvta_generic_to_shared(p));
+}
+static __device__ __forceinline__ void tma_mbar_init(u64* bar, u32 n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n"
+                 :: "r"(tma_smem_addr(bar)), "r"(n) : "memory");
+}
+static __device__ __forceinline__ void tma_mbar_inval(u64* bar) {
+    asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(tma_smem_addr(bar)) : "memory");
+}
+static __device__ __forceinline__ void tma_mbar_wait(u64* bar, u32 phase) {
+    asm volatile(
+        "{.reg .pred p; W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1, 0x989680; @!p bra W;}\n"
+        :: "r"(tma_smem_addr(bar)), "r"(phase) : "memory");
+}
+static __device__ __forceinline__ void tma_issue(
+    void* smem, const void* gmem, u32 bytes, u64* bar, u64 pol) {
+    u32 ba = tma_smem_addr(bar);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n"
+                 :: "r"(ba), "r"(bytes) : "memory");
+    asm volatile(
+        "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1], %2, [%3], %4;\n"
+        :: "r"(tma_smem_addr(smem)), "l"(gmem), "r"(bytes), "r"(ba), "l"(pol) : "memory");
+}
+#endif
 
 // Loads one 64-tile weight block with L2 policy.
 template <u32 K2, bool FORCE_ALN>
@@ -552,7 +591,18 @@ static __device__ __forceinline__ void block_reg_k8(
 }
 
 template <u32 NT, u32 K2, bool TOKEN>
+struct tma_cfg {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
+    static constexpr bool ON = (NT == 4u || NT == 8u) && K2 != 8u && ((2u * SLOT + 2u * W) * 4u + 128u <= 49152u);
+#else
+    static constexpr bool ON = false;
+#endif
+};
+
+template <u32 NT, u32 K2, bool TOKEN, bool USE_TMA = tma_cfg<NT, K2, TOKEN>::ON>
 union alignas(16) smem {
+    static constexpr bool TMA = false;
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
     static constexpr u32 WS = (TOKEN && (2u * SLOT + 2u * W) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 K_BYTES = (2u * SLOT + WS * W) * 4u;
@@ -564,10 +614,27 @@ union alignas(16) smem {
     float ep[EP_STEP * 8u][EP_STRIDE];
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+template <u32 NT, u32 K2, bool TOKEN>
+union alignas(128) smem<NT, K2, TOKEN, true> {
+    static constexpr bool TMA = true;
+    static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W = 256u * K2;
+    static constexpr u32 WS = 2u;
+    static constexpr u32 K_BYTES = (2u * SLOT + 2u * W) * 4u;
+    static constexpr u32 EP_STEP = (NT % 8u == 0u && K_BYTES >= 64u * 132u * 4u) ? 8u : ((NT < 4u) ? NT : 4u);
+    static constexpr u32 EP_STRIDE = (K_BYTES >= 32u * 132u * 4u) ? 132u : 128u;
+    static constexpr u32 ROT_STEP = (NT >= 4u && K_BYTES >= 20608u) ? 4u : ((NT < 2u) ? NT : 2u);
+    struct { u32 btab[2][SLOT]; u32 wtiles[2][W]; u64 mbar[2]; } k;
+    struct { float out[ROT_STEP * 8u][128]; u32 rot[ROT_STEP * TILE]; float sxs[ROT_STEP * 8u]; } e;
+    float ep[EP_STEP * 8u][EP_STRIDE];
+};
+#endif
+
 // Direct-register K2=8 smem on sm_100+ omits wtiles.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 template <u32 NT, bool TOKEN>
-union alignas(16) smem<NT, 8u, TOKEN> {
+union alignas(16) smem<NT, 8u, TOKEN, false> {
+    static constexpr bool TMA = false;
     static constexpr u32 SLOT = NT * TILE + (TOKEN ? 0u : 8u * NT), W_ORIG = 256u * 8u;
     static constexpr u32 WS_ORIG = (TOKEN && (2u * SLOT + 2u * W_ORIG) * 4u <= 49152u) ? 2u : 1u;
     static constexpr u32 BUDGET = (2u * SLOT + WS_ORIG * W_ORIG) * 4u;
@@ -659,134 +726,65 @@ static __device__ __forceinline__ void dense_kloop(
     }
 }
 
-// Dense int8 K loop with token or block scales.
-template <u32 K2, u32 NT, bool TOKEN, u32 BOOK = trellis::BOOK_PMUL1X_F16, typename S>
-static __device__ __forceinline__ void dense(
-    const u8* gb, u64 sG, bool aligned, u32 blk_per, u32 active_ti, u32 tid, u32 j, u32 lane,
-    const trellis::word_map& wm, S& sm, float acc[NT][4], const float* xpre, u32 m, u32 blk_total,
-    u32 r0, u32 ib0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+// Blackwell 1D TMA double-buffered dense K-loop (`NT=4,8`).
+template <u32 K2, u32 NT, bool TOKEN, u32 BOOK, bool CHECK, typename S>
+static __device__ __forceinline__ void dense_tma(
+    const u8* gb, u64 sG, bool keep_l2, u32 blk_per, u32 active_ti, u32 tid, u32 j, u32 lane,
+    const trellis::word_map& wm, S& sm, int ia[NT][4], float acc[NT][4], const u32* xq, const float* sx,
+    u32 mpad, u32 g0, u32 blk_total, u32 r0, u32 ib0, const u32* x_p0, const u32* x_p1, const float* sx_p) {
     using Book = typename SelectBook<K2, BOOK>::type;
-    u32 mpad = ((m + 63u) >> 6u) << 6u, g0 = r0 >> 3u, sl = (lane & 3u) << 1u;
-    const u32* xq = reinterpret_cast<const u32*>(xpre);
-    const float* sx = xpre + u64(mpad >> 6u) * blk_total * 2048u;
-    int ia[NT][4];
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        if constexpr (!TOKEN) acc[ti][0] = acc[ti][1] = acc[ti][2] = acc[ti][3] = 0.0f;
-        ia[ti][0] = ia[ti][1] = ia[ti][2] = ia[ti][3] = 0;
-    }
-    const u32* x_p0 = xq + (u64(g0 >> 3u) * blk_total + ib0) * 2048u + (tid << 2u);
-    const u32* x_p1 = x_p0 + u64(blk_total) * 2048u;
-    const float* sx_p = sx + u64(ib0) * mpad + r0 + (tid << 2u);
+    constexpr bool FULL = !CHECK;
+    constexpr bool DO_STREAM = (NT < 8u || K2 <= 8u);
+    constexpr u32 BLK_BYTES = 64u * trellis::tile_bytes_b<K2, BOOK>;
+    static_assert((sizeof(sm.k.btab) & 127u) == 0u, "TMA wtiles[0] must be 128B-aligned");
+    static_assert((sizeof(sm.k.wtiles[0]) & 127u) == 0u, "TMA wtiles[1] must be 128B-aligned");
+    static_assert(BLK_BYTES == sizeof(sm.k.wtiles[0]), "TMA burst size mismatch");
     auto load_x = [&](u32 b, u32 c0) {
-        load_x_tile<NT, TOKEN, false>(sm.k.btab[b], xq, sx, mpad, g0, blk_total, r0, c0, active_ti, tid, x_p0, x_p1, sx_p);
+        load_x_tile<NT, TOKEN, FULL>(sm.k.btab[b], xq, sx, mpad, g0, blk_total, r0, c0, active_ti, tid, x_p0, x_p1, sx_p);
     };
     auto adv_x = [&]() {
-        if constexpr (NT == 8u || NT == 16u) {
+        if constexpr (NT == 8u) {
             x_p0 += 2048u;
-            if constexpr (NT == 16u) x_p1 += 2048u;
             if constexpr (!TOKEN) sx_p += mpad;
         }
     };
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr bool DIRECT_REG_K8 = (K2 == 8u);
-#else
-    constexpr bool DIRECT_REG_K8 = false;
-#endif
-    if constexpr (DIRECT_REG_K8) {
-        (void)aligned;
-        const u8* wg = gb + (j << 7u) + (lane << 2u);
-        u32 raw0[4], raw1[4];
-#pragma unroll
-        for (u32 kk = 0u; kk < 4u; kk++) {
-            raw0[kk] = trellis::ld_nc_u32(wg + (kk << 11u));
-            raw1[kk] = trellis::ld_nc_u32(wg + (kk << 11u) + 1024u);
-        }
-        load_x(0u, ib0);
-        matmul::cp_commit();
-        for (u32 c0 = 0u; c0 < blk_per; c0++) {
-            u32 b = c0 & 1u;
-            bool nxt = c0 + 1u < blk_per;
-            matmul::cp_wait0();
-            prim::block_sync();
-            if (nxt) {
-                adv_x();
-                load_x(b ^ 1u, ib0 + c0 + 1u);
-                matmul::cp_commit();
-                wg += sG;
-            }
-            if constexpr (TOKEN) {
-                stream_reg_k8<Book, NT, true>(raw0, raw1, wg, nxt, sm.k.btab[b] + (lane << 1u), active_ti, wm.i0, ia);
-            } else {
-                block_reg_k8<Book, NT, (NT <= 8u), 2u, true>(raw0, raw1, wg, nxt, sm.k.btab[b], lane, active_ti, wm.i0, acc);
+    if (tid == 0u) {
+        tma_mbar_init(&sm.k.mbar[0], 1u);
+        tma_mbar_init(&sm.k.mbar[1], 1u);
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        tma_issue(sm.k.wtiles[0], gb, BLK_BYTES, &sm.k.mbar[0], w_cache_pol(keep_l2));
+    }
+    load_x(0u, ib0);
+    matmul::cp_commit();
+    prim::block_sync();
+    for (u32 c0 = 0u; c0 < blk_per; c0++) {
+        u32 b = c0 & 1u, ph = (c0 >> 1u) & 1u;
+        bool nxt = c0 + 1u < blk_per;
+        matmul::cp_wait0();
+        tma_mbar_wait(&sm.k.mbar[b], ph);
+        prim::block_sync();
+        if (nxt) {
+            adv_x();
+            load_x(b ^ 1u, ib0 + c0 + 1u);
+            matmul::cp_commit();
+            gb += sG;
+            if (tid == 0u) {
+                tma_issue(sm.k.wtiles[b ^ 1u], gb, BLK_BYTES, &sm.k.mbar[b ^ 1u], w_cache_pol(keep_l2));
             }
         }
-    } else if constexpr (S::WS == 2u) {
-        u64 w_pol = matmul::evict_pol();
-        auto load_w = [&](u32* dst, const u8* src) {
-            if (aligned) {
-#pragma unroll
-                for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
-                    if (!trellis::blk_part<K2>(c, tid)) continue;
-                    u32* p = dst + 1024u * c + (tid << 2u);
-                    asm volatile("" : "+l"(p));
-                    matmul::cp16_evict(p, src + 4096u * c + (tid << 4u), true, w_pol);
-                }
-            } else {
-#pragma unroll
-                for (u32 c = 0u; c < trellis::blk_regs<K2> / 4u; c++) {
-                    if (!trellis::blk_part<K2>(c, tid)) continue;
-                    u32* p = dst + 1024u * c + (tid << 2u);
-                    for (u32 i = 0u; i < 4u; i++) p[i] = trellis::ld_nc_u32(src + 4096u * c + (tid << 4u) + (i << 2u));
-                }
-            }
-        };
-        load_w(sm.k.wtiles[0], gb);
-        load_x(0u, ib0);
-        matmul::cp_commit();
-        for (u32 c0 = 0u; c0 < blk_per; c0++) {
-            u32 b = c0 & 1u;
-            matmul::cp_wait0();
-            prim::block_sync();
-            if (c0 + 1u < blk_per) {
-                gb += sG;
-                adv_x();
-                load_w(sm.k.wtiles[b ^ 1u], gb);
-                load_x(b ^ 1u, ib0 + c0 + 1u);
-                matmul::cp_commit();
-            }
-            if (active_ti == NT) stream_book<Book, NT, false>(sm.k.wtiles[b], sm.k.btab[b] + (lane << 1u), j, NT, wm, ia);
-            else stream_book<Book, NT, true>(sm.k.wtiles[b], sm.k.btab[b] + (lane << 1u), j, active_ti, wm, ia);
-        }
-    } else if (blk_per > 0u) {
-#if defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 2
-        bool keep_l2 = true;
-#elif defined(DTR_W_KEEP_L2) && DTR_W_KEEP_L2 == 1
-        bool keep_l2 = (m > 8u * NT);
-#else
-        bool keep_l2 = false;
-#endif
-        u64 w_pol = w_cache_pol(keep_l2);
-        if (aligned && active_ti == NT) {
-            dense_kloop<K2, NT, TOKEN, BOOK, false, true>(
-                gb, sG, true, w_pol, blk_per, NT, tid, j, lane, wm, sm, ia, acc, xq, sx, mpad, g0, blk_total, r0, ib0, x_p0, x_p1, sx_p);
+        if constexpr (TOKEN) {
+            stream_book<Book, NT, CHECK>(sm.k.wtiles[b], sm.k.btab[b] + (lane << 1u), j, CHECK ? active_ti : NT, wm, ia);
         } else {
-            dense_kloop<K2, NT, TOKEN, BOOK, true, false>(
-                gb, sG, aligned, w_pol, blk_per, active_ti, tid, j, lane, wm, sm, ia, acc, xq, sx, mpad, g0, blk_total, r0, ib0, x_p0, x_p1, sx_p);
+            block_book<Book, NT, DO_STREAM, 2u, CHECK>(sm.k.wtiles[b], sm.k.btab[b], j, lane, CHECK ? active_ti : NT, wm, acc);
         }
     }
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        if (!TOKEN && ti >= active_ti) break;
-        float2 s = make_float2(W_SCALE, W_SCALE);
-        if constexpr (TOKEN) {
-            s = ti < active_ti ? *reinterpret_cast<const float2*>(sx + r0 + (ti << 3u) + sl) : make_float2(0.0f, 0.0f);
-            s.x *= W_SCALE; s.y *= W_SCALE;
-            acc[ti][0] = float(ia[ti][0]); acc[ti][1] = float(ia[ti][1]);
-            acc[ti][2] = float(ia[ti][2]); acc[ti][3] = float(ia[ti][3]);
-        }
-        acc[ti][0] *= s.x; acc[ti][1] *= s.y; acc[ti][2] *= s.x; acc[ti][3] *= s.y;
+    prim::block_sync();
+    if (tid == 0u) {
+        tma_mbar_inval(&sm.k.mbar[0]);
+        tma_mbar_inval(&sm.k.mbar[1]);
     }
 }
+#endif
 }  // namespace a8
 #endif

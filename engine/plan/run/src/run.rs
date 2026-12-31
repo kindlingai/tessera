@@ -8,14 +8,13 @@ use std::collections::HashMap;
 use std::{ops::Range, path::PathBuf, sync::Arc, sync::OnceLock};
 use tessera_engine_settings::{Lease, Reads, progress::Progress};
 use tessera_gpukit::Platform;
-mod budget;
+pub(crate) mod budget;
 pub use budget::{device_budget, device_reserve, reserve_charge};
 use tessera_graph::DimName;
-use tessera_kv::{Move, PageCopy};
 use tessera_lower::{
     Arg, Extent, Knobs, Launch, Launching, Loaded, Plan, Precision, Shape, Slot, Weight,
 };
-use tessera_mem::{DType, Tensor, View, copy};
+use tessera_mem::{DType, Move, PageCopy, Tensor, View, copy};
 use tessera_profile::Profile;
 pub use tessera_profile::overrides::{Outcome, Reload};
 /// State every runner keeps: a plan, its buffers and sizes.
@@ -551,6 +550,10 @@ pub trait Run {
     fn trim_caches(&mut self) -> Result<(), Error> {
         Ok(())
     }
+    /// Reclaims oversized scratch buffers on unified memory.
+    fn trim_scratch(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
     fn sync_cache_budget(&mut self) -> Result<Option<usize>, Error> {
         Ok(None)
     }
@@ -565,11 +568,7 @@ pub trait Run {
     /// Charges host-pool bytes against the budget on unified memory.
     fn set_host_pool(&mut self, bytes: u64) -> Result<(), Error> {
         let p = self.platform();
-        let charge = if p.integrated || p.backend == "host" {
-            bytes
-        } else {
-            0
-        };
+        let charge = u64::from(p.integrated || p.backend == "host") * bytes;
         let attic = self.attic_bytes();
         self.make_room(charge)?;
         self.base_mut().set_host_pool_net(charge, attic)
@@ -863,11 +862,9 @@ pub trait Run {
         self.check_ready()?;
         let loaded = loaded_of(&self.plan().weights, weight);
         for l in &loaded {
+            let form = l.slot.form.name();
             if !fits_slot(l.slot.form, l.slot, bytes) || bytes.len() > l.bytes() {
-                return Err(Error::WeightSize {
-                    weight,
-                    form: l.slot.form.name(),
-                });
+                return Err(Error::WeightSize { weight, form });
             }
         }
         for l in loaded {
@@ -898,6 +895,10 @@ pub trait Run {
     fn write_at(&mut self, slot: Slot, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         self.check_ready()?;
         self.held_mut().upload_at(slot, offset, bytes)
+    }
+    /// Zeroes a plain numeric input `slot` directly on device.
+    fn zero_slot(&mut self, _slot: Slot) -> Result<bool, Error> {
+        Ok(false)
     }
     /// The slot's values on the host, as one row.
     fn read(&self, slot: Slot) -> Result<Tensor, Error> {

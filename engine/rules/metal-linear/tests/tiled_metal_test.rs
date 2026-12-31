@@ -16,20 +16,13 @@ use tessera_trace::{DType, Dim, EntryKind, Graph, Linear, Model, Role, TensorTyp
 
 const RULE: &str = "tiled_metal";
 
-fn device(on: Platform) -> Device {
-    Device::guess(&host())
-        .on(on)
-        .pinned(Pins::all(BF16_FORM))
-        .with_compute(Compute::Bf16)
-}
-
 fn plan(on: Platform, (m, n, k): (u64, u64, u64)) -> Plan {
-    lower(&dense(k, n, 0), 0, &[(Rows, m)], &device(on)).unwrap()
+    lower(&dense(k, n, 0), 0, &[(Rows, m)], &bf16_on(on)).unwrap()
 }
 
 #[test]
 fn post_ops_win_unfavored() {
-    let dev = device(m4_pro(true));
+    let dev = bf16_on(m4_pro(true));
     for post in 1..=4 {
         let p = lower(&dense(2304, 1024, post), 0, &[(Rows, 2048)], &dev).unwrap();
         assert_eq!(entries(&p), ["tiled_metal_bf16_64x64"], "post={post}");
@@ -67,7 +60,7 @@ fn tile_variants() {
         ((64, 128, 64), 0, "tiled_metal_bf16", 8_192),
         ((1024, 1024, 64), 3, "tiled_metal_bf16_64x64", 12_288),
     ];
-    let dev = device(m4_pro(true)).favoring(RULE);
+    let dev = bf16_on(m4_pro(true)).favoring(RULE);
     for ((m, n, k), post, want, want_bytes) in cases {
         let g = dense(k, n, post);
         let p = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
@@ -111,10 +104,7 @@ fn matches_cpu(
     want_entry: &str,
     case: &str,
 ) {
-    let compute = match form.name() == BF16_FORM.name() {
-        true => Compute::Bf16,
-        false => Compute::Exact,
-    };
+    let compute = [Compute::Exact, Compute::Bf16][usize::from(form.name() == BF16_FORM.name())];
     let want = run(g, weights, 0, inputs).unwrap();
     let dev = Device::guess(settings)
         .favoring(RULE)
@@ -126,12 +116,8 @@ fn matches_cpu(
         assert_eq!(entries(&plan), [want_entry], "{case}");
     }
     let got = run_floats(plan, settings, weights, inputs);
-    assert_cos(
-        got.floats().unwrap(),
-        want[0].floats().unwrap(),
-        0.9995,
-        case,
-    );
+    let (got, want) = (got.floats().unwrap(), want[0].floats().unwrap());
+    assert_cos(got, want, 0.9995, case);
 }
 
 fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u64, u32, &str)]) {
@@ -154,11 +140,8 @@ fn check_metal_cases(seed: u64, form: &'static dyn Stored, cases: &[(u64, u64, u
 
 #[test]
 fn thin_load_widths() {
-    let f32_dev = Device::guess(&host())
-        .on(m4_pro(true))
-        .pinned(Pins::all(F32_FORM))
-        .with_compute(Compute::Exact);
-    let bf16_dev = device(m4_pro(true));
+    let f32_dev = dev_on(m4_pro(true), Pins::all(F32_FORM), Compute::Exact);
+    let bf16_dev = bf16_on(m4_pro(true));
     for (dev, form) in [(&f32_dev, F32_FORM), (&bf16_dev, BF16_FORM)] {
         for n in [1u64, 5, 8] {
             let p = lower(&dense(2304, n, 0), 0, &[(Rows, 2048)], dev).unwrap();
@@ -179,14 +162,29 @@ fn thin_load_widths() {
 
 #[test]
 fn metal_tiled_matches_cpu() {
+    let Some(settings) = any_gpu() else {
+        return;
+    };
+    let chip = Device::guess(&settings).platform.arch;
+    let g17 = chip
+        .strip_prefix("applegpu_g")
+        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|d| d.parse::<u32>().ok())
+        .is_some_and(|fam| fam >= 17);
+    let small_hi = if chip == "applegpu_g17d" {
+        "tiled_metal_bf16"
+    } else {
+        "tiled_bf16_8x64"
+    };
+    let wide_m = if g17 { 9 } else { 7 };
     check_metal_cases(
         97,
         BF16_FORM,
         &[
-            (7, 8192, 256, 0, "tiled_bf16_8x64"),
+            (wide_m, 8192, 256, 0, "tiled_bf16_8x64"),
             (8, 1024, 256, 0, "tiled_bf16_8x64"),
             (7, 1030, 264, 0, "tiled_bf16_8x64"),
-            (15, 1031, 280, 0, "tiled_bf16_8x64"),
+            (15, 1031, 280, 0, small_hi),
             (16, 1024, 256, 0, "tiled_metal_bf16"),
             (64, 32, 64, 0, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 0, "tiled_metal_bf16_64x32"),
@@ -200,7 +198,7 @@ fn metal_tiled_matches_cpu() {
             (8, 1024, 256, 4, "tiled_bf16_8x64"),
             (7, 1030, 264, 1, "tiled_bf16_8x64"),
             (7, 1030, 264, 3, "tiled_bf16_8x64"),
-            (9, 1027, 264, 4, "tiled_bf16_8x64"),
+            (9, 1027, 264, 4, small_hi),
             (64, 32, 64, 1, "tiled_metal_bf16_32x32"),
             (512, 96, 64, 2, "tiled_metal_bf16_64x32"),
             (64, 128, 64, 1, "tiled_metal_bf16"),
@@ -299,7 +297,7 @@ fn gate2_wins_unfavored() {
         (5, "tiled_metal_gate2_small_m8", 4096, false),
         (8, "tiled_metal_gate2_small_m8", 4096, false),
     ] {
-        let p = lower(&plain, 0, &[(Rows, rows_n)], &device(m4_pro(true))).unwrap();
+        let p = lower(&plain, 0, &[(Rows, rows_n)], &bf16_on(m4_pro(true))).unwrap();
         assert_eq!(rules(&p), [RULE], "gate2 rows={rows_n}");
         assert_eq!(entries(&p), [want], "rows={rows_n}");
         let step = &p.steps[0];
@@ -315,7 +313,7 @@ fn gate2_wins_unfavored() {
             );
         }
     }
-    let p9 = lower(&plain, 0, &[(Rows, 9)], &device(m4_pro(true))).unwrap();
+    let p9 = lower(&plain, 0, &[(Rows, 9)], &bf16_on(m4_pro(true))).unwrap();
     assert!(
         !entries(&p9)
             .iter()
@@ -327,7 +325,7 @@ fn gate2_wins_unfavored() {
         (8, 2304, "tiled_metal_gate2_small_m8"),
     ] {
         let sliced = gate2_graph(64, n, true, false);
-        let p = lower(&sliced, 0, &[(Rows, rows_n)], &device(m4_pro(true))).unwrap();
+        let p = lower(&sliced, 0, &[(Rows, rows_n)], &bf16_on(m4_pro(true))).unwrap();
         assert_eq!(rules(&p), [RULE], "sliced gate2 rows={rows_n}");
         assert_eq!(entries(&p), [want]);
         let launch = p.steps[0].kernel.launches(&p.steps[0]).remove(0);
@@ -369,13 +367,8 @@ fn metal_gate2_matches_cpu() {
         (8, 67, 160, true),
     ] {
         let g = gate2_graph(k, n, sliced, false);
-        let mut weights = Vec::new();
-        for _ in 0..2 {
-            weights.push(rounded(
-                BF16_FORM,
-                &draws.tensor(vec![n as usize, k as usize]),
-            ));
-        }
+        let w_shape = vec![n as usize, k as usize];
+        let weights = [(); 2].map(|_| rounded(BF16_FORM, &draws.tensor(w_shape.clone())));
         let gv = draws.tensor(vec![rows as usize, k as usize]);
         let s_shape = match sliced {
             true => vec![rows as usize, 2, n as usize],
@@ -396,34 +389,34 @@ fn metal_gate2_matches_cpu() {
 #[test]
 fn cat_wins_unfavored() {
     let plain = concat_k(4096, [64, 64, 64], 1, None, None);
-    let p = lower(&plain, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
+    let p = lower(&plain, 0, &[(Rows, 2048)], &bf16_on(m4_pro(true))).unwrap();
     assert_eq!(rules(&p), [RULE]);
     assert_eq!(entries(&p), ["tiled_metal_cat_32x64"]);
     assert_eq!(p.steps[0].kernel.work(0), (2048 * 64 * 128) as f64);
     assert_eq!(p.steps[0].kernel.load(0).unwrap().trip.width, 16.0);
     let wide = concat_k(4096, [2304, 2304, 256], 1, None, Some(Act::Tanh));
-    let pw = lower(&wide, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
+    let pw = lower(&wide, 0, &[(Rows, 2048)], &bf16_on(m4_pro(true))).unwrap();
     assert_eq!(rules(&pw), [RULE]);
     assert_eq!(entries(&pw), ["tiled_metal_cat_64x64"]);
     let rms = concat_k(4096, [2304, 2304, 64], 1, Some(1e-6), None);
-    let pr_small = lower(&rms, 0, &[(Rows, 256)], &device(m4_pro(true))).unwrap();
+    let pr_small = lower(&rms, 0, &[(Rows, 256)], &bf16_on(m4_pro(true))).unwrap();
     assert!(!entries(&pr_small).contains(&"tiled_metal_cat_rms"));
     assert!(entries(&pr_small).contains(&"tiled_metal_bf16"));
     for rows_n in [512u64, 2048, 4096] {
-        let pr = lower(&rms, 0, &[(Rows, rows_n)], &device(m4_pro(true))).unwrap();
+        let pr = lower(&rms, 0, &[(Rows, rows_n)], &bf16_on(m4_pro(true))).unwrap();
         assert_eq!(rules(&pr), [RULE], "cat_rms rows={rows_n}");
         assert_eq!(entries(&pr), ["tiled_metal_cat_rms"], "rows={rows_n}");
         assert_eq!(pr.steps[0].kernel.needs().group_bytes, 7_936);
     }
     let sliced = concat_k(4096, [2304, 2304, 64], 2, Some(1e-6), None);
-    let ps = lower(&sliced, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
+    let ps = lower(&sliced, 0, &[(Rows, 2048)], &bf16_on(m4_pro(true))).unwrap();
     assert_eq!(rules(&ps), [RULE], "sliced cat_rms peels slices");
     assert_eq!(entries(&ps), ["tiled_metal_cat_rms"]);
     let launch = ps.steps[0].kernel.launches(&ps.steps[0]).remove(0);
     let tail: Vec<_> = launch.args[10..].iter().map(|a| a.u32()).collect();
     assert_eq!(tail, [Some(0), Some(4608), Some(2304), Some(4608)]);
     let wide_rms = concat_k(4096, [2304, 2304, 256], 1, Some(1e-6), None);
-    let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &device(m4_pro(true))).unwrap();
+    let pwr = lower(&wide_rms, 0, &[(Rows, 2048)], &bf16_on(m4_pro(true))).unwrap();
     assert!(!entries(&pwr).contains(&"tiled_metal_cat_rms"));
     assert!(entries(&pwr).contains(&"tiled_metal_bf16_64x64"));
 }
@@ -482,17 +475,7 @@ fn cat_rms_finite() {
     if dev.platform.backend == "metal" && dev.platform.limits.msl_bfloat {
         assert_eq!(entries(&p), ["tiled_metal_cat_rms"]);
     }
-    let av = Tensor::f32(vec![512, 64], vec![2.0f32.powi(32); 512 * 64]);
-    let bv = Tensor::f32(vec![512, 64], vec![0.0f32; 512 * 64]);
-    let wv = [Tensor::f32(vec![64, 128], vec![2.0f32.powi(92); 64 * 128])];
-    let inputs = [av, bv];
+    let (inputs, wv) = overflow_dot(512);
     let want = run(&g, &wv, 0, &inputs).unwrap();
-    let got = run_floats(p, &settings, &wv, &inputs);
-    let got_f = got.floats().unwrap();
-    let want_f = want[0].floats().unwrap();
-    assert!(got_f.iter().all(|v| v.is_finite()), "cat_rms overflowed");
-    for (g_v, w_v) in got_f.iter().zip(want_f) {
-        let rel = (g_v - w_v).abs() / w_v.abs().max(1.0);
-        assert!(rel < 1e-2, "got={g_v} want={w_v} rel={rel}");
-    }
+    assert_rel(&run_floats(p, &settings, &wv, &inputs), &want[0]);
 }

@@ -3,7 +3,7 @@
 use crate::{Engine, Error, Row, launch_of, row_bucket};
 use std::time::Instant;
 use tessera_engine_hooks::entries::conf_k;
-use tessera_engine_hooks::{Pick, TapsBuf, VerifyOut, visual};
+use tessera_engine_hooks::{Pick, TapCb, TapsBuf, VerifyOut, visual};
 use tessera_graph::DimName::{self, Context, Rows, Segments, Seqs};
 use tessera_graph::Role;
 use tessera_interp::Tensor;
@@ -187,6 +187,18 @@ impl Engine {
         picks: &[Pick],
         taps: bool,
     ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
+        self.tree_verify_with(rows, rope_pos, tree_meta, picks, (taps, None))
+    }
+
+    /// Runs rank-local tree-mask verification with optional `on_taps` overlap.
+    pub(crate) fn tree_verify_with(
+        &mut self,
+        rows: &[Row],
+        rope_pos: &[u32],
+        tree_meta: &[u32],
+        picks: &[Pick],
+        (taps, on_taps): (bool, Option<TapCb<'_>>),
+    ) -> Result<(VerifyOut, Option<TapsBuf>), Error> {
         let entry = self.tree;
         let synced = self.require_synced().is_ok();
         let all_top = picks.iter().all(|p| *p == Pick::Top);
@@ -267,7 +279,17 @@ impl Engine {
         if taps {
             roles.push(Role::Taps);
         }
-        let outputs = self.run_tree_entry(entry, rows, rope_pos, tree_meta, &roles)?;
+        let tap_idx = taps
+            .then(|| {
+                self.graph.entries[entry]
+                    .outputs
+                    .iter()
+                    .filter(|o| roles.contains(&o.role))
+                    .position(|o| o.role == Role::Taps)
+            })
+            .flatten();
+        let tap_cb = on_taps.filter(|_| taps).zip(tap_idx).map(|(cb, i)| (i, cb));
+        let outputs = self.run_tree_entry(entry, rows, (rope_pos, tree_meta), &roles, tap_cb)?;
         let (tok_slot, log_slot, tap_slot) = {
             let order = &self.graph.entries[entry].outputs;
             let find = |role: Role| {
@@ -309,9 +331,9 @@ impl Engine {
         &mut self,
         entry: usize,
         rows: &[Row],
-        rope_pos: &[u32],
-        tree_meta: &[u32],
+        (rope_pos, tree_meta): (&[u32], &[u32]),
         roles: &[Role],
+        on_taps: Option<(usize, TapCb<'_>)>,
     ) -> Result<Vec<Slot>, Error> {
         self.require_synced()?;
         self.pending_copies.clear();
@@ -343,11 +365,14 @@ impl Engine {
             let data: Vec<u32> = (0..filled).map(|i| of(&row_at(i))).collect();
             Tensor::u32(vec![filled], data)
         };
-        let feeds_res = (|| -> Result<(Vec<Tensor>, Vec<usize>), Error> {
+        let feeds_res = (|| -> Result<(Vec<Tensor>, [Vec<usize>; 2]), Error> {
             let mut feeds = Vec::new();
             let mut ple_feeds = Vec::new();
+            let mut vis_zero_feeds = Vec::new();
+            let has_vis = visual::has_visual_rows(&self.slot_visual, rows);
             for port in &self.graph.entries[entry].inputs {
                 let feed = match port.role {
+                    Role::Steer => self.control_feed(rows, filled, None)?,
                     Role::Tokens => column(|r| r.token),
                     Role::Positions => column(|r| r.position),
                     Role::Slots => column(|r| r.slot),
@@ -370,16 +395,38 @@ impl Engine {
                         ple_feeds.push(feeds.len());
                         Tensor::f32(vec![], Vec::new())
                     }
-                    Role::Mrope | Role::Visual | Role::VisualMask => {
+                    Role::Mrope => {
+                        let turned: Vec<Row> = rows
+                            .iter()
+                            .zip(rope_pos)
+                            .map(|(r, &position)| Row { position, ..*r })
+                            .collect();
+                        visual::fill_port(
+                            &self.graph,
+                            port,
+                            &self.slot_visual,
+                            &turned,
+                            filled,
+                            None,
+                        )
+                    }
+                    Role::Visual if !has_vis => {
+                        vis_zero_feeds.push(feeds.len());
+                        Tensor::f32(vec![], Vec::new())
+                    }
+                    Role::VisualMask if !has_vis => {
+                        Tensor::f32(vec![filled, 1], vec![1.0f32; filled])
+                    }
+                    Role::Visual | Role::VisualMask => {
                         visual::fill_port(&self.graph, port, &self.slot_visual, rows, filled, None)
                     }
                     role => return Err(Error::Port { entry, role }),
                 };
                 feeds.push(feed);
             }
-            Ok((feeds, ple_feeds))
+            Ok((feeds, [ple_feeds, vis_zero_feeds]))
         })();
-        let (mut feeds, ple_feeds) = self.agree_prep(feeds_res)?;
+        let (mut feeds, [ple_feeds, vis_zero_feeds]) = self.agree_prep(feeds_res)?;
         let wants = Wants::roles(&self.graph, entry, roles);
         let start = Instant::now();
         let planned_res = self
@@ -398,14 +445,29 @@ impl Engine {
         let tables = (plan.table, plan.index_table);
         let prep = (|| -> Result<(), Error> {
             self.runner.replan_shared(plan)?;
+            if let Some((idx, _)) = &on_taps {
+                let slot = *outputs.get(*idx).ok_or(Error::Rows)?;
+                let w = self.taps.ok_or(Error::Taps)?;
+                if !crate::target::tap_fits(slot, rows.len(), w)?.1 && slot.form.name() == "f32" {
+                    return Err(Error::Rows);
+                }
+            }
             self.upload_tables(tables)?;
             self.runner.bind_all(&bound);
-            let _ = self.feed_with_ple(&ple_feeds, &[], 0, rows, filled, None, None, &mut feeds)?;
+            let a = (&ple_feeds[..], &[][..], &vis_zero_feeds[..], 0);
+            let _ = self.feed_with_ple(a, (rows, filled, None, None), &mut feeds)?;
             Ok(())
         })();
         self.agree_prep(prep)?;
-        let ran = tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, 1);
-        let out = match self.agree_prep(ran.map_err(Error::from))? {
+        let ran = match on_taps {
+            Some((idx, cb)) => {
+                tessera_run::slice::run_with_taps(&mut *self.runner, Some(outputs[idx]), cb)
+                    .map(|()| tessera_run::SliceOut::Done(outputs))
+            }
+            None => tessera_run::slice::start_slice(&mut *self.runner, bound, outputs, 1)
+                .map_err(Error::from),
+        };
+        let out = match self.agree_prep(ran)? {
             tessera_run::SliceOut::Done(out) => out,
             tessera_run::SliceOut::Pending(_) => unreachable!("single slice never suspends"),
         };

@@ -13,6 +13,7 @@ const PF_DOWN_Y_BF16: u32 = 1 << 2;
 const PF_F16_PICK: u32 = 1 << 9;
 const PF_STREAM_OUT: u32 = 1 << 12;
 const PF_PREP_KEEP_L2: u32 = 1 << 8;
+const PF_GATE_SILU_CLAMP: u32 = 1 << 13;
 
 fn bit(cond: bool, mask: u32) -> u32 {
     if cond { mask } else { 0 }
@@ -70,6 +71,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     let act = tree.act_dtypes.moe;
     let ex = global_experts(tree, m.down_reads[1], m.down.count);
     let codes = [(m.gk2, m.gbook), (m.uk2, m.ubook), (m.dk2, m.dbook)];
+    let clamped_post9 = m.gate.post == 9;
     let (fp8_cost, mixed, int8, mx8) = chain_mode(tree, &tune, m.total_rows, ex, codes);
     // Mixed wide FC1 spills outside INT8. Keep projections separate.
     if !int8 && (m.gk2 >= 9 || m.uk2 >= 9) && (m.gk2, m.gbook) != (m.uk2, m.ubook) {
@@ -121,6 +123,7 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
     } | match m.gate.post {
         4 => PF_GATE_SOFTCAP,
         7 => PF_GATE_CLAMP,
+        9 => PF_GATE_SILU_CLAMP,
         _ => 0,
     } | bit(m.gate.o_bf16, PF_UP_Y_BF16)
         | bit(m.down.x_bf16, PF_INNER_BF16)
@@ -188,11 +191,12 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             tune.batch_bm32_max_rpe(),
         ],
     );
-    // Per-expert sm_121 stays on bm=64 for 3-CTA dn1.
+    // Enable 2-CTA BM=128 on sm_121 across INT8 forms.
     let bm128_rpe = if int8 && !is_set("bm128_min_rpe") {
         match sm_arch(&tree.chip) {
             Some(120) => 64,
             Some(121) if m.gk2 != 0 && m.uk2 != 0 && m.dk2 != 0 && m.gk2 == m.uk2 => 32,
+            Some(121) => 64,
             _ => tune.bm128_min_rpe(),
         }
     } else {
@@ -205,6 +209,8 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             && m.total_rows >= ex.saturating_mul(bm128_rpe));
     let bm = if mx8 && want_bm128 {
         PF_WG2_BM
+    } else if clamped_post9 && !mx8 && tune.bm().is_none() {
+        bm_base.min(32)
     } else {
         bm_base
     };
@@ -430,13 +436,22 @@ pub(super) fn propose_moe_prefill(tree: &Tree, at: T) -> Option<Result<Vec<Draft
             2 * pre_len(m.total_rows, m.down.count, m.gate.k, bm, mx8),
         ));
     }
+    let split128 = sm_arch(&tree.chip) == Some(121)
+        && int8
+        && tok_prep
+        && bm == PF_WG2_BM
+        && !dual_ob
+        && tune.bm().is_none()
+        && (m.gk2 == 0 || m.uk2 == 0);
     drafts.extend([
         Draft::new(
             PfFc1 {
                 b: PfBase {
+                    bm: if split128 { PF_BM_DEFAULT } else { bm },
                     down_opts: (u8::from(tune.fast_math() != 0) << 2)
                         | (u8::from(q7x_smem) << 3)
-                        | (u8::from(fc1_tma && !fused && (!wg2 || tok_prep)) << 4),
+                        | (u8::from(fc1_tma && !fused && (!wg2 || tok_prep)) << 4)
+                        | (u8::from(split128) << 5),
                     ..base(fc1_flags, fc1_min_blocks, evict)
                 },
                 forms: (m.gate.form, m.up.form),

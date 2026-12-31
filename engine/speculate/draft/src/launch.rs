@@ -130,7 +130,9 @@ impl crate::Drafter {
             | (u64::from(self.wide_cached) << 5)
             | (self.selector_k.map_or(0, |k| k as u64 + 1) << 8)
             | ((self.wide_block.unwrap_or(0) as u64) << 16)
-            | ((self.wide_k.unwrap_or(0) as u64) << 24);
+            | ((self.wide_k.unwrap_or(0) as u64) << 24)
+            | (self.chain_refill.map_or(0, |(e, _)| (e + 1) as u64) << 32)
+            | (self.chain_refill.map_or(0, |(_, r)| r as u64) << 40);
         (
             &self.core,
             [
@@ -579,8 +581,10 @@ impl DraftCore {
     ) {
         let page = self.lanes.as_ref().map_or(1, |l| l.page);
         let old = self.device.clone();
-        self.device = old.clone().with_kept_alloc(Some(new_pages * page));
-        self.plans.clear();
+        let new_rows = new_pages * page;
+        self.device = old.clone().with_kept_alloc(Some(new_rows));
+        self.plans
+            .rebind_kept_alloc(old.generation(), self.device.generation(), new_rows);
         let first = Self::init_sizes(&self.graph, self.slots, self.first_rows);
         let plan = self
             .plans
@@ -656,7 +660,14 @@ impl DraftCore {
     }
 
     pub(crate) fn restore_device(&mut self, old: tessera_lower::Device) {
-        (self.device, _) = (old, self.plans.clear());
+        let failed_gen = self.device.generation();
+        self.device = old;
+        if let Some(old_rows) = self.device.kept_alloc_rows {
+            self.plans
+                .rebind_kept_alloc(failed_gen, self.device.generation(), old_rows);
+        } else {
+            self.plans.clear();
+        }
     }
 
     fn want_solo_grow(&self, sizes: &[(DimName, u64)]) -> usize {

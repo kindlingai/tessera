@@ -28,6 +28,7 @@ fn pictures() {
         let b64 = got["data"][1]["b64_json"].as_str().unwrap();
         assert!(b64.starts_with("iVBORw0KGgo"));
     }
+    let gen_refused = |s, body, key| refused(s, "/v1/images/generations", body, key);
     for (k, v) in [
         ("size", json!("5x4")),
         ("size", json!("10x8")),
@@ -36,27 +37,33 @@ fn pictures() {
         ("n", json!(11)),
         ("response_format", json!("url")),
     ] {
-        refused(
-            &slot,
-            "/v1/images/generations",
-            json!({"prompt": "a", k: v}),
-            k,
-        );
+        gen_refused(&slot, json!({"prompt": "a", k: v}), k);
     }
     let bad = loaded_as(&Arc::new(MockGenerator::default()), |m| {
         m.image = Some(Arc::new(Refusing));
         m.strict = false;
     });
-    refused(
-        &bad,
-        "/v1/images/generations",
-        json!({"prompt": "x", "size": "4x2"}),
-        "size",
+    gen_refused(&bad, json!({"prompt": "x", "size": "4x2"}), "size");
+    gen_refused(&bad, json!({"prompt": "x"}), "prompt");
+
+    let png = Image {
+        width: 2,
+        height: 2,
+        rgba: vec![
+            255, 0, 0, 128, 0, 255, 0, 255, 0, 0, 255, 0, 255, 255, 255, 255,
+        ],
+    }
+    .png()
+    .unwrap();
+    let uri = format!("data:image/png;base64,{}", crate::images::base64(&png));
+    let edit_refused = |body, key| refused(&slot, "/v1/images/edits", body, key);
+    edit_refused(json!({"prompt": "a", "image": [], "size": "4x4"}), "image");
+    edit_refused(
+        json!({"prompt": "a", "image": &uri, "noise_strength": 1.5}),
+        "noise_strength",
     );
-    refused(
-        &bad,
-        "/v1/images/generations",
-        json!({"prompt": "x"}),
-        "prompt",
+    edit_refused(
+        json!({"prompt": "a", "image": {"image": &uri, "strength": 2.0}}),
+        "image",
     );
 }

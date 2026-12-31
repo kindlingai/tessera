@@ -23,6 +23,7 @@ pub mod numerics;
 mod numerics_test;
 pub mod prelude;
 mod print;
+pub mod scatter;
 pub mod stage;
 mod tile;
 pub mod trellis;
@@ -37,9 +38,9 @@ pub use tile::hip as hip_tiles;
 pub const TILE_LANES: usize = 32;
 
 /// Tile lanes for `backend` on a device with `lanes`.
-pub fn tile_lanes(backend: tessera_mem::Backend, lanes: usize) -> usize {
+pub fn tile_lanes(backend: tessera_platform::backend::Backend, lanes: usize) -> usize {
     match backend {
-        tessera_mem::Backend::Rocm if tile::HIP_LANES.contains(&lanes) => lanes,
+        tessera_platform::backend::Backend::Rocm if tile::HIP_LANES.contains(&lanes) => lanes,
         _ => TILE_LANES,
     }
 }

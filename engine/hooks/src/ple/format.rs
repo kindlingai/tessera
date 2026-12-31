@@ -1,8 +1,9 @@
 //! Parallel decoders, fixtures and rank-sharding for host PLE tables.
 
 use std::io;
+use std::sync::Arc;
 use tessera_graph::{Bf16, E4M3, F16};
-use tessera_kv::file_at::RangeCache;
+use tessera_kv::file_at::{RangeCache, advise_random};
 pub use tessera_kv::ple_io::PleShard;
 pub(super) use tessera_kv::ple_io::pad_tail;
 use tessera_mem::fitq;
@@ -42,6 +43,11 @@ pub(super) fn ple_disk_bytes(cfg: &super::PleConfig) -> u64 {
     total
 }
 
+/// Whether split scale spans use OS page cache.
+pub(super) fn buffer_scale_spans(disk_bytes: usize, scale_bytes: usize) -> bool {
+    scale_bytes > 0 && scale_bytes.checked_mul(8).is_some_and(|n| n <= disk_bytes)
+}
+
 /// Returns whether PLE tables exceed host page-cache headroom.
 pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
     if table_bytes < DIRECT_MIN_BYTES {
@@ -56,9 +62,36 @@ pub(super) fn use_direct_io(table_bytes: u64, mem_avail: Option<u64>) -> bool {
     avail < need
 }
 
+/// Returns the host OS page size in bytes.
+#[cfg(target_os = "linux")]
+pub(super) fn os_page_size() -> usize {
+    unsafe extern "C" {
+        fn getpagesize() -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` has no preconditions.
+    let n = unsafe { getpagesize() };
+    usize::try_from(n).ok().filter(|&p| p > 0).unwrap_or(4096)
+}
+
+/// Returns the host OS page size in bytes.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn os_page_size() -> usize {
+    4096
+}
+
+/// Selects `O_DIRECT` on large-page kernels or tight RAM.
+pub(super) fn direct_for_page(table_bytes: u64, mem_avail: Option<u64>, page_bytes: usize) -> bool {
+    if table_bytes < DIRECT_MIN_BYTES {
+        return false;
+    }
+    if page_bytes > super::COALESCE_BYTES as usize {
+        return true;
+    }
+    use_direct_io(table_bytes, mem_avail)
+}
+
 /// Minimum decoded floats before fanning out across worker threads.
 pub(super) const PAR_DECODE_ELEMS: usize = 524_288;
-const MAX_DECODE_THREADS: usize = 16;
 
 #[derive(Clone, Copy)]
 struct OutPtr(*mut f32);
@@ -72,10 +105,7 @@ fn decode_threads(items: usize, dim: usize) -> usize {
         return 1;
     }
     let avail = std::thread::available_parallelism().map_or(1, usize::from);
-    avail
-        .min(MAX_DECODE_THREADS)
-        .min(items.div_ceil(256))
-        .max(1)
+    avail.min(items.div_ceil(256)).max(1)
 }
 
 pub(super) fn decode_hits_par(
@@ -88,35 +118,24 @@ pub(super) fn decode_hits_par(
         t.cache_bytes,
         decode_threads(hits.len(), t.row_dim),
     );
-    let one = |row_id: u64, off: usize, dst: &mut [f32]| {
-        let sc = if t.has_shard_scales {
-            t.shards[t.shard_for(row_id)].fp8_scale
-        } else {
-            t.uniform_scale
-        };
-        t.decode(row_id, &t.data[off..off + cb], sc, dst);
-    };
-    if nt <= 1 {
-        for &(id, off, d) in hits {
-            one(id, off, &mut out[d..d + dim]);
-        }
-        return;
-    }
     for &(_, _, d) in hits {
         assert!(d + dim <= out.len(), "PLE hit output out of bounds");
     }
     let ptr = OutPtr(out.as_mut_ptr());
+    let run = move |part: &[(u64, usize, usize)]| {
+        let p = ptr;
+        for &(id, off, d) in part {
+            // SAFETY: Disjoint `d..d + dim` bounds-checked above.
+            let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
+            t.decode(id, &t.data[off..off + cb], t.row_scale(id), dst);
+        }
+    };
+    if nt <= 1 {
+        return run(hits);
+    }
     std::thread::scope(|s| {
         for part in hits.chunks(hits.len().div_ceil(nt)) {
-            s.spawn(move || {
-                let p = ptr;
-                for &(id, off, d) in part {
-                    // SAFETY: Disjoint `d..d + dim` bounds-checked above.
-                    one(id, off, unsafe {
-                        std::slice::from_raw_parts_mut(p.0.add(d), dim)
-                    });
-                }
-            });
+            s.spawn(move || run(part));
         }
     });
 }
@@ -148,31 +167,29 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
             t.decode(id, &t.read_buf[rel..rel + t.cache_bytes], sc, dst);
         }
     };
-    if nt <= 1 {
-        for s in &t.spans {
-            let (st, en, bo) = (s.span.start, s.span.end, s.span.buf_off);
-            let (r0, sc) = (t.misses[st].0, t.shards[s.shard_idx].fp8_scale);
-            for &(id, d) in &t.misses[st..en] {
-                one(
-                    s,
-                    id,
-                    bo + ((id - r0) * rb) as usize,
-                    id - r0,
-                    sc,
-                    &mut out[d..d + dim],
-                );
-            }
-        }
-        return;
-    }
     for &(_, d) in &t.misses {
         assert!(d + dim <= out.len(), "PLE miss output out of bounds");
     }
-    let (ptr, per, mut cur, mut acc) =
-        (OutPtr(out.as_mut_ptr()), t.misses.len().div_ceil(nt), 0, 0);
+    let ptr = OutPtr(out.as_mut_ptr());
+    let run = move |spans: &[super::ShardSpan]| {
+        let p = ptr;
+        for s in spans {
+            let (r0, sc) = (t.misses[s.start].0, t.shards[s.shard_idx].fp8_scale);
+            for &(id, d) in &t.misses[s.start..s.end] {
+                // SAFETY: Disjoint `d..d + dim` bounds-checked above.
+                let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
+                let rel = s.buf_off + ((id - r0) * rb) as usize;
+                one(s, id, rel, id - r0, sc, dst);
+            }
+        }
+    };
+    if nt <= 1 {
+        return run(&t.spans);
+    }
+    let (per, mut cur, mut acc) = (t.misses.len().div_ceil(nt), 0, 0);
     let mut ranges = Vec::with_capacity(nt);
     for (si, s) in t.spans.iter().enumerate() {
-        acc += s.span.end - s.span.start;
+        acc += s.end - s.start;
         if acc >= per || si + 1 == t.spans.len() {
             ranges.push(cur..si + 1);
             (cur, acc) = (si + 1, 0);
@@ -180,18 +197,7 @@ pub(super) fn decode_misses_par(t: &super::TableReader, out: &mut [f32]) {
     }
     std::thread::scope(|sc_t| {
         for range in ranges {
-            sc_t.spawn(move || {
-                let p = ptr;
-                for s in &t.spans[range] {
-                    let (st, en, bo) = (s.span.start, s.span.end, s.span.buf_off);
-                    let (r0, sc) = (t.misses[st].0, t.shards[s.shard_idx].fp8_scale);
-                    for &(id, d) in &t.misses[st..en] {
-                        // SAFETY: Disjoint `d..d + dim` bounds-checked above.
-                        let dst = unsafe { std::slice::from_raw_parts_mut(p.0.add(d), dim) };
-                        one(s, id, bo + ((id - r0) * rb) as usize, id - r0, sc, dst);
-                    }
-                }
-            });
+            sc_t.spawn(move || run(&t.spans[range]));
         }
     });
 }
@@ -390,28 +396,15 @@ impl super::PleStore {
         rank: usize,
         world: usize,
     ) -> io::Result<Vec<f32>> {
-        self.last_warm.clear();
-        if let Some(res) = self.state.take_prefetch_vec(
-            self.bg.as_ref(),
-            rows,
-            filled,
-            None,
-            None,
-            Some((rank, world)),
-        ) {
-            return res;
-        }
-        self.state
-            .reclaim(self.bg.as_ref())
-            .fill_vec(rows, filled, None, None, Some((rank, world)))
+        self.fill_out(rows, filled, None, None, Some((rank, world)), false)
+            .map(super::shard::PrefetchOut::into_f32)
     }
 }
 
 pub(super) fn hash_all_tables<'a>(
     tables: impl IntoIterator<Item = &'a super::PleTable>,
     history: &[i32],
-    pad_token: i32,
-    stop_at_eos: bool,
+    eos: (i32, bool),
     ids: &mut [u64],
 ) {
     let mut off = 0;
@@ -423,9 +416,43 @@ pub(super) fn hash_all_tables<'a>(
             &table.vocab_sizes,
             table.token_map.as_deref(),
             history,
-            (pad_token, stop_at_eos),
+            eos,
             &mut ids[off..off + heads],
         );
         off += heads;
     }
+}
+
+/// Resolves open file handles for `shards`, preferring pinned handles.
+pub(super) fn open_shard_files(
+    shards: &[super::PleShard],
+    open_files: &mut std::collections::HashMap<std::path::PathBuf, Arc<std::fs::File>>,
+) -> std::io::Result<(Vec<Arc<std::fs::File>>, Vec<usize>)> {
+    let mut files = Vec::new();
+    let mut local_idx = std::collections::HashMap::new();
+    let mut indices = Vec::with_capacity(shards.len());
+    for s in shards {
+        let idx = if let Some(f) = &s.file {
+            files.push(Arc::clone(f));
+            files.len() - 1
+        } else if let Some(&i) = local_idx.get(&s.path) {
+            i
+        } else {
+            let file = match open_files.get(&s.path) {
+                Some(f) => Arc::clone(f),
+                None => {
+                    let f = Arc::new(std::fs::File::open(&s.path)?);
+                    advise_random(&f);
+                    open_files.insert(s.path.clone(), Arc::clone(&f));
+                    f
+                }
+            };
+            files.push(file);
+            let i = files.len() - 1;
+            local_idx.insert(s.path.clone(), i);
+            i
+        };
+        indices.push(idx);
+    }
+    Ok((files, indices))
 }

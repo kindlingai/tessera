@@ -5,7 +5,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tessera_engine_settings::Settings;
 
 /// FNV-1a 128-bit offset basis and prime.
 const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -27,12 +26,8 @@ pub(crate) struct DiskCache {
 }
 
 /// Sets the process-wide kernel cache directory and extra flags.
-pub fn configure(settings: &Settings) {
-    let cache = DiskCache::new(settings.kernel_cache.clone(), settings.nvrtc.clone())
-        .with_pack(settings.kernel_pack.clone());
+pub(crate) fn configure(cache: DiskCache) {
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(cache);
-    #[cfg(any(feature = "cuda", feature = "rocm"))]
-    crate::rtc_search::configure(settings);
 }
 
 /// Whether runtime compiles take extra compiler flags.
@@ -222,6 +217,14 @@ impl DiskCache {
         (!bytes.is_empty()).then_some(bytes)
     }
 
+    /// Deletes the Tier-1 local image, if any.
+    #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
+    pub(crate) fn remove(&self, input: CacheKey<'_>, ext: &str) {
+        if let Some(at) = self.path(input, ext) {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+
     /// Reads a Tier-2 prebuilt pack image if present.
     #[cfg_attr(not(any(feature = "cuda", feature = "rocm")), allow(dead_code))]
     pub(crate) fn load_pack(
@@ -260,5 +263,42 @@ impl DiskCache {
             let _ = write_atomic(at, &image);
         }
         Ok(image)
+    }
+}
+
+/// Reusable device buffers. `allocate` zeroes each one it returns.
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+pub struct BufferPool<D: crate::device::Device> {
+    free: Vec<crate::device::DeviceBuffer<D>>,
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl<D: crate::device::Device> Default for BufferPool<D> {
+    fn default() -> Self {
+        Self { free: Vec::new() }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+impl<D: crate::device::Device> BufferPool<D> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn allocate(
+        &mut self,
+        ctx: &D,
+        size: usize,
+    ) -> Result<crate::device::DeviceBuffer<D>, crate::Error> {
+        let buf = match self.free.iter().position(|b| b.size() >= size) {
+            Some(idx) => self.free.swap_remove(idx),
+            None => crate::device::DeviceBuffer::alloc(ctx, size)?,
+        };
+        buf.zero()?;
+        Ok(buf)
+    }
+
+    pub fn release(&mut self, buffer: crate::device::DeviceBuffer<D>) {
+        self.free.push(buffer);
     }
 }

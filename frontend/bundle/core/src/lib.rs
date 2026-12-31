@@ -286,6 +286,7 @@ pub struct Overrides {
     device_embed: bool,
     tree_verify: bool,
     vision_path: Option<PathBuf>,
+    vision_max_tokens: Option<usize>,
     target_vocab: Option<PathBuf>,
     dense_overlay: Option<PathBuf>,
     embed_shape: Option<arch::Shape>,
@@ -332,6 +333,16 @@ impl Overrides {
     /// Explicit sidecar vision checkpoint path, when set.
     pub fn vision_path(&self) -> Option<&Path> {
         self.vision_path.as_deref()
+    }
+
+    /// Caps merged tokens per image below the tower default.
+    pub fn set_vision_max_tokens(&mut self, tokens: usize) {
+        self.vision_max_tokens = Some(tokens);
+    }
+
+    /// Merged-token cap per image, when set.
+    pub fn vision_max_tokens(&self) -> Option<usize> {
+        self.vision_max_tokens
     }
 
     /// Sets an explicit target vocabulary shard override path.
@@ -753,10 +764,7 @@ pub fn offer_for(
     overrides: &Overrides,
 ) -> Result<Box<dyn Offer>, Box<dyn Error + Send + Sync>> {
     let base = tessera_exlr8::open_with_vocab(dir, manifest, overrides.target_vocab())?;
-    match overrides.dense_overlay() {
-        Some(overlay) => Ok(tessera_exlr8::overlay_dense(base, overlay, manifest)?),
-        None => Ok(base),
-    }
+    arch::overlaid(base, overrides.dense_overlay(), manifest)
 }
 
 /// Reads a model directory: `slots` sequences of `context` rows.

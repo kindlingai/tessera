@@ -6,7 +6,7 @@ use crate::{Grid, pause_grid};
 use tessera_gpukit::device::{Device, OVERLAP_LANE};
 use tessera_gpukit::launch::Launch;
 use tessera_lower::Slot;
-use tessera_mem::{Backing, Tensor, View, copy};
+use tessera_mem::{Tensor, View, copy};
 use tessera_run::Error;
 use tessera_run::held::{Held, is_var_weight};
 
@@ -142,20 +142,6 @@ impl<D: Device> IoStage<D> {
         Ok(())
     }
 
-    /// Stages `src` in pinned memory and queues async H2D DMA.
-    #[cfg(test)]
-    pub(crate) fn upload(&mut self, dev_ptr: u64, src: &[u8]) -> Result<bool, Error> {
-        if self.ctx.unified()
-            || src.len() < MIN_STAGE_BYTES
-            || self.ctx.capturing()
-            || !self.ensure(src.len(), None)?
-        {
-            return Ok(false);
-        }
-        self.queue_bytes(dev_ptr, src)?;
-        Ok(true)
-    }
-
     /// Downloads plain `slots` via pinned async DMA with one sync.
     pub(crate) fn download_many(
         &mut self,
@@ -201,7 +187,7 @@ impl<D: Device> IoStage<D> {
             let (buf, end) = (device_buf::<D>(held.get(slot)), off.checked_add(len)?);
             if buf.mapped().is_some()
                 || end > held.span(slot)
-                || slot.start().checked_add(end)? > buf.bytes()
+                || slot.start().checked_add(end)? > buf.size()
             {
                 return None;
             }
@@ -331,7 +317,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             if src.len() == slot.len
                 && !self.ctx.unified()
                 && !self.ctx.capturing()
-                && bytes >= MIN_STAGE_BYTES
+                && (bytes >= MIN_STAGE_BYTES || (bytes > 0 && self.io_stage.borrow().has_pin()))
             {
                 let raw = src.packed()?;
                 if self.io_stage.borrow_mut().upload_spans(
@@ -396,6 +382,39 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
             self.fence.sync(self.ctx)?;
         }
         self.base.held.upload_at(slot, offset, bytes)
+    }
+
+    /// Zeroes a plain slot directly on device, stream-ordered when async.
+    pub(crate) fn zero_slot_staged(
+        &mut self,
+        slot: Slot,
+        mut sum: Grid<'_>,
+    ) -> Result<bool, Error> {
+        self.check_ready()?;
+        if self.ctx.capturing()
+            || slot.form.block() != 1
+            || slot.form.bytes(1) != slot.form.dtype().bytes()
+        {
+            return Ok(false);
+        }
+        let bytes = slot.len * slot.form.dtype().bytes();
+        if bytes == 0 {
+            return Ok(true);
+        }
+        let buf = device_buf::<D>(self.base.held.get(slot));
+        let end = slot.start().checked_add(bytes);
+        if end.is_none_or(|e| e > buf.size()) || bytes > self.base.held.span(slot) {
+            return Ok(false);
+        }
+        let ptr = buf.device_ptr() + slot.start() as u64;
+        if !self.mx4_kn.entries.is_empty() && matches!(slot.form.name(), "mxfp4" | "mxfp4p") {
+            let span = self.base.held.span(slot);
+            self.invalidate_mx4_kn(Some((ptr, span)), &mut sum)?;
+        }
+        self.ctx.queue_zero(ptr, bytes)?;
+        self.base.held.mark_slot_written(slot);
+        self.fence.mark(self.ctx, self.ctx.note_queued());
+        Ok(true)
     }
 
     /// Reads a slot, draining staging on a cache miss.

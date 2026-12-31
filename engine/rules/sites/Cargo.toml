@@ -11,4 +11,5 @@ tessera-graph = { workspace = true }
 tessera-lower = { workspace = true }
 
 [dev-dependencies]
+tessera-lower = { workspace = true, features = ["testing"] }
 tessera-testkit = { workspace = true }
