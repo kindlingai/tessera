@@ -490,6 +490,10 @@ for part in 0..div_ceil(batch, rows) {
     let count = min(rows, batch - start)
     let n = count * picks
     segment {
+        if cores > 1 && mixed == 1 && part > 0 {
+            # Another core can still add the picks before.
+            exchange
+        }
         sort_picks(start * picks, n)
     }
     segment {
