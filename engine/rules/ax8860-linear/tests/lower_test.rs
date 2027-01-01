@@ -5,11 +5,11 @@ use tessera_ax8860::transcode::sqnr_db;
 use tessera_ax8860_axk::testutil::{Parity, bf16_pins, device};
 use tessera_ax8860_linear::{monokernel::*, pack::*, tiling::*};
 use tessera_graph::{
-    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Node, NodeId, Op, Output, PathSeg,
-    Port, Role, Shape, TensorType, View, Weight,
+    DType, Dim, DimExpr, DimName::Rows, Entry, EntryKind, Graph, Op, Output, PathSeg, Port, Role,
+    Shape, TensorType, View, Weight,
 };
 use tessera_lower::{Pins, form::BF16_FORM, form::named, lower};
-use tessera_testkit::graphs::{chain, dense};
+use tessera_testkit::graphs::{chain, dense, push_node};
 
 fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
     let mut p = Parity::new(g, pins);
@@ -33,13 +33,7 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
             .map(|&n| if n == 0 { Rows.into() } else { n.into() });
         TensorType::new(d.collect::<Vec<DimExpr>>(), DType::F32)
     };
-    let (xt, wt, yt, role, numerics) = (ty(xs), ty(ws), ty(ys), Role::Logits, None);
-    let nd = |op, args, ty| Node {
-        op,
-        args,
-        ty,
-        numerics,
-    };
+    let (xt, wt, yt, role) = (ty(xs), ty(ws), ty(ys), Role::Logits);
     let port = |ty| Port { role, ty };
     let mut inputs = vec![port(xt.clone())];
     let w_op = if weight {
@@ -50,19 +44,14 @@ fn matmul_graph(xs: &[u64], ws: &[u64], ys: &[u64], weight: bool) -> Graph {
         inputs.push(port(wt.clone()));
         Op::Input { entry: 0, port: 1 }
     };
-    g.nodes.extend([
-        nd(Op::Input { entry: 0, port: 0 }, vec![], xt),
-        nd(w_op, vec![], wt),
-    ]);
-    let mut w_id = NodeId(1);
+    let x = push_node(&mut g, Op::Input { entry: 0, port: 0 }, vec![], xt);
+    let mut w = push_node(&mut g, w_op, vec![], wt);
     if ws.len() == 2 && xs.len() == 3 {
         let rty = ty(&[xs[0], ys[2], ws[1]]);
         let v = View::Reshape(Shape(rty.shape.0.clone()));
-        g.nodes.push(nd(Op::View(v), vec![w_id], rty));
-        w_id = NodeId(2);
+        w = push_node(&mut g, Op::View(v), vec![w], rty);
     }
-    let node = NodeId(g.nodes.len() as u32);
-    g.nodes.push(nd(Op::Matmul, vec![NodeId(0), w_id], yt));
+    let node = push_node(&mut g, Op::Matmul, vec![x, w], yt);
     let (kind, outputs) = (EntryKind::Forward, vec![Output { role, node }]);
     g.entries.push(Entry {
         kind,
