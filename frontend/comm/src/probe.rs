@@ -99,6 +99,11 @@ impl PeerCap {
         }
     }
 
+    /// True when two or more peers share one known host.
+    pub fn same_host(caps: &[Self]) -> bool {
+        caps.len() >= 2 && caps[0].host != 0 && caps.iter().all(|c| c.host == caps[0].host)
+    }
+
     /// Encodes this record into 22 little-endian bytes.
     pub(crate) fn to_bytes(self) -> [u8; Self::BYTES] {
         let mut out = [0u8; Self::BYTES];
@@ -171,7 +176,7 @@ pub fn choose_sums(want: Sums, caps: &[PeerCap]) -> Sums {
         return Sums::Host;
     }
     let first = caps[0];
-    let same_host = first.host != 0 && caps.iter().all(|c| c.host == first.host);
+    let same_host = PeerCap::same_host(caps);
     let p2p_gpu = matches!(
         first.backend,
         BACKEND_CUDA | BACKEND_ROCM | BACKEND_INTEL | BACKEND_AX8860
@@ -240,15 +245,15 @@ pub fn resolve_link(
 
 /// Measures host transport latency and rate, agreed across ranks.
 pub(crate) fn measure_link(met: &mut dyn Transport) -> Result<LinkInfo, Error> {
-    met.exchange(&[0u8; 1])?;
+    met.exchange_view(&[0u8; 1], &mut |_| {})?;
     let t0 = Instant::now();
-    met.exchange(&[0u8; 1])?;
-    met.exchange(&[0u8; 1])?;
+    met.exchange_view(&[0u8; 1], &mut |_| {})?;
+    met.exchange_view(&[0u8; 1], &mut |_| {})?;
     let lat = (t0.elapsed().as_secs_f64() / 2.0).max(1e-6);
 
     let payload = vec![0u8; PROBE_BYTES];
     let t1 = Instant::now();
-    met.exchange(&payload)?;
+    met.exchange_view(&payload, &mut |_| {})?;
     let transfer = (t1.elapsed().as_secs_f64() - lat).max(1e-6);
     let rate = (PROBE_BYTES as f64 / transfer).clamp(1e6, 1e12);
 

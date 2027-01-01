@@ -15,8 +15,9 @@ use tessera_engine::sums::Sum;
 use tessera_engine::{Engine, Graph, Grid, Knobs, MoeShard, Place, Recipe, Settings};
 use tessera_frontend_comm::mentat::{ClusterSession, MentatConfig, ResolvedCluster, ShapeMode};
 use tessera_frontend_comm::{
-    LinkInfo, Sums, arx_sums, choose_sums, exchange_caps, grid, join_with_round, meet, p2p, ports,
-    resident, resolve_link, sockets, sockets_within, sum_wire_flag, sums_flag,
+    HostLink, LinkInfo, Shared, Sums, arx_sums, choose_sums, exchange_caps, grid, host_link_flag,
+    join_with_round, meet, p2p, ports, resident, resolve_link, sockets, sockets_within,
+    sum_wire_flag, sums_flag, upgrade_shm,
 };
 use tessera_frontend_settings::MentatEnv;
 
@@ -24,6 +25,7 @@ use tessera_frontend_settings::MentatEnv;
 pub const FLAGS: &str = "[--rank <n> --peers <ip:port>,... [--parts <a>,<b>,...] \
 [--verbs <dev>[:<gid>],... [--verbs-pair <a>-<b>,...=<dev>,...] | --ring <prev>,.../<next>,...] \
 [--sums auto|host|grid|arx|p2p|whole] \
+[--host-link auto|tcp|shm] \
 [--sum-wire f32|bf16|f16|fp8] [--tclass <0-255>] [--moe ep|ep+<n>|tp|tp<n>] \
 [--mentat <addr> [--group <name>] [--ranks <n>] [--head <ip|host>] \
 [--mentat-shape mesh|ring] [--peer-port <port>] [--join-timeout <secs>]]]";
@@ -147,6 +149,8 @@ pub struct Ranks {
     tclass: u8,
     /// How sums run across ranks.
     sums: Sums,
+    /// Host transport used without RDMA fabric.
+    host_link: HostLink,
     /// The dtype unpinned sums' parts cross as. `None`: the transport's.
     sum_wire: Option<DType>,
     /// The recipe's resident grid runs each step, sums inside.
@@ -176,6 +180,7 @@ impl Ranks {
                     | "--peers"
                     | "--parts"
                     | "--sums"
+                    | "--host-link"
                     | "--sum-wire"
                     | "--moe"
                     | "--verbs"
@@ -221,6 +226,7 @@ impl Ranks {
             }
             "--sums" if value == "whole" => self.whole = true,
             "--sums" => self.sums = sums_flag(value)?,
+            "--host-link" => self.host_link = host_link_flag(value)?,
             "--sum-wire" => self.sum_wire = Some(sum_wire_flag(value)?),
             "--moe" => {
                 self.moe = match value {
@@ -677,6 +683,9 @@ impl Ranks {
             }
             (Sums::Host | Sums::Auto, _) => Grids::None,
         };
+        if fabric.is_none() {
+            met = upgrade_shm(met, &caps, self.host_link).map_err(|e| e.to_string())?;
+        }
         let link = resolve_link(&mut *met, chosen, &caps, fabric).map_err(|e| e.to_string())?;
         if self.rank == 0 {
             self.log_comms(auto, chosen, &grids, link);
@@ -823,27 +832,6 @@ impl Ranks {
     }
 }
 
-/// One transport shared between `[sums, control]` holders taking turns.
-pub(crate) struct SharedControl(pub(crate) Rc<RefCell<Box<dyn Transport>>>);
-
-impl Transport for SharedControl {
-    fn rank(&self) -> u32 {
-        self.0.borrow().rank()
-    }
-
-    fn ranks(&self) -> u32 {
-        self.0.borrow().ranks()
-    }
-
-    fn max_exchange(&self) -> Option<usize> {
-        self.0.borrow().max_exchange()
-    }
-
-    fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, CommError> {
-        self.0.borrow_mut().exchange(mine)
-    }
-}
-
 /// How `[sums, control]` transports attach to `fabric` alongside `grids`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlMode {
@@ -888,10 +876,7 @@ fn connect_links(
             let ctl =
                 ControlTransport::new(verbs, met, CONTROL_MAX_INLINE).map_err(|e| e.to_string())?;
             let shared: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
-            Ok([
-                Box::new(SharedControl(shared.clone())),
-                Box::new(SharedControl(shared)),
-            ])
+            Ok([Box::new(Shared(shared.clone())), Box::new(Shared(shared))])
         }
     }
 }

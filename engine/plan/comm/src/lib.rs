@@ -188,15 +188,6 @@ pub fn summed<'a>(parts: impl Iterator<Item = &'a [f32]>, wire: impl Fn(f32) -> 
     sum
 }
 
-/// The slice `range` of parts summed in rank order.
-pub fn summed_slice<'a>(
-    parts: impl Iterator<Item = &'a [f32]>,
-    range: std::ops::Range<usize>,
-    wire: impl Fn(f32) -> f32,
-) -> Vec<f32> {
-    summed(parts.map(|p| &p[range.clone()]), wire)
-}
-
 /// Wire dtype sent on host transport for `src` and `wire`.
 pub fn wire_dtype(src: DType, wire: DType) -> DType {
     match (src, wire) {

@@ -467,6 +467,10 @@
           "takes": true
         },
         {
+          "flag": "--host-link",
+          "takes": true
+        },
+        {
           "flag": "--sum-wire",
           "takes": true
         },
@@ -954,6 +958,10 @@
         },
         {
           "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--host-link",
           "takes": true
         },
         {
@@ -1533,6 +1541,10 @@
           "takes": true
         },
         {
+          "flag": "--host-link",
+          "takes": true
+        },
+        {
           "flag": "--sum-wire",
           "takes": true
         },
@@ -1996,6 +2008,10 @@
         },
         {
           "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--host-link",
           "takes": true
         },
         {
@@ -2560,6 +2576,10 @@
         },
         {
           "flag": "--sums",
+          "takes": true
+        },
+        {
+          "flag": "--host-link",
           "takes": true
         },
         {
@@ -3360,6 +3380,10 @@
             },
             {
               "flag": "--sums",
+              "takes": true
+            },
+            {
+              "flag": "--host-link",
               "takes": true
             },
             {

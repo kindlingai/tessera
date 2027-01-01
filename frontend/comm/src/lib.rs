@@ -24,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tessera_engine::arx;
 use tessera_engine::comm::{
-    ArxLink, Error, Fabric, RoundLimit, Shm, Sockets, Transport, Verbs, VerbsLink,
+    ArxLink, Error, Fabric, RoundLimit, Shm, ShmBus, Sockets, Transport, Verbs, VerbsLink,
 };
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::p2p;
@@ -58,7 +58,7 @@ pub fn meet(rank: u32, addrs: &[SocketAddr], listen: Option<SocketAddr>) -> Resu
 }
 
 /// One transport with two holders. They take turns.
-struct Shared(Rc<RefCell<Box<dyn Transport>>>);
+pub struct Shared(pub Rc<RefCell<Box<dyn Transport>>>);
 
 impl Transport for Shared {
     fn rank(&self) -> u32 {
@@ -69,8 +69,90 @@ impl Transport for Shared {
         self.0.borrow().ranks()
     }
 
+    fn max_exchange(&self) -> Option<usize> {
+        self.0.borrow().max_exchange()
+    }
+
+    fn alive(&self) -> bool {
+        self.0.borrow().alive()
+    }
+
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         self.0.borrow_mut().exchange(mine)
+    }
+
+    fn exchange_view(
+        &mut self,
+        mine: &[u8],
+        on_parts: &mut dyn FnMut(&[&[u8]]),
+    ) -> Result<(), Error> {
+        self.0.borrow_mut().exchange_view(mine, on_parts)
+    }
+}
+
+/// Host transport used when RDMA fabric is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HostLink {
+    #[default]
+    Auto = 0,
+    Tcp = 1,
+    Shm = 2,
+}
+
+/// Parses `--host-link auto|tcp|shm`.
+pub fn host_link_flag(value: &str) -> Option<HostLink> {
+    match value {
+        "auto" => Some(HostLink::Auto),
+        "tcp" => Some(HostLink::Tcp),
+        "shm" => Some(HostLink::Shm),
+        _ => None,
+    }
+}
+
+/// Upgrades same-host `met` to shared memory per `mode`.
+pub fn upgrade_shm(
+    mut met: Box<dyn Transport>,
+    caps: &[PeerCap],
+    mode: HostLink,
+) -> Result<Box<dyn Transport>, Error> {
+    if !PeerCap::same_host(caps) {
+        if mode == HostLink::Shm {
+            return Err(Error::Fit(
+                "--host-link shm requires ranks on one host".into(),
+            ));
+        }
+        return Ok(met);
+    }
+    let votes = met.exchange(&[mode as u8])?;
+    let any_tcp = votes.iter().any(|v| v.as_slice() == [HostLink::Tcp as u8]);
+    let any_shm = votes.iter().any(|v| v.as_slice() == [HostLink::Shm as u8]);
+    if any_tcp && any_shm {
+        return Err(Error::Fit(
+            "ranks disagree on --host-link (shm and tcp)".into(),
+        ));
+    }
+    if any_tcp {
+        return Ok(met);
+    }
+    // Disable round timeout. Socket guard detects dead peers.
+    match ShmBus::<Box<dyn Transport>>::connect(&mut *met, 0, RoundLimit::from_secs(0)) {
+        Ok(bus) => {
+            if bus.rank() == 0 {
+                eprintln!(
+                    "rank 0: host collectives upgraded to shared memory ({} KiB slots)",
+                    bus.slot_bytes() / 1024
+                );
+            }
+            Ok(Box::new(bus.with_guard(met)))
+        }
+        Err(e) if any_shm => Err(e),
+        Err(e) => {
+            if met.rank() == 0 {
+                eprintln!("rank 0: shared memory unavailable ({e}), keeping tcp");
+            }
+            Ok(met)
+        }
     }
 }
 
