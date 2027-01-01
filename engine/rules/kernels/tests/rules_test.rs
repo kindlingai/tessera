@@ -458,4 +458,23 @@ fn wide_entry_wants() {
         matches!(err, Error::Unsupported(Unsupported::Wants(0))),
         "{err}"
     );
+    // Logits at 0 works; taps at 1..32 refused.
+    let m = Model::new(vec![Dim::bounded(Rows, 4), Dim::bounded(Context, 8)]);
+    let [x] = m.entry(EntryKind::Forward, [floats([Rows, Context])]);
+    let outs: Vec<_> = (0..33).map(|k| x.scale(k as f32 + 1.0)).collect();
+    let roles: Vec<_> = outs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (if i == 0 { Role::Logits } else { Role::Tokens }, t))
+        .collect();
+    let tapped = m.finish_many(&roles);
+    assert_eq!(
+        lower(&tapped, Wants::role(&tapped, 0, Role::Logits)).unwrap(),
+        1
+    );
+    let taps_err = lower(&tapped, Wants::role(&tapped, 0, Role::Tokens)).unwrap_err();
+    assert!(
+        matches!(taps_err, Error::Unsupported(Unsupported::Wants(0))),
+        "{taps_err}"
+    );
 }
