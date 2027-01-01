@@ -769,28 +769,23 @@ pub fn repack_hidden(
     let Some(form) = weight else {
         return Ok(hidden);
     };
-    let (weights, pins) = repack_graph(
+    let (p1, dev) = (Parts::even(1), default_device());
+    (hidden.weights, hidden.pins) = repack_graph(
         &hidden.graph,
         hidden.weights,
         Some(hidden.pins),
         (Some(form), None, None),
-        &Parts::even(1),
+        &p1,
         MoeShard::Ep,
-        &default_device(),
+        &dev,
     )?;
-    hidden.weights = weights;
-    hidden.pins = pins;
     Ok(hidden)
 }
 
 /// Repacks an untied float `head` projection of `bundle` into `form`.
-pub fn repack_head(
-    bundle: crate::Bundle,
-    form: &str,
-    ranks: usize,
-) -> Result<crate::Bundle, Failure> {
+pub fn repack_head(b: crate::Bundle, form: &str, ranks: usize) -> Result<crate::Bundle, Failure> {
     repack_weights(
-        bundle,
+        b,
         None,
         Some(form),
         &Parts::even(ranks.max(1)),
@@ -974,15 +969,8 @@ pub fn repack_draft(
         return Ok((weights, pins));
     };
     let forms = (Some(spec.as_str()), Some("native"), None);
-    repack_graph(
-        graph,
-        weights,
-        Some(pins),
-        forms,
-        parts,
-        moe,
-        &default_device(),
-    )
+    let dev = default_device();
+    repack_graph(graph, weights, Some(pins), forms, parts, moe, &dev)
 }
 
 /// Applies overlays and optional weight dtype repacking.
