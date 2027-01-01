@@ -161,7 +161,7 @@ fn visit(
     (format, cores): (usize, usize),
 ) -> Option<(&'static str, usize, usize)> {
     // One row of bf16 is faster without the sort.
-    if format == 0 && site.rows == 1 {
+    if format == 0 && site.rows == 1 && site.first.from.is_none() {
         return None;
     }
     let facts = first_bytes(site, format)?;
@@ -262,6 +262,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("up_high", Const::Value(clamp.up[1])),
         ]);
     }
+    if let Some(from) = site.first.from {
+        params.push(("ranged", 1));
+        limits.extend([
+            ("first_id", Const::Value(from as f32)),
+            ("expert_count", Const::Value(site.count as f32)),
+            ("last_expert", Const::Value((site.count - 1) as f32)),
+        ]);
+    }
     if let Some(down) = site.down {
         params.extend([("inner", site.middle), ("down_rows", down.stride)]);
         params.push(("down_at", down.offset));
@@ -274,6 +282,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
     let (text, rows, scratch) = match visit(tree, &site, &params, &limits, (format, cores)) {
         Some(built) => built,
+        // The other kernel needs all matrices of a set.
+        None if site.first.from.is_some() => return None,
         None => {
             let (text, rows) = each_pick(tree, &site, &params, &limits)?;
             (text, rows, between)

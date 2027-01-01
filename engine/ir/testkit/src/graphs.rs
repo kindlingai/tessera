@@ -879,6 +879,17 @@ pub fn with_stage(mut g: Graph, stage: Stage, extra_ty: Option<TensorType>) -> G
     g
 }
 
+/// Splits each set of matrices between ranks.
+pub fn with_split_picks(mut g: Graph) -> Graph {
+    for n in g.nodes.iter_mut().filter(|n| n.ty.rank() == 3) {
+        if let Op::Weight(w) = n.op {
+            n.ty.placement = tessera_graph::Placement::split(0);
+            g.weights[w as usize].ty.placement = tessera_graph::Placement::split(0);
+        }
+    }
+    g
+}
+
 /// `g` with its first input read as bf16.
 pub fn with_bf16_x(g: Graph) -> Graph {
     with_bf16_input(g, 0)

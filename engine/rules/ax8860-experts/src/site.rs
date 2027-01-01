@@ -11,6 +11,8 @@ pub struct Set {
     /// Rows of one matrix, and the first used row.
     pub stride: usize,
     pub offset: usize,
+    /// The first id, if other ranks have more.
+    pub from: Option<usize>,
 }
 
 /// Limits of both branches of a SiLU gate.
@@ -65,7 +67,7 @@ pub struct Experts {
     pub own_inputs: bool,
 }
 
-/// A picked product with the matrices of this rank only.
+/// A picked product with its set and ids.
 fn picked(tree: &Tree, at: T) -> Option<(Matmul, Set, T)> {
     let site: Matmul = tree.site(at)?;
     let pick = site.picked?;
@@ -73,8 +75,9 @@ fn picked(tree: &Tree, at: T) -> Option<(Matmul, Set, T)> {
         w: site.w,
         stride: pick.stride,
         offset: pick.offset,
+        from: pick.first,
     };
-    pick.first.is_none().then_some((site, set, pick.ids))
+    Some((site, set, pick.ids))
 }
 
 impl Experts {
@@ -106,7 +109,7 @@ impl Experts {
             && site.ids == ids
             && last.picked?.repeat == 1
         {
-            let same = last.picked?.count == site.count;
+            let same = last.picked?.count == site.count && set.from == site.first.from;
             return same.then_some(Self {
                 outputs: last.n,
                 down: Some(set),
@@ -169,7 +172,10 @@ impl Experts {
             up: range,
         });
         let (gate, up) = (Self::plain(tree, bent)?, Self::plain(tree, up)?);
-        let shape = |s: &Self| (s.x, s.ids, s.count, s.outputs, s.own_inputs);
+        let shape = |s: &Self| {
+            let set = (s.count, s.first.from);
+            (s.x, s.ids, set, s.outputs, s.own_inputs)
+        };
         (shape(&gate) == shape(&up)).then_some(Self {
             up: Some(up.first),
             clamp,
