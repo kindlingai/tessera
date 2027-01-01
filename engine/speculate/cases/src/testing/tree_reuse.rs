@@ -13,7 +13,7 @@ use tessera_engine::testing::{
 };
 use tessera_engine::{Engine, Event, Recipe, Request, SpecStats};
 use tessera_engine_cases::testing::ranks_state::{ring_config, ring_recipe};
-use tessera_engine_cases::testing::tp_host_kv::lose_store;
+use tessera_engine_cases::testing::tp_host_kv::{Doomed, lose_store};
 use tessera_graph::Graph;
 use tessera_lower::{Pins, form::F32_FORM};
 use tessera_models::{dflash, ds41};
@@ -162,16 +162,22 @@ pub fn ring_store_fork() {
 /// Two TP ranks reuse or lose their stored rings.
 pub fn ring_store_ranks() {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
-    let dir = Scratch::new("dflash-ring-ranks");
-    let run = |loser: Option<u32>, asks: &[(&[u32], usize)]| {
+    let (dir, doomed) = (Scratch::new("dflash-ring-ranks"), Doomed::default());
+    let run = |asks: &[&[u32]]| {
         let open = |rank: u32, sums: Sockets, ctl: Sockets| {
             let [ts, ds] = Drafter::share_transport(Box::new(sums));
             let (at, place, ctl) = ((&rec, &s), two_place(true), Box::new(ctl));
             let mut te = Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, ctl).unwrap();
             te.load(&float_weights(&tg, 7)).unwrap();
-            let at = dir.join(format!("r{rank}"));
-            attach_ssd(&mut te, &at);
-            lose_store(&mut te, (loser == Some(rank)).then_some(at));
+            attach_ssd(&mut te, &dir.join(format!("r{rank}")));
+            lose_store(
+                &mut te,
+                if rank == 0 {
+                    doomed.clone()
+                } else {
+                    Doomed::default()
+                },
+            );
             let (d_rec, place) = (Recipe::default(), two_place(false));
             let at = (&d_rec, &s);
             let mut dr =
@@ -180,19 +186,27 @@ pub fn ring_store_ranks() {
             (te, dr)
         };
         let lead = |(te, dr): &mut (Engine, Drafter)| {
-            let got = ring_answers(&mut ring_batch(te, dr), asks);
+            let mut b = ring_batch(te, dr);
+            let ask = |(i, &p): (usize, &&[u32])| {
+                // Rank 0 loses its store during the fourth ask.
+                *doomed.lock().unwrap() = (i == 3).then(|| dir.join("r0"));
+                ring_answers(&mut b, &[(p, 4)]).remove(0)
+            };
+            let got: Vec<_> = asks.iter().enumerate().map(ask).collect();
+            drop(b);
             te.dismiss().unwrap();
             got
         };
         ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
     };
-    // A state stored by another case would hide the loss.
-    let long = [5, 7].map(|by| ring_prompt(193, by));
-    let cold = run(None, &[(&long[0], 4), (&long[1], 4)]);
-    for ((p, c), loser) in zip(zip(&long, cold), [None, Some(0)]) {
-        let got = run(loser, &[(&p[..65], 4), (p, 4)]);
-        assert_eq!((c.0, got[0].0), (0, 0));
-        assert_eq!(got[1].0 == 192, loser.is_none(), "kept {}", got[1].0);
-        assert!(same(&got[1].1, &c.1), "{loser:?}");
-    }
+    let [x, y] = [5, 7].map(|by| ring_prompt(193, by));
+    let cold = run(&[&x, &y]);
+    let warm = run(&[&x[..65], &x, &y[..65], &y]);
+    assert_eq!(
+        [&cold[0], &cold[1], &warm[0], &warm[2]].map(|a| a.0),
+        [0; 4]
+    );
+    assert_eq!((warm[1].0, warm[3].0 == 192), (192, false));
+    assert!(same(&warm[1].1, &cold[0].1) && same(&warm[3].1, &cold[1].1));
+    assert!(doomed.lock().unwrap().is_none());
 }

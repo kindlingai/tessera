@@ -49,7 +49,7 @@ pub(super) struct SharedState {
     done: AtomicUsize,
     host_live: Mutex<HashSet<u32>>,
     /// Store files to delete after the next page upload.
-    lose: Mutex<Option<PathBuf>>,
+    lose: Doomed,
 }
 
 impl SharedState {
@@ -59,7 +59,7 @@ impl SharedState {
             opened: Mutex::new(Vec::new()),
             done: AtomicUsize::new(0),
             host_live: Mutex::new(HashSet::new()),
-            lose: Mutex::new(None),
+            lose: Doomed::default(),
         })
     }
 }
@@ -99,10 +99,13 @@ impl SpyRun {
     }
 }
 
-/// Wrap every rank. Deletes `dir` after the next page upload.
-pub fn lose_store(eng: &mut Engine, dir: Option<PathBuf>) {
-    let shared = SharedState::new();
-    *shared.lose.lock().unwrap() = dir;
+/// A store directory to delete at the next page upload.
+pub type Doomed = Arc<Mutex<Option<PathBuf>>>;
+
+/// Wrap every rank. Its next page upload deletes `dir`.
+pub fn lose_store(eng: &mut Engine, dir: Doomed) {
+    let mut shared = SharedState::new();
+    Arc::get_mut(&mut shared).unwrap().lose = dir;
     SpyRun::wrap(eng, 0, 0, Fault::None, false, shared);
 }
 

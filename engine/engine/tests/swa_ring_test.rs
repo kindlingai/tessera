@@ -2,9 +2,9 @@
 
 use tessera_engine::kv::KvConfig;
 use tessera_engine::testing::{
-    answer, batch_events, collect_ids, host_settings, kept_k, open_engine, req, row, step_feeds,
+    ask_scored, batch_events, collect_ids, host_settings, kept_k, open_engine, row, step_feeds,
 };
-use tessera_engine::{Batch, Engine, Event, Fair, Recipe, Request};
+use tessera_engine::{Batch, Engine, Fair, Recipe};
 use tessera_engine_hooks::Hooks;
 use tessera_graph::DimName::{Context, HeadDim, Heads, KvHeads, Rows, Seqs};
 use tessera_graph::Role::{Logits, Positions, Slots, Tokens};
@@ -239,23 +239,6 @@ fn swa_rewind_retune() {
     assert!(!eng.retune(&wider).unwrap() && !eng.retune(&def).unwrap());
 }
 
-/// Kept rows, ids and logprobs of one answer.
-fn ask(b: &mut Batch, toks: &[u32], n: usize) -> (Option<usize>, Vec<u32>, Vec<f32>) {
-    let logprobs = Some(0);
-    let ev = answer(
-        b,
-        Request {
-            logprobs,
-            ..req(toks, n)
-        },
-    );
-    let lp = ev.iter().filter_map(|e| match e {
-        Event::Logprob(l) => Some(l.logprob),
-        _ => None,
-    });
-    (kept_k(&ev), collect_ids(&ev), lp.collect())
-}
-
 #[test]
 fn ring_store_restore() {
     let (_, g, w) = ds41_graph(512, 64, true);
@@ -276,7 +259,7 @@ fn ring_store_restore() {
             // An answer of 66 outlasts the 64 spare ring rows.
             [(129, 66), (257, 4)].map(|(n, max)| {
                 let prompt: Vec<u32> = (0..n).map(|i| (i * 5 + n) % 50 + 1).collect();
-                ask(&mut b, &prompt, max)
+                ask_scored(&mut b, &prompt, max)
             })
         };
         let (cold, warm) = (run(), run());
