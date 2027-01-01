@@ -12,6 +12,8 @@ use tessera_engine::testing::{
     collect_ids, float_weights, gen_events, host_settings, open_engine, req, two_place,
 };
 use tessera_engine::{Engine, Event, Recipe, Request, SpecStats};
+use tessera_engine_cases::testing::ranks_state::{ring_config, ring_recipe};
+use tessera_engine_cases::testing::tp_host_kv::lose_store;
 use tessera_graph::Graph;
 use tessera_lower::{Pins, form::F32_FORM};
 use tessera_models::{dflash, ds41};
@@ -89,11 +91,7 @@ const RING_CTX: usize = 512;
 
 /// DS4.1 target with 64-row rings and a windowed drafter.
 fn ring_graphs() -> (Graph, Graph) {
-    let mut c = ds41::Config::ds41_small();
-    (c.stack.max_seqs, c.stack.max_context, c.sliding_window) = (2, RING_CTX as u64, 64);
-    (c.stack.hidden, c.stack.ffn, c.shared_ffn) = (64, 64, 64);
-    (c.experts, c.stack.heads, c.stack.head_dim) = (4, 4, 16);
-    (c.rope, c.q_latent, c.o_groups, c.o_rank) = (4, 8, 2, 8);
+    let mut c = ring_config(RING_CTX as u64);
     let st = &c.stack;
     // DS4.1 taps read layer inputs, so layer 4 has none.
     let spec = target_spec(st.vocab, st.hidden, st.layers - 1, false);
@@ -101,17 +99,6 @@ fn ring_graphs() -> (Graph, Graph) {
     d.sliding_window = Some(16);
     c.stack.taps = d.tap_layers();
     (ds41::stepper::<ds41::Moe>(&c), dflash::stepper::<Norm>(&d))
-}
-
-fn ring_recipe() -> Recipe {
-    let mut rec = Recipe {
-        kept: Engine::paged_layout(),
-        ..Recipe::default()
-    };
-    for (k, v) in [("kv:ring_chunk", 24_576), ("kv:ring_slack", 64)] {
-        rec.shape.set(k, v).unwrap();
-    }
-    rec
 }
 
 /// Attaches an SSD store in `dir` that outlives the engine.
@@ -167,33 +154,43 @@ pub fn ring_store_restore() {
     assert!(same(&forked[1].1, &plain[0].1));
 }
 
-/// Each of 2 TP ranks restores its own stored rings.
+/// Two TP ranks reuse or lose their stored rings.
 pub fn ring_store_ranks() {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
-    let dir = Scratch::new("dflash-ring-ranks");
-    let open = |rank: u32, sums: Sockets, ctl: Sockets| {
-        let [ts, ds] = Drafter::share_transport(Box::new(sums));
-        let (at, place) = ((&rec, &s), two_place(true));
-        let mut te =
-            Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, Box::new(ctl)).unwrap();
-        te.load(&float_weights(&tg, 7)).unwrap();
-        attach_ssd(&mut te, &dir.join(format!("r{rank}")));
-        let (d_rec, place) = (Recipe::default(), two_place(false));
-        let at = (&d_rec, &s);
-        let mut dr = Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
-        dr.load(&float_weights(&dg, 11)).unwrap();
-        (te, dr)
-    };
-    let asked = ring_prompt(256, 5);
-    let run = || {
-        let lead = |(te, dr): &mut (Engine, Drafter)| {
-            let got = ring_answers(&mut ring_batch(te, dr), &[(&asked, 8)]).remove(0);
-            te.dismiss().unwrap();
-            got
+    let long = ring_prompt(256, 5);
+    for loser in [None, Some(0)] {
+        let dir = Scratch::new("dflash-ring-ranks");
+        let run = |loser: Option<u32>, asks: &[(&[u32], usize)]| {
+            let open = |rank: u32, sums: Sockets, ctl: Sockets| {
+                let [ts, ds] = Drafter::share_transport(Box::new(sums));
+                let (at, place, ctl) = ((&rec, &s), two_place(true), Box::new(ctl));
+                let mut te = Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, ctl).unwrap();
+                te.load(&float_weights(&tg, 7)).unwrap();
+                let at = dir.join(format!("r{rank}"));
+                attach_ssd(&mut te, &at);
+                lose_store(&mut te, (loser == Some(rank)).then_some(at));
+                let (d_rec, place) = (Recipe::default(), two_place(false));
+                let at = (&d_rec, &s);
+                let mut dr =
+                    Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
+                dr.load(&float_weights(&dg, 11)).unwrap();
+                (te, dr)
+            };
+            let lead = |(te, dr): &mut (Engine, Drafter)| {
+                let got = ring_answers(&mut ring_batch(te, dr), asks);
+                te.dismiss().unwrap();
+                got
+            };
+            ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
         };
-        ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
-    };
-    let (cold, warm) = (run(), run());
-    assert_eq!((cold.0, warm.0), (0, 192));
-    assert!(same(&warm.1, &cold.1));
+        let cold = run(None, &[(&long, 8)]).remove(0);
+        if loser.is_none() {
+            let warm = run(None, &[(&long, 8)]).remove(0);
+            assert_eq!((cold.0, warm.0), (0, 192));
+            assert!(same(&warm.1, &cold.1));
+        }
+        let after = run(loser, &[(&long[..100], 8), (&long, 8)]).remove(1);
+        assert_eq!(after.0 == 192, loser.is_none(), "kept {}", after.0);
+        assert!(same(&after.1, &cold.1), "{loser:?}");
+    }
 }

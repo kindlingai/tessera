@@ -49,7 +49,7 @@ pub(super) struct SharedState {
     done: AtomicUsize,
     host_live: Mutex<HashSet<u32>>,
     /// Store files to delete after the next page upload.
-    pub(super) lose: Mutex<Option<PathBuf>>,
+    lose: Mutex<Option<PathBuf>>,
 }
 
 impl SharedState {
@@ -97,6 +97,13 @@ impl SpyRun {
             })
         });
     }
+}
+
+/// Wrap every rank. Deletes `dir` after the next page upload.
+pub fn lose_store(eng: &mut Engine, dir: Option<PathBuf>) {
+    let shared = SharedState::new();
+    *shared.lose.lock().unwrap() = dir;
+    SpyRun::wrap(eng, 0, 0, Fault::None, false, shared);
 }
 
 macro_rules! fwd_spy {
