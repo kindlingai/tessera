@@ -3772,6 +3772,7 @@ name = "tessera-engine-comm"
 version = "0.1.0"
 dependencies = [
  "tessera-dl",
+ "tessera-graph",
  "tessera-hostmem",
  "tessera-ibv",
  "tessera-mem",

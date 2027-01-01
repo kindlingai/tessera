@@ -35,12 +35,14 @@ pub use control::{CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport};
 pub use fabric::{Fabric, Port};
 pub use link::{Blocking, Link, Put, Span, exchange_regions};
 pub use memory::Memory;
-pub use shm::{Shm, ShmLink};
+pub use shm::{Shm, ShmBus, ShmConfig, ShmLink};
 pub use sockets::Sockets;
 pub use tessera_hostmem::{Backed, Error, HostPool};
 pub use tessera_mem::{Reader, Writer};
 pub use verbs::{RoundLimit, Verbs};
 pub use verbs_link::VerbsLink;
+
+use tessera_graph::{Bf16, DType, E4M3, F16};
 
 /// Moves bytes between ranks. One round trip per call.
 pub trait Transport {
@@ -50,8 +52,23 @@ pub trait Transport {
     fn max_exchange(&self) -> Option<usize> {
         None
     }
+    /// False if a peer connection closed or failed.
+    fn alive(&self) -> bool {
+        true
+    }
     /// Every rank's bytes, in rank order, `mine` among them.
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error>;
+    /// Exchanges `mine` and exposes peer slices without copying.
+    fn exchange_view(
+        &mut self,
+        mine: &[u8],
+        on_parts: &mut dyn FnMut(&[&[u8]]),
+    ) -> Result<(), Error> {
+        let owned = self.exchange(mine)?;
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        on_parts(&refs);
+        Ok(())
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Box<T> {
@@ -67,8 +84,20 @@ impl<T: Transport + ?Sized> Transport for Box<T> {
         (**self).max_exchange()
     }
 
+    fn alive(&self) -> bool {
+        (**self).alive()
+    }
+
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         (**self).exchange(mine)
+    }
+
+    fn exchange_view(
+        &mut self,
+        mine: &[u8],
+        on_parts: &mut dyn FnMut(&[&[u8]]),
+    ) -> Result<(), Error> {
+        (**self).exchange_view(mine, on_parts)
     }
 }
 
@@ -166,6 +195,262 @@ pub fn summed_slice<'a>(
     wire: impl Fn(f32) -> f32,
 ) -> Vec<f32> {
     summed(parts.map(|p| &p[range.clone()]), wire)
+}
+
+/// Wire dtype sent on host transport for `src` and `wire`.
+pub fn wire_dtype(src: DType, wire: DType) -> DType {
+    match (src, wire) {
+        (DType::F32, DType::Bf16 | DType::F16 | DType::Fp8) => wire,
+        (DType::Bf16, DType::F16 | DType::Fp8) => wire,
+        (DType::F16, DType::Bf16 | DType::Fp8) => wire,
+        _ => src,
+    }
+}
+
+#[inline(always)]
+fn load_f32(b: [u8; 4]) -> f32 {
+    f32::from_le_bytes(b)
+}
+
+#[inline(always)]
+fn load_bf16(b: [u8; 2]) -> f32 {
+    Bf16(u16::from_le_bytes(b)).to_f32()
+}
+
+#[inline(always)]
+fn load_f16(b: [u8; 2]) -> f32 {
+    F16(u16::from_le_bytes(b)).to_f32()
+}
+
+#[inline(always)]
+fn load_fp8(b: [u8; 1]) -> f32 {
+    E4M3(b[0]).to_f32()
+}
+
+/// Narrows `bytes` from `src` to `wire`, or `None` if unchanged.
+pub fn pack_wire(bytes: &[u8], src: DType, wire: DType) -> Option<Vec<u8>> {
+    const F16_TOP: f32 = 65504.0;
+    let dst = wire_dtype(src, wire);
+    if dst == src {
+        return None;
+    }
+    let out = match (src, dst) {
+        (DType::F32, DType::Bf16) => {
+            let chunks = bytes.as_chunks::<4>().0;
+            let mut out = vec![0u8; chunks.len() * 2];
+            for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunks) {
+                *d = Bf16::from(load_f32(s)).0.to_le_bytes();
+            }
+            out
+        }
+        (DType::F32, DType::F16) => {
+            let chunks = bytes.as_chunks::<4>().0;
+            let mut out = vec![0u8; chunks.len() * 2];
+            for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunks) {
+                *d = F16::from(load_f32(s).clamp(-F16_TOP, F16_TOP))
+                    .0
+                    .to_le_bytes();
+            }
+            out
+        }
+        (DType::F32, DType::Fp8) => {
+            let chunks = bytes.as_chunks::<4>().0;
+            let mut out = Vec::with_capacity(chunks.len());
+            for &s in chunks {
+                out.push(E4M3::from(load_f32(s)).0);
+            }
+            out
+        }
+        (DType::Bf16, DType::F16) => {
+            let chunks = bytes.as_chunks::<2>().0;
+            let mut out = vec![0u8; chunks.len() * 2];
+            for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunks) {
+                *d = F16::from(load_bf16(s).clamp(-F16_TOP, F16_TOP))
+                    .0
+                    .to_le_bytes();
+            }
+            out
+        }
+        (DType::Bf16, DType::Fp8) => {
+            let chunks = bytes.as_chunks::<2>().0;
+            let mut out = Vec::with_capacity(chunks.len());
+            for &s in chunks {
+                out.push(E4M3::from(load_bf16(s)).0);
+            }
+            out
+        }
+        (DType::F16, DType::Bf16) => {
+            let chunks = bytes.as_chunks::<2>().0;
+            let mut out = vec![0u8; chunks.len() * 2];
+            for (d, &s) in out.as_chunks_mut::<2>().0.iter_mut().zip(chunks) {
+                *d = Bf16::from(load_f16(s)).0.to_le_bytes();
+            }
+            out
+        }
+        (DType::F16, DType::Fp8) => {
+            let chunks = bytes.as_chunks::<2>().0;
+            let mut out = Vec::with_capacity(chunks.len());
+            for &s in chunks {
+                out.push(E4M3::from(load_f16(s)).0);
+            }
+            out
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+#[inline(always)]
+fn reduce_tiles<const B: usize>(
+    parts: &[&[u8]],
+    range: std::ops::Range<usize>,
+    out_bf16: bool,
+    dst: &mut [u8],
+    load: impl Fn([u8; B]) -> f32 + Copy,
+) {
+    const TILE: usize = 1024;
+    let total = range.len();
+    let out_elem = if out_bf16 { 2 } else { 4 };
+    assert_eq!(dst.len(), total * out_elem);
+    if total == 0 || parts.is_empty() {
+        return;
+    }
+    let byte_start = range.start * B;
+    let byte_end = range.end * B;
+    let mut stack: [&[[u8; B]]; 8] = [&[]; 8];
+    let mut overflow: Vec<&[[u8; B]]> = Vec::new();
+    let slices: &[&[[u8; B]]] = if parts.len() <= stack.len() {
+        for (i, p) in parts.iter().enumerate() {
+            stack[i] = p[byte_start..byte_end].as_chunks::<B>().0;
+        }
+        &stack[..parts.len()]
+    } else {
+        overflow.reserve(parts.len());
+        for p in parts {
+            overflow.push(p[byte_start..byte_end].as_chunks::<B>().0);
+        }
+        &overflow
+    };
+    let (&first, rest) = slices.split_first().expect("a rank");
+    let mut acc = [0.0f32; TILE];
+    let mut at = 0usize;
+    while at < total {
+        let len = (total - at).min(TILE);
+        let end = at + len;
+        let tile = &mut acc[..len];
+        let tail: &[&[[u8; B]]] = match rest {
+            [p1, p2, p3, tail @ ..] => {
+                for ((((d, &a), &b), &c), &e) in tile
+                    .iter_mut()
+                    .zip(&first[at..end])
+                    .zip(&p1[at..end])
+                    .zip(&p2[at..end])
+                    .zip(&p3[at..end])
+                {
+                    *d = ((load(a) + load(b)) + load(c)) + load(e);
+                }
+                tail
+            }
+            [p1, p2] => {
+                for (((d, &a), &b), &c) in tile
+                    .iter_mut()
+                    .zip(&first[at..end])
+                    .zip(&p1[at..end])
+                    .zip(&p2[at..end])
+                {
+                    *d = (load(a) + load(b)) + load(c);
+                }
+                &[]
+            }
+            [p1] => {
+                for ((d, &a), &b) in tile.iter_mut().zip(&first[at..end]).zip(&p1[at..end]) {
+                    *d = load(a) + load(b);
+                }
+                &[]
+            }
+            [] => {
+                for (d, &a) in tile.iter_mut().zip(&first[at..end]) {
+                    *d = load(a);
+                }
+                &[]
+            }
+        };
+        let (groups, rem) = tail.as_chunks::<4>();
+        for grp in groups {
+            for ((((d, &a), &b), &c), &e) in tile
+                .iter_mut()
+                .zip(&grp[0][at..end])
+                .zip(&grp[1][at..end])
+                .zip(&grp[2][at..end])
+                .zip(&grp[3][at..end])
+            {
+                *d = (((*d + load(a)) + load(b)) + load(c)) + load(e);
+            }
+        }
+        for part in rem {
+            for (d, &a) in tile.iter_mut().zip(&part[at..end]) {
+                *d += load(a);
+            }
+        }
+        if out_bf16 {
+            let dst_bytes = &mut dst[at * 2..end * 2].as_chunks_mut::<2>().0;
+            for (d, &x) in dst_bytes.iter_mut().zip(tile.iter()) {
+                *d = Bf16::from(x).0.to_le_bytes();
+            }
+        } else {
+            let dst_bytes = &mut dst[at * 4..end * 4].as_chunks_mut::<4>().0;
+            for (d, &x) in dst_bytes.iter_mut().zip(tile.iter()) {
+                *d = x.to_le_bytes();
+            }
+        }
+        at = end;
+    }
+}
+
+// SAFETY: caller must verify AVX2 support before calling.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reduce_avx2<const B: usize>(
+    parts: &[&[u8]],
+    range: std::ops::Range<usize>,
+    out_bf16: bool,
+    dst: &mut [u8],
+    load: impl Fn([u8; B]) -> f32 + Copy,
+) {
+    reduce_tiles(parts, range, out_bf16, dst, load)
+}
+
+fn dispatch_reduce<const B: usize>(
+    parts: &[&[u8]],
+    range: std::ops::Range<usize>,
+    out_bf16: bool,
+    dst: &mut [u8],
+    load: impl Fn([u8; B]) -> f32 + Copy,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above.
+        unsafe { reduce_avx2(parts, range, out_bf16, dst, load) };
+        return;
+    }
+    reduce_tiles(parts, range, out_bf16, dst, load);
+}
+
+/// Sums wire-encoded slices in rank order into `dst`.
+pub fn summed_into(
+    parts: &[&[u8]],
+    wire: DType,
+    range: std::ops::Range<usize>,
+    out_bf16: bool,
+    dst: &mut [u8],
+) {
+    match wire {
+        DType::F32 => dispatch_reduce::<4>(parts, range, out_bf16, dst, load_f32),
+        DType::Bf16 => dispatch_reduce::<2>(parts, range, out_bf16, dst, load_bf16),
+        DType::F16 => dispatch_reduce::<2>(parts, range, out_bf16, dst, load_f16),
+        DType::Fp8 => dispatch_reduce::<1>(parts, range, out_bf16, dst, load_fp8),
+        other => panic!("summed_into does not support wire dtype {other:?}"),
+    }
 }
 
 /// The parts' `rows` rows, joined in rank order.

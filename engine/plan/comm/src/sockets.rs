@@ -267,33 +267,42 @@ fn next_deadline(states: &[PeerState], total_tx: usize) -> Option<Instant> {
 }
 
 #[cfg(unix)]
+mod unix_poll {
+    use std::ffi::{c_int, c_short};
+
+    #[cfg(target_os = "linux")]
+    pub(super) type Nfds = std::ffi::c_ulong;
+    #[cfg(not(target_os = "linux"))]
+    pub(super) type Nfds = std::ffi::c_uint;
+
+    #[repr(C)]
+    pub(super) struct PollFd {
+        pub(super) fd: c_int,
+        pub(super) events: c_short,
+        pub(super) revents: c_short,
+    }
+
+    pub(super) const POLLIN: c_short = 0x0001;
+    pub(super) const POLLOUT: c_short = 0x0004;
+    pub(super) const POLLERR: c_short = 0x0008;
+    pub(super) const POLLHUP: c_short = 0x0010;
+    pub(super) const POLLNVAL: c_short = 0x0020;
+
+    unsafe extern "C" {
+        pub(super) fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+    }
+}
+
+#[cfg(unix)]
 fn wait_ready(
     peers: &[Option<TcpStream>],
     states: &[PeerState],
     total_tx: usize,
     deadline: Option<Instant>,
 ) -> io::Result<()> {
-    use std::ffi::{c_int, c_short};
+    use std::ffi::c_int;
     use std::os::fd::AsRawFd;
-
-    #[cfg(target_os = "linux")]
-    type Nfds = std::ffi::c_ulong;
-    #[cfg(not(target_os = "linux"))]
-    type Nfds = std::ffi::c_uint;
-
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: c_short,
-        revents: c_short,
-    }
-
-    const POLLIN: c_short = 0x0001;
-    const POLLOUT: c_short = 0x0004;
-
-    unsafe extern "C" {
-        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
-    }
+    use unix_poll::{Nfds, POLLIN, POLLOUT, PollFd, poll};
 
     let mut fds = Vec::with_capacity(states.len());
     for st in states {
@@ -330,6 +339,7 @@ fn wait_ready(
                     .clamp(1, c_int::MAX as u128) as c_int
             }
         };
+        // SAFETY: fds pointer and length match the Vec buffer.
         let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, timeout_ms) };
         if rc > 0 {
             return Ok(());
@@ -371,6 +381,45 @@ impl Transport for Sockets {
 
     fn ranks(&self) -> u32 {
         self.peers.len() as u32
+    }
+
+    #[cfg(unix)]
+    fn alive(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        use unix_poll::{Nfds, POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, poll};
+
+        let mut fds = Vec::with_capacity(self.peers.len());
+        let mut ranks = Vec::with_capacity(self.peers.len());
+        for (r, peer) in self.peers.iter().enumerate() {
+            if let Some(stream) = peer {
+                fds.push(PollFd {
+                    fd: stream.as_raw_fd(),
+                    events: POLLIN,
+                    revents: 0,
+                });
+                ranks.push(r);
+            }
+        }
+        if fds.is_empty() {
+            return true;
+        }
+        // SAFETY: fds pointer and length match the Vec buffer.
+        let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as Nfds, 0) };
+        if rc <= 0 {
+            return true;
+        }
+        for (pfd, r) in fds.iter().zip(ranks) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                return false;
+            }
+            if (pfd.revents & POLLIN) != 0
+                && let Some(stream) = &self.peers[r]
+                && matches!(stream.peek(&mut [0u8; 1]), Ok(0))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn exchange(&mut self, mine: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
