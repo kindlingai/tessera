@@ -359,7 +359,7 @@ impl Schedule {
 }
 
 impl Profile {
-    /// Decodes and validates a safetensors or GGUF steering profile from bytes.
+    /// Decodes and validates a steering profile from bytes.
     pub fn from_bytes(
         data: &[u8],
         hidden: usize,
