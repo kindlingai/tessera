@@ -15,7 +15,7 @@ fn state_elems(info: &KeptInfo, rings: bool) -> Option<usize> {
     held.then_some(info.context as usize * info.width as usize)
 }
 
-/// Bytes of one slot's recurrent state, staged for host snapshots.
+/// Bytes of one slot's staged state. Rings skip the stage.
 pub fn stage_bytes(plan: &Plan) -> usize {
     state_slices(plan, 0, false).1
 }

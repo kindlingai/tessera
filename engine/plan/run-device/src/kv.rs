@@ -474,7 +474,14 @@ pub(crate) fn save_dev_state<D: Device>(
                 Err(e) => return Err(e.into()),
             }
         } else {
-            snaps.device[idx][s_idx] = Some(DeviceBuffer::alloc(ctx, total)?);
+            match DeviceBuffer::alloc(ctx, total) {
+                Ok(buf) => snaps.device[idx][s_idx] = Some(buf),
+                // With a store, ranks vote and skip this snapshot.
+                Err(e) if base.ring_state && crate::tap_stage::is_alloc_oom(&e) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
     } else {
         snaps.host.remove(&(slot, snap));

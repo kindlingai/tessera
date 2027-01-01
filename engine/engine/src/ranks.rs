@@ -182,7 +182,7 @@ impl Engine {
     }
 
     /// Replays queued state ops before a control transition.
-    fn flush_state_ops(&mut self) -> Result<(), Error> {
+    pub(crate) fn flush_state_ops(&mut self) -> Result<(), Error> {
         if !self.is_lead() {
             return Ok(());
         }
@@ -325,6 +325,7 @@ impl Engine {
                 STATE_OPS => {
                     self.replay_state_ops(&hooks::decode_state_frame(rest).ok_or(Error::Wire)?)?
                 }
+                SAVE_STATE => self.heed_save(rest)?,
                 tag @ (PROFILE_ON | PROFILE_OFF) => self.profile_ranked(tag == PROFILE_ON, rest),
                 _ => return Err(Error::Wire),
             }
@@ -783,16 +784,23 @@ impl Engine {
             return Ok(());
         }
         self.runner.stash_host_kv(None);
+        let was = std::mem::replace(&mut self.runner.base_mut().ring_state, self.stateful);
+        let opened = self.open_kv_store(cfg, page);
+        if opened.is_err() {
+            self.runner.base_mut().ring_state = was;
+        }
+        self.kv_store = Some(opened?);
+        Ok(())
+    }
+
+    /// Opens the store of `cfg` for this rank's kept rows.
+    fn open_kv_store(&self, cfg: &KvConfig, page: usize) -> Result<KvStore, Error> {
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = if self.stateful {
             // Later rows overwrite rings, so checkpoints copy them.
-            self.runner.base_mut().ring_state = true;
-            let smeta = self.runner.kept_state_meta(page).unwrap_or_default();
-            if smeta.is_empty() {
-                self.runner.base_mut().ring_state = false;
-                return Err(Error::Stateful);
-            }
+            let smeta = self.runner.kept_state_meta(page);
+            let smeta = smeta.filter(|m| !m.is_empty()).ok_or(Error::Stateful)?;
             KvStore::open_stateful(cfg, r, n, page, &meta, &smeta).ok_or(Error::RowPlace)?
         } else {
             KvStore::open_config(cfg, r, n, page, &meta).ok_or(Error::RowPlace)?
@@ -802,8 +810,7 @@ impl Engine {
         recipe.sums = self.sums.clone();
         use tessera_engine_forward::recipe_key::recipe_words;
         d.reseed(recipe_words(&recipe, &self.graph).as_deref());
-        self.kv_store = Some(d);
-        Ok(())
+        Ok(d)
     }
 
     /// KV store stats, if a store is attached.
@@ -973,6 +980,7 @@ pub(crate) const RESIZE_KV: u32 = 5;
 const STATE_OPS: u32 = 6;
 pub(crate) const BOUNDED_OPS: u32 = 7;
 pub(crate) const KV_MOVES: u32 = 8;
+pub(crate) const SAVE_STATE: u32 = 10;
 
 /// One word from rank 0 to another rank.
 enum Heard {
