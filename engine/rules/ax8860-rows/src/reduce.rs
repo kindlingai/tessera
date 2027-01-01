@@ -149,12 +149,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 
     let mut reads = vec![x];
     let mut read_forms = vec![xn.form];
-    let mut read_bytes = vec![xn.form.bytes(outer * count * inner) as f64];
     if let Some(w) = w_opt {
         let wf = tree.node(w).form;
         reads.push(w);
         read_forms.push(wf);
-        read_bytes.push(wf.bytes(outer * count) as f64);
     }
     let out_len = outer * inner;
     let work = out_len * count * if mode == 0 { 2 } else { 1 };

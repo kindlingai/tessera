@@ -71,8 +71,6 @@ fn format(tree: &Tree, sets: &[(Set, usize, usize)]) -> Option<usize> {
 struct Visits {
     /// Picks in full lists.
     slots: usize,
-    /// Visits of all cores.
-    most: usize,
     /// Lines in the plan of one core.
     lines: usize,
 }
@@ -81,9 +79,10 @@ impl Visits {
     fn new(site: &Experts, rows: usize, share: usize, cores: usize) -> Self {
         let slots = (rows * site.picks).next_multiple_of(LIST_STEP);
         let different = slots.min(site.count);
+        // Visits of all cores.
         let most = different + (slots - different) / share;
         let lines = (most.div_ceil(cores) + 1).next_multiple_of(LIST_STEP);
-        Self { slots, most, lines }
+        Self { slots, lines }
     }
 
     /// FP32 elements of temporary memory.
@@ -153,13 +152,13 @@ fn first_bytes(site: &Experts, format: usize) -> Option<Vec<i32>> {
     Some(facts)
 }
 
-/// The kernel, its rows, its visits and its temporary elements.
+/// The kernel, its rows and its temporary elements.
 fn visit(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
     (format, cores): (usize, usize),
-) -> Option<(&'static str, usize, usize, usize)> {
+) -> Option<(&'static str, usize, usize)> {
     // One row of bf16 is faster without the sort.
     if format == 0 && site.rows == 1 {
         return None;
@@ -182,8 +181,7 @@ fn visit(
                     ("program", program),
                 ]);
                 if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
-                    let visits = part.most * site.rows.div_ceil(rows);
-                    return Some((text, rows, visits, part.scratch(site, share, cores)));
+                    return Some((text, rows, part.scratch(site, share, cores)));
                 }
             }
         }
@@ -261,22 +259,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
-    let (text, rows, loaded, scratch) = match visit(tree, &site, &params, (format, cores)) {
+    let (text, rows, scratch) = match visit(tree, &site, &params, (format, cores)) {
         Some(built) => built,
         None => {
             let (text, rows) = each_pick(tree, &site, &params)?;
-            (text, rows, picked, between)
+            (text, rows, between)
         }
     };
 
-    let mut bytes = Vec::with_capacity(reads.len());
-    for &t in &reads {
-        let node = tree.node(t);
-        let used = sets.iter().find(|(set, ..)| set.w == t);
-        let elements = used.map_or(tree.elements(t), |(_, k, n)| loaded * k * n);
-        bytes.push(node.form.bytes(elements) as f64);
-    }
-    // 16 results of each of 8 picks are used.
     let mut writes = vec![node.form];
     if scratch > 0 {
         writes.push(F32_FORM);
