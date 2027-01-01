@@ -1,11 +1,7 @@
 //! Step timing, deferred graph/buffer retirement, and staged reloads.
 
-use super::{
-    Runner,
-    build::fire_shape,
-    device_buf,
-    l2::{hint, with_l2},
-};
+use super::l2::{hint, with_l2};
+use super::{Runner, build::fire_shape, device_buf};
 use crate::tap_stage::is_alloc_oom;
 use std::collections::{HashMap, HashSet};
 use std::fmt;

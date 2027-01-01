@@ -61,9 +61,9 @@ pub(crate) struct Runner<D: Device> {
     pub(crate) ctx: &'static D,
     pub(crate) base: Base,
     /// Each step's running kernel: a file's, else the plan's.
-    kernels: Vec<D::Kernel>,
+    kernels: Vec<Option<D::Kernel>>,
     /// Each step's kernel as planned.
-    planned: Vec<D::Kernel>,
+    planned: Vec<Option<D::Kernel>>,
     /// Kernel files in place of planned kernels, when set.
     overrides: Option<Overrides<D::Kernel>>,
     /// Each distinct entry, with its first step.
@@ -80,7 +80,7 @@ pub(crate) struct Runner<D: Device> {
     missed: Vec<Reload>,
     compiled: Kernels<D::Kernel>,
     /// Inactive plans' compiled tables, bounded by LRU and step budget.
-    pub(crate) plans: Lru<u64, Prepared<D::Kernel>>,
+    pub(crate) plans: Lru<u64, Prepared<Option<D::Kernel>>>,
     /// Active plan's bound device addresses, in buffer order.
     pub(crate) ptrs: Vec<u64>,
     /// Caller's un-rewritten buffer sizes for the active plan.
@@ -318,7 +318,10 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
                 }
                 let _clear = Clear(self.ctx);
                 hint(self.ctx, overlap, self.step_l2(step, idx));
-                self.fire(&self.kernels[step], shape, shared, &mut args)
+                match self.kernels[step].as_ref() {
+                    Some(kernel) => self.fire(kernel, shape, shared, &mut args),
+                    None => Err(tessera_gpukit::Error::Gpu("step has no device kernel").into()),
+                }
             }
         };
         fired.map_err(|e| {
@@ -668,7 +671,7 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
             platform() -> tessera_gpukit::Platform { self.ctx.platform() };
             precision() -> tessera_lower::Precision { tessera_lower::Precision::of(D::BACKEND) };
             can_sample_rows() -> bool { self.can_sample_draws() };
-            has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base.plan, dst, src, snap, &self.snaps) };
+            has_state_snap(dst: u32, src: u32, snap: u32) -> bool { crate::kv::has_dev_snap(&self.base, dst, src, snap, &self.snaps) };
             supports_overlap() -> bool { self.ctx.lanes().is_some() };
         }
         mut(self) {
@@ -806,19 +809,19 @@ impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Run for Runner<D> {
     fn restore_state(&mut self, dst: u32, src: u32, snap: u32) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
-        crate::kv::restore_dev_state(self.ctx, &self.base.plan, dst, src, snap, &self.snaps, p)
+        crate::kv::restore_dev_state(self.ctx, &self.base, dst, src, snap, &self.snaps, p)
     }
 
     fn download_state(&mut self, s: u32, snap: Option<u32>, dst: &mut [u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |sl| self.buffer(sl).device_ptr();
-        crate::kv::download_dev_state(self.ctx, &self.base.plan, s, snap, dst, &self.snaps, p)
+        crate::kv::download_dev_state(self.ctx, &self.base, s, snap, dst, &self.snaps, p)
     }
 
     fn upload_state(&mut self, slot: u32, src: &[u8]) -> Result<bool, Error> {
         self.check_ready()?;
         let p = |s| self.buffer(s).device_ptr();
-        crate::kv::upload_dev_state(self.ctx, &self.base.plan, slot, src, &self.snaps, p)
+        crate::kv::upload_dev_state(self.ctx, &self.base, slot, src, &self.snaps, p)
     }
 
     fn trim_scratch(&mut self) -> Result<(), Error> {

@@ -8,6 +8,9 @@ use tessera_gpukit::launch::Launch;
 use tessera_lower::module::Target;
 use tessera_lower::{Knobs, L2Policy};
 
+/// Address, window bytes and persisting bytes.
+type Window = (u64, usize, usize);
+
 const METAL_FIRST_CHUNK: usize = 64;
 const METAL_NEXT_CHUNK: usize = 512;
 
@@ -34,7 +37,7 @@ pub(super) fn hint<D: Device>(ctx: &D, overlap: bool, l2: (u64, usize, usize, bo
 /// Runs `f` with a persisting L2 window, where supported.
 pub(super) fn with_l2<D: Device, T, E: From<tessera_gpukit::Error>>(
     ctx: &D,
-    l2: (u64, usize, usize),
+    l2: Window,
     f: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     let Some(hints) = ctx.hints() else {
@@ -63,11 +66,7 @@ pub(crate) fn l2_persist_bytes_for(knobs: &Knobs, chip: &str, rows: u64) -> usiz
 
 impl<D: Device + Launch<Kernel = <D as Device>::Kernel>> Runner<D> {
     /// Resolves `(ptr, window, persist)` bytes for `rows` and `steps`.
-    pub(super) fn resolve_l2_persist(
-        &self,
-        rows: u64,
-        steps: &Range<usize>,
-    ) -> (u64, usize, usize) {
+    pub(super) fn resolve_l2_persist(&self, rows: u64, steps: &Range<usize>) -> Window {
         if D::BACKEND != Backend::Cuda {
             return (0, 0, 0);
         }

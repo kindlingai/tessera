@@ -9,7 +9,6 @@ use crate::tiny_test::{
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use tessera_engine_settings::Settings;
-use tessera_gpukit::device::KernelAttrs;
 use tessera_graph::DimName::{Context, Hidden, Rows, Segments};
 use tessera_graph::{Act, DType as GraphDType, Dim, TensorType};
 use tessera_lower::{Cache, Device as LowerDevice, Draft, Knobs, Plan, Slot, Step, T, Tree, Wants};
@@ -201,16 +200,26 @@ fn sums_split_fallbacks() {
         );
         assert!(w.count == 3 && t.count == 3 && ar.starts_with("all_reduce ["));
         assert!(prof.spent[&ar].count == 6 && prof.spent["gpu: graph"].attrs.is_none());
-        let want = KernelAttrs {
-            regs: 40,
-            local_bytes: 0,
-            shared_bytes: 2048,
-            ctas_per_sm: 4,
-        };
-        assert_eq!(prof.spent[&ar].attrs, Some(want));
+        assert_eq!(prof.spent[&ar].attrs, None);
         rank.profiling(false);
         rank.submit(0..n).unwrap();
         assert!(ctx.cap_replays() == (2, 5) && sum_counts(&log) == (2, 1, 5));
+    }
+    // Crossing and zero-launch steps never invoke device compilation.
+    {
+        let (a, b) = (Slot::floats(0, 4), Slot::floats(1, 4));
+        let st = tessera_lower::kernels::Stage {
+            bytes: 64,
+            batch: 0,
+        }
+        .step(a, vec![]);
+        let mut p = make_plan(vec![64, 64], vec![ar_step(a, b), ag_step(a, b), st]);
+        p.ranks = 2;
+        let (_g, r, ctx) = open_mock(p);
+        assert_eq!(
+            (ctx.state().compiles, r.step_attrs(0), r.step_attrs(2)),
+            (0, None, None)
+        );
     }
     // Host-fallback AllGather splits while AllReduces capture together.
     {
@@ -374,6 +383,14 @@ fn unified_state_snaps() {
     r.clear_state_snaps(0, &[]);
     assert!(!r.has_state_snap(0, 0, 5));
     assert!(ctx.state().frees == f0 + 2 && !r.restore_state(0, 0, 5).unwrap());
+    // Out of memory fails alone, and skips with a store.
+    for store in [false, true] {
+        r.base_mut().ring_state = store;
+        ctx.state().fail_alloc = true;
+        assert_eq!(r.copy_state(0, 1, true).ok(), store.then_some(false));
+        assert!(!r.has_state_snap(0, 0, 1) && r.has_state_snap(0, 0, 0));
+    }
+    assert!(r.copy_state(0, 1, true).unwrap() && r.has_state_snap(0, 0, 1));
 }
 #[test]
 fn discrete_state_snaps() {
