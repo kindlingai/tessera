@@ -743,7 +743,7 @@ impl Engine {
             .kept
             .iter()
             .zip(&plan.kept_info)
-            .filter(|(_, i)| (!split || i.sparse) && i.context > 1 && i.page_rows as usize == page)
+            .filter(|(_, i)| (!split || i.sparse) && i.paged(page))
             .map(|((_, slot), info)| slot.form.bytes(page * info.width as usize))
             .sum();
         let max_host = bytes.checked_div(page_bytes as u64).unwrap_or(0) as usize;
@@ -760,11 +760,9 @@ impl Engine {
     pub fn set_kv_store(&mut self, cfg: &KvConfig) -> Result<(), Error> {
         if cfg.disabled || cfg.tiers.is_empty() {
             self.runner.stash_host_kv(None);
+            self.runner.base_mut().ring_state = false;
             self.kv_store = None;
             return Ok(());
-        }
-        if self.stateful && self.ring_chunk > 0 {
-            return Err(Error::Stateful);
         }
         let page = self.lanes.as_ref().map(|l| l.page).ok_or(Error::RowPlace)?;
         self.ensure_kept_plan()?;
@@ -788,8 +786,11 @@ impl Engine {
         let (r, n) = (self.runner.plan().rank, self.runner.plan().ranks);
         let meta = self.runner.kept_page_meta(page).ok_or(Error::RowPlace)?;
         let d = if self.stateful {
-            let smeta = self.runner.kept_state_meta(page).ok_or(Error::Stateful)?;
+            // Later rows overwrite rings, so checkpoints copy them.
+            self.runner.base_mut().ring_state = true;
+            let smeta = self.runner.kept_state_meta(page).unwrap_or_default();
             if smeta.is_empty() {
+                self.runner.base_mut().ring_state = false;
                 return Err(Error::Stateful);
             }
             KvStore::open_stateful(cfg, r, n, page, &meta, &smeta).ok_or(Error::RowPlace)?

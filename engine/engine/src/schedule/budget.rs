@@ -4,7 +4,7 @@ use super::runtime::KvKnobs;
 use crate::{Engine, Error};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tessera_engine_hooks::{StateOp, snap_need};
-use tessera_run::run::stage_bytes;
+use tessera_run::run::state_slices;
 use tessera_run::sizer;
 
 static WARNED_SNAP_SKIP: AtomicBool = AtomicBool::new(false);
@@ -59,11 +59,16 @@ impl Engine {
         self.state_copy(slot, snap, save, true)
     }
 
+    /// Bytes of one slot's state snapshot on this rank.
+    pub(super) fn snap_bytes(&self) -> u64 {
+        state_slices(self.kept_source(), 0, self.runner.base().ring_state).1 as u64
+    }
+
     fn warn_snap_skip(&self, n: usize) {
         if WARNED_SNAP_SKIP.swap(true, Ordering::Relaxed) {
             return;
         }
-        let snap = stage_bytes(self.kept_source()) as u64;
+        let snap = self.snap_bytes();
         let per_snap = snap.saturating_mul(self.device.ranks().max(1) as u64);
         let [total, free] = sizer::host();
         let quarter = || (8 << 30).min(total / 4) as usize >> 20;
@@ -76,7 +81,7 @@ impl Engine {
     }
 
     pub(super) fn host_snap_fits(&self, n: usize) -> bool {
-        let snap = stage_bytes(self.kept_source()) as u64;
+        let snap = self.snap_bytes();
         if snap == 0 {
             return true;
         }
