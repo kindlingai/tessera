@@ -1,6 +1,7 @@
 //! Sparse top-k indexer (`Op::SparseIndex`) lowering rule for the NPU.
 
 use crate::{ATTEND_INCLUDES, BEAT_BYTES, PRODUCT_KEYS};
+use std::iter::successors;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
 use tessera_graph::Op;
 use tessera_lower::form::{Load as Stored, U32_FORM, kv_read, plain};
@@ -114,14 +115,6 @@ fn build_steps(
     Some(words)
 }
 
-fn out_mask_words() -> Vec<i32> {
-    let mut words = vec![0x00ff_00ff_u32 as i32; 256];
-    for k in 0..128i32 {
-        words[128 + k as usize] = (2 * k) | ((2 * k + 1) << 16);
-    }
-    words
-}
-
 /// Rows with the factors of the threshold search.
 fn power_words() -> Vec<i32> {
     let mut words = vec![0i32; 64];
@@ -139,16 +132,6 @@ fn slot_offsets(slots: usize, slot_bytes: usize) -> Option<Vec<i32>> {
     Some(words)
 }
 
-fn pick_units_batch(min_core: usize, max_u: usize, max_rb: usize) -> (usize, usize) {
-    let units = if min_core >= 2 && max_rb >= 2 {
-        (min_core / 2).min(max_u).max(1)
-    } else {
-        min_core.min(max_u).max(1)
-    };
-    let rb = (min_core / units).min(max_rb).max(1);
-    (units, rb)
-}
-
 fn compile_best(
     tree: &Tree,
     base: &[(&'static str, usize)],
@@ -159,46 +142,41 @@ fn compile_best(
 ) -> Option<(&'static str, usize)> {
     let [hw_cores, active, total_rows, min_core, max_core, max_prods] = shape;
     let [max_u, max_rb, max_gpp] = knobs;
-    let mask_tbl = out_mask_words();
-    let (init_u, init_rb) = pick_units_batch(min_core, max_u, max_rb);
-    let mut units = init_u;
-    while units > 0 {
-        let mut rb = init_rb.min(min_core / units).max(1);
-        while rb > 0 {
-            let mut gpp = max_gpp.min(min_core / (units * rb)).max(1);
-            while gpp > 0 {
+    let halves = |most: usize| successors(Some(most.max(1)), |&n| (n > 1).then_some(n / 2));
+    for units in halves(min_core.min(max_u)) {
+        for rb in halves((min_core / units).min(max_rb)) {
+            // One row can use the free units.
+            let most_parts = if rb == 1 {
+                1 << (max_u / units).ilog2()
+            } else {
+                1
+            };
+            for (parts, gpp) in halves(most_parts)
+                .flat_map(|p| halves((min_core / (units * rb)).min(max_gpp)).map(move |g| (p, g)))
+            {
                 let rpp = units * rb * gpp;
                 let max_passes = max_core.div_ceil(rpp);
-                if let Some(steps) =
-                    build_steps(hw_cores, active, total_rows, rpp, max_passes, strides)
+                let steps = build_steps(hw_cores, active, total_rows, rpp, max_passes, strides)?;
+                let mut params = base.to_vec();
+                params.extend([
+                    ("teng_units", units),
+                    ("row_batch", rb),
+                    ("parts", parts),
+                    ("groups_per_pass", gpp),
+                    ("max_passes", max_passes),
+                ]);
+                let consts = [
+                    ("step_words", Const::Words(steps)),
+                    ("k_slot_offs", Const::Words(k_offs.to_vec())),
+                    ("power_words", Const::Words(power_words())),
+                ];
+                if let Some((text, _)) =
+                    KERNEL.largest_with(tree, &params, &consts, "products", max_prods)
                 {
-                    let mut params = base.to_vec();
-                    params.extend([
-                        ("teng_units", units),
-                        ("row_batch", rb),
-                        ("groups_per_pass", gpp),
-                        ("max_passes", max_passes),
-                    ]);
-                    let consts = [
-                        ("step_words", Const::Words(steps)),
-                        ("k_slot_offs", Const::Words(k_offs.to_vec())),
-                        ("out_mask_words", Const::Words(mask_tbl.clone())),
-                        ("power_words", Const::Words(power_words())),
-                    ];
-                    if let Some((text, _)) =
-                        KERNEL.largest_with(tree, &params, &consts, "products", max_prods)
-                    {
-                        return Some((text, max_passes));
-                    }
+                    return Some((text, max_passes));
                 }
-                gpp /= 2;
             }
-            if rb == 1 {
-                break;
-            }
-            rb /= 2;
         }
-        units /= 2;
     }
     None
 }
