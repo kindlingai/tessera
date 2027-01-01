@@ -13,8 +13,13 @@ using namespace tessera;
 #define CDH_CO_GROUPS 4
 #endif
 #define CDH_CO_THREADS (CDH_CO_WARPS * 32)
-#define CDH_CO_MAX_GRP (65536 / CDH_CO_THREADS / (CDH_CO_WARPS == 2 ? (CDH_CO_HH == 0 ? 160 : 128) : 80))
-#define CDH_CO_RES ((CDH_CO_GROUPS) < CDH_CO_MAX_GRP ? (CDH_CO_GROUPS) : CDH_CO_MAX_GRP)
+#define CDH_CO_MAX_GRP(COMMIT)                                                                    \
+    (65536 / CDH_CO_THREADS /                                                                     \
+     (CDH_CO_WARPS == 2                                                                           \
+          ? (CDH_CO_HH == 0 ? 160 : 128)                                                          \
+          : ((CDH_CO_HH == 0 || !CDH_CO_LDS4 || (!(COMMIT) && CDH_CO_IO_MASK != 63)) ? 128 : 96)))
+#define CDH_CO_RES(COMMIT)                                                                        \
+    ((CDH_CO_GROUPS) < CDH_CO_MAX_GRP(COMMIT) ? (CDH_CO_GROUPS) : CDH_CO_MAX_GRP(COMMIT))
 static_assert(CDH_CO_WARPS == 2 || CDH_CO_WARPS == 4, "CDH_CO_WARPS");
 
 #ifndef CDH_CO_HH
@@ -34,6 +39,10 @@ static_assert(CDH_CO_HH == 0 || (CDH_CO_HH >= 2 && CDH_CO_HH <= 4), "CDH_CO_HH")
 #ifndef CDH_CO_LDS4
 #define CDH_CO_LDS4 0
 #endif
+#ifndef CDH_CO_STATE_FMT
+#define CDH_CO_STATE_FMT 0
+#endif
+static_assert(CDH_CO_STATE_FMT >= 0 && CDH_CO_STATE_FMT <= 2, "CDH_CO_STATE_FMT");
 
 namespace {
 
@@ -99,6 +108,19 @@ template <bool BF16> struct CoIo {
     }
 };
 
+TESSERA_FN u32 co_pack_f16x2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    u32 r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    u16 lo, hi;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(a));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(b));
+    return u32(lo) | (u32(hi) << 16u);
+#endif
+}
+
 struct StateStream {
     u64 policy = 0ull;
     TESSERA_FN StateStream() {
@@ -106,7 +128,9 @@ struct StateStream {
         asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
 #endif
     }
-    TESSERA_FN float4 fetch(const float* src) const {
+    TESSERA_FN float4 fetch(const float* base, u64 off) const {
+#if CDH_CO_STATE_FMT == 0
+        const float* src = base + off;
         float4 dst;
 #if CDH_CO_EVICT == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
@@ -118,13 +142,57 @@ struct StateStream {
         dst = *reinterpret_cast<const float4*>(src);
 #endif
         return dst;
+#else
+        const u16* src = reinterpret_cast<const u16*>(base) + off;
+        uint2 bits;
+#if CDH_CO_EVICT == 2 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(bits.x), "=r"(bits.y) : "l"(src), "l"(policy));
+#elif CDH_CO_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+            : "=r"(bits.x), "=r"(bits.y) : "l"(src), "l"(policy));
+#else
+        bits = *reinterpret_cast<const uint2*>(src);
+#endif
+#if CDH_CO_STATE_FMT == 1
+        return make_float4(__uint_as_float(bits.x << 16u), __uint_as_float(bits.x & 0xFFFF0000u),
+                           __uint_as_float(bits.y << 16u), __uint_as_float(bits.y & 0xFFFF0000u));
+#else
+        float4 dst;
+        u16 h0 = u16(bits.x & 0xFFFFu), h1 = u16(bits.x >> 16u);
+        u16 h2 = u16(bits.y & 0xFFFFu), h3 = u16(bits.y >> 16u);
+        asm("cvt.f32.f16 %0, %1;" : "=f"(dst.x) : "h"(h0));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(dst.y) : "h"(h1));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(dst.z) : "h"(h2));
+        asm("cvt.f32.f16 %0, %1;" : "=f"(dst.w) : "h"(h3));
+        return dst;
+#endif
+#endif
     }
-    TESSERA_FN void commit(float* dst, float4 val) const {
+    TESSERA_FN void commit(float* base, u64 off, float4 val) const {
+#if CDH_CO_STATE_FMT == 0
+        float* dst = base + off;
 #if CDH_CO_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
             :: "l"(dst), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(policy));
 #else
         *reinterpret_cast<float4*>(dst) = val;
+#endif
+#else
+        u16* dst = reinterpret_cast<u16*>(base) + off;
+#if CDH_CO_STATE_FMT == 1
+        u32 w0 = prim::to_bf16x2(val.x, val.y);
+        u32 w1 = prim::to_bf16x2(val.z, val.w);
+#else
+        u32 w0 = co_pack_f16x2(val.x, val.y);
+        u32 w1 = co_pack_f16x2(val.z, val.w);
+#endif
+#if CDH_CO_EVICT && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm("st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
+            :: "l"(dst), "r"(w0), "r"(w1), "l"(policy));
+#else
+        *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
+#endif
 #endif
     }
 };
@@ -134,10 +202,19 @@ struct ActiveSlot {
 };
 
 TESSERA_FN bool co_nth_bit(u32 bits, u32 n, u32& lane_out) {
+#if defined(__CUDA_ARCH__)
+    if (n >= 32u) return false;
+    u32 pos;
+    asm("fns.b32 %0, %1, 0, %2;" : "=r"(pos) : "r"(bits), "r"(n + 1u));
+    if (pos == 0xFFFFFFFFu) return false;
+    lane_out = pos;
+    return true;
+#else
     if (n >= u32(__popc(bits))) return false;
     while (n-- > 0u) bits &= bits - 1u;
     lane_out = u32(__ffs(bits) - 1);
     return true;
+#endif
 }
 
 // Selects unique active slot `rank` and its first row mask.
@@ -319,7 +396,8 @@ TESSERA_FN void co_run(
     u32 h = tmp % heads, rank = tmp / heads, tid = threadIdx.x, sg = tid >> 5u, lane = tid & 31u;
     u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
     u32 i_base = i_part * I_PER, j_col = (j_tile << 5u) + (j_sub << 2u);
-    u32 kh = h / (heads / kv_heads), hh = (FIXED_HH > 0u) ? FIXED_HH : (store >> 8u);
+    u32 kh = (heads == kv_heads) ? h : (h / (heads / kv_heads));
+    u32 hh = (FIXED_HH > 0u) ? FIXED_HH : (store >> 8u);
     StateStream stream;
     TESSERA_PDL_WAIT();
     ActiveSlot act;
@@ -335,7 +413,7 @@ TESSERA_FN void co_run(
         for (u32 u = 0u; u < I_PER; u++) st[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
 #pragma unroll
-        for (u32 u = 0u; u < I_PER; u++) st[u] = stream.fetch(state + st_off + u64(u) * u64(width));
+        for (u32 u = 0u; u < I_PER; u++) st[u] = stream.fetch(state, st_off + u64(u) * u64(width));
     }
     bool seen = false;
     u32 prev = 0u;
@@ -404,14 +482,14 @@ TESSERA_FN void co_run(
     TESSERA_PDL_GO();
     if (COMMIT || (store & 1u) != 0u) {
 #pragma unroll
-        for (u32 u = 0u; u < I_PER; u++) stream.commit(keep + st_off + u64(u) * u64(width), st[u]);
+        for (u32 u = 0u; u < I_PER; u++) stream.commit(keep, st_off + u64(u) * u64(width), st[u]);
     }
 }
 
 }  // namespace
 
 #define CO_ENTRY(SYM, COMMIT)                                                                     \
-    extern "C" __global__ __launch_bounds__(CDH_CO_THREADS, CDH_CO_RES) void SYM(                 \
+    extern "C" __global__ __launch_bounds__(CDH_CO_THREADS, CDH_CO_RES(COMMIT)) void SYM(         \
         const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,    \
         const float* __restrict__ g, const float* __restrict__ b,                                 \
         const u32* __restrict__ sl, const u32* __restrict__ pos,                                  \

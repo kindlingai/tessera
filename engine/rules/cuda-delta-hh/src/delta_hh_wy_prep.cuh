@@ -24,6 +24,9 @@ static_assert(WY_THREADS == 256 || WY_THREADS == 384);
 #if !defined(CDH_WY_SCAN_GROUPS)
 #define CDH_WY_SCAN_GROUPS 1
 #endif
+#if !defined(CDH_WY_STATE_FMT)
+#define CDH_WY_STATE_FMT 0
+#endif
 
 namespace {
 
@@ -120,17 +123,22 @@ TESSERA_FN void hh_st1(float* p, u64 idx, float v, bool bf) {
     else p[idx] = v;
 }
 
+template <bool CS = false>
 TESSERA_FN void hh_st2(float* p, u64 idx, float v0, float v1, bool bf) {
     if (bf) {
         u16* h = reinterpret_cast<u16*>(p) + idx;
         if ((reinterpret_cast<u64>(h) & 3ull) == 0ull) {
-            *reinterpret_cast<u32*>(h) = prim::to_bf16x2(v0, v1);
+            u32 bits = prim::to_bf16x2(v0, v1);
+            if constexpr (CS) __stcs(reinterpret_cast<u32*>(h), bits);
+            else *reinterpret_cast<u32*>(h) = bits;
             return;
         }
     } else {
         float* fp = p + idx;
         if ((reinterpret_cast<u64>(fp) & 7ull) == 0ull) {
-            *reinterpret_cast<float2*>(fp) = make_float2(v0, v1);
+            float2 fv = make_float2(v0, v1);
+            if constexpr (CS) __stcs(reinterpret_cast<float2*>(fp), fv);
+            else *reinterpret_cast<float2*>(fp) = fv;
             return;
         }
     }
@@ -298,54 +306,6 @@ TESSERA_FN void hh_scale_s(float s_reg[NT][4], float factor) {
 }
 
 template <u32 VTILE, u32 NT>
-TESSERA_FN void hh_load_s(
-    float s_reg[NT][4], const float* state, u64 state_base, u32 width, u32 v_base,
-    u32 warp, u32 g, u32 t) {
-    bool aligned_f2 = ((width & 1u) == 0u) && ((reinterpret_cast<u64>(state) & 7ull) == 0ull);
-    u32 d0 = (warp << 4u) + g, d1 = d0 + 8u;
-    u64 r0 = state_base + u64(d0) * u64(width), r1 = state_base + u64(d1) * u64(width);
-#pragma unroll
-    for (u32 ni = 0u; ni < NT; ni++) {
-        u32 vl = (ni << 3u) + (t << 1u);
-        if (aligned_f2 && v_base + vl + 1u < width) {
-            float2 f0 = __ldcs(reinterpret_cast<const float2*>(state + r0 + vl));
-            float2 f1 = __ldcs(reinterpret_cast<const float2*>(state + r1 + vl));
-            s_reg[ni][0] = f0.x; s_reg[ni][1] = f0.y;
-            s_reg[ni][2] = f1.x; s_reg[ni][3] = f1.y;
-        } else {
-            s_reg[ni][0] = (v_base + vl < width) ? __ldcs(state + r0 + vl) : 0.0f;
-            s_reg[ni][1] = (v_base + vl + 1u < width) ? __ldcs(state + r0 + vl + 1u) : 0.0f;
-            s_reg[ni][2] = (v_base + vl < width) ? __ldcs(state + r1 + vl) : 0.0f;
-            s_reg[ni][3] = (v_base + vl + 1u < width) ? __ldcs(state + r1 + vl + 1u) : 0.0f;
-        }
-    }
-}
-
-template <u32 VTILE, u32 NT>
-TESSERA_FN void hh_store_s(
-    const float s_reg[NT][4], float* keep, u64 state_base, u32 width, u32 v_base,
-    u32 warp, u32 g, u32 t) {
-    bool aligned_f2 = ((width & 1u) == 0u) && ((reinterpret_cast<u64>(keep) & 7ull) == 0ull);
-    u32 d0 = (warp << 4u) + g, d1 = d0 + 8u;
-    u64 r0 = state_base + u64(d0) * u64(width), r1 = state_base + u64(d1) * u64(width);
-#pragma unroll
-    for (u32 ni = 0u; ni < NT; ni++) {
-        u32 vl = (ni << 3u) + (t << 1u);
-        if (aligned_f2 && v_base + vl + 1u < width) {
-            __stcs(reinterpret_cast<float2*>(keep + r0 + vl),
-                   make_float2(s_reg[ni][0], s_reg[ni][1]));
-            __stcs(reinterpret_cast<float2*>(keep + r1 + vl),
-                   make_float2(s_reg[ni][2], s_reg[ni][3]));
-        } else {
-            if (v_base + vl < width) __stcs(keep + r0 + vl, s_reg[ni][0]);
-            if (v_base + vl + 1u < width) __stcs(keep + r0 + vl + 1u, s_reg[ni][1]);
-            if (v_base + vl < width) __stcs(keep + r1 + vl, s_reg[ni][2]);
-            if (v_base + vl + 1u < width) __stcs(keep + r1 + vl + 1u, s_reg[ni][3]);
-        }
-    }
-}
-
-template <u32 VTILE, u32 NT>
 TESSERA_FN void hh_seq_token(
     SeqSmem64T<VTILE>& seq, float s_reg[NT][4],
     const float* q, const float* k, const float* v, const float* decay, const float* rate,
@@ -419,15 +379,16 @@ TESSERA_FN void hh_seq_token(
     }
 }
 
-template <typename Smem>
-TESSERA_FN bool prep_scan_decay_rate(
-    Smem& sm, const float* decay, const float* rate, u32 heads, u32 h,
+template <typename Smem, bool LDG_ROW = false>
+TESSERA_FN bool prep_scan_decay_rate_rows(
+    Smem& sm, const u32* row_idx, const float* decay, const float* rate, u32 heads, u32 h,
     u32 cnt, u32 hh, u32 L, bool bf_d, bool bf_b, u32 warp, u32 lane) {
     bool bad = false;
     if (warp == 0u) {
         float gv = 0.0f;
         if (lane < cnt) {
-            u64 rh = u64(sm.row_idx[lane]) * u64(heads) + u64(h);
+            u32 row = LDG_ROW ? __ldg(&row_idx[lane]) : row_idx[lane];
+            u64 rh = u64(row) * u64(heads) + u64(h);
             float raw_g = hh_ld1(decay, rh, bf_d);
             if (!(raw_g <= 0.0f && isfinite(raw_g))) bad = true;
             gv = fmaxf(fminf(raw_g, 0.0f), -104.0f);
@@ -452,13 +413,22 @@ TESSERA_FN bool prep_scan_decay_rate(
         float bv = 0.0f;
         if (u < L) {
             u32 ts = sm.tok_step[u], tk = ts >> 8u, m = ts & 255u;
-            u64 b_idx = (u64(sm.row_idx[tk]) * u64(heads) + u64(h)) * u64(hh) + u64(m);
+            u32 row = LDG_ROW ? __ldg(&row_idx[tk]) : row_idx[tk];
+            u64 b_idx = (u64(row) * u64(heads) + u64(h)) * u64(hh) + u64(m);
             bv = hh_ld1(rate, b_idx, bf_b);
             if (!(fabsf(bv) <= 16.0f)) bad = true;
         }
         sm.beta[u] = bv;
     }
     return bad;
+}
+
+template <typename Smem>
+TESSERA_FN bool prep_scan_decay_rate(
+    Smem& sm, const float* decay, const float* rate, u32 heads, u32 h,
+    u32 cnt, u32 hh, u32 L, bool bf_d, bool bf_b, u32 warp, u32 lane) {
+    return prep_scan_decay_rate_rows<Smem, false>(
+        sm, sm.row_idx, decay, rate, heads, h, cnt, hh, L, bf_d, bf_b, warp, lane);
 }
 
 TESSERA_FN void prep_issue_qk_async(
@@ -760,6 +730,86 @@ TESSERA_FN void prep_write_cq_pack(
     }
 }
 
+TESSERA_FN u32 hh_decode_gqa_head(u32 head, u32 heads, u32 kv_heads) {
+    u32 kh, gqa_grp, tmp;
+    hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
+    hh_divmod_small(head, gqa_grp, kh, tmp);
+    return kh;
+}
+
+TESSERA_FN void hh_init_tok_step(u32 (&tok_step)[HH_CHUNK], u32 hh, u32 tid) {
+    if (tid < HH_CHUNK) {
+        u32 tk, m;
+        hh_divmod_small(tid, hh, tk, m);
+        if (tk >= HH_MAX_TOKS_CAP) tk = HH_MAX_TOKS_CAP - 1u;
+        tok_step[tid] = (tk << 8u) | m;
+    }
+}
+
+TESSERA_FN u32 hh_pack_ts_r01(u32 r0, u32 hh) {
+    u32 tk0, m0, tk1, m1;
+    hh_divmod_small(r0, hh, tk0, m0);
+    hh_divmod_small(r0 + 8u, hh, tk1, m1);
+    if (tk0 >= HH_MAX_TOKS_CAP) tk0 = HH_MAX_TOKS_CAP - 1u;
+    if (tk1 >= HH_MAX_TOKS_CAP) tk1 = HH_MAX_TOKS_CAP - 1u;
+    return (tk0 << 8u) | m0 | (tk1 << 24u) | (m1 << 16u);
+}
+
+template <typename Smem>
+TESSERA_FN bool prep_stage_chunk(
+    Smem& sm, u32 (&buf_k)[HH_CHUNK][HH_STRIDE_K], u32 (&buf_q)[HH_MAX_TOKS_CAP][HH_STRIDE_K],
+    const SlimChunkDesc64& desc, const float* q, const float* k,
+    const float* decay, const float* rate, float scale,
+    u32 heads, u32 kv_heads, u32 head, u32 kh, u32 cnt, u32 hh, u32 L,
+    u32 io, bool k_u4, bool q_u4, u32 tid, u32 warp, u32 lane) {
+    if (tid < cnt) sm.row_idx[tid] = desc.row_idx[tid];
+    __syncthreads();
+    if (tid < CDH_WY_THREADS) {
+        prep_issue_qk_async(buf_k, buf_q, sm.row_idx, sm.tok_step,
+                            q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
+    }
+    bool bad = prep_scan_decay_rate(
+        sm, decay, rate, heads, head, cnt, hh, L, (io & 8u) != 0u, (io & 16u) != 0u, warp, lane);
+    if (tid < CDH_WY_THREADS) {
+        bad |= prep_finish_qk_bufs(
+            buf_k, buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L,
+            (io & 1u) != 0u, (io & 2u) != 0u, k_u4, q_u4, tid);
+    }
+    return bad || !(fabsf(scale) <= 64.0f);
+}
+
+TESSERA_FN bool prep_qk_gemm(
+    float qk[2][4], u32& qm, u32& q_nb, u32 a_q, u32 a_k,
+    u32 cnt, u32 hh, u32 L, u32 warp, bool active) {
+    qm = (warp & 4u) << 2u;
+    q_nb = (warp & 3u) << 4u;
+    bool has_qk = active && qm < cnt && q_nb < L && q_nb < (qm + 16u) * hh;
+    if (has_qk) {
+        float dummy[2][4];
+        hh_gemm_ab_k128<false, true>(qk, dummy, a_q, 0u, a_k, qm, 0u, q_nb);
+    }
+    return has_qk;
+}
+
+TESSERA_FN void prep_kk_gemm(
+    float c0[2][4], float c1[2][4], u32& mb0, u32& nb0, u32 a_k, u32 warp) {
+    mb0 = 0u; nb0 = 0u;
+    if (warp == 2u || warp == 3u) {
+        mb0 = (warp == 3u) ? 0u : 32u;
+        hh_gemm_ab_k128<true, false>(c0, c1, a_k, a_k, a_k, mb0, mb0 + 16u, 0u);
+    } else if (warp < 8u) {
+        switch (warp) {
+            case 0u: mb0 = 16u; nb0 = 16u; break;
+            case 1u: mb0 = 32u; nb0 = 16u; break;
+            case 4u: mb0 = 48u; nb0 = 16u; break;
+            case 5u: mb0 = 32u; nb0 = 32u; break;
+            case 6u: mb0 = 48u; nb0 = 32u; break;
+            default: mb0 = 48u; nb0 = 48u; break;
+        }
+        hh_gemm_ab_k128<false, false>(c0, c1, a_k, 0u, a_k, mb0, 0u, nb0);
+    }
+}
+
 }  // namespace
 
 // Parallel chunk prep emitting FP32 T and C_q tables.
@@ -777,26 +827,17 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
     }
 
     u32 io = (store >> 1u) & 63u, hh = store >> 8u;
-    bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u;
-    bool bf_d = (io & 8u) != 0u, bf_b = (io & 16u) != 0u;
 #if __CUDA_ARCH__ >= 800
-    bool k_u4 = bf_k && ((reinterpret_cast<u64>(k) & 15ull) == 0ull);
-    bool q_u4 = bf_q && ((reinterpret_cast<u64>(q) & 15ull) == 0ull);
+    bool k_u4 = ((io & 2u) != 0u) && ((reinterpret_cast<u64>(k) & 15ull) == 0ull);
+    bool q_u4 = ((io & 1u) != 0u) && ((reinterpret_cast<u64>(q) & 15ull) == 0ull);
 #else
     bool k_u4 = false, q_u4 = false;
 #endif
-    u32 kh, gqa_grp, tmp;
-    hh_divmod_small(heads, kv_heads, gqa_grp, tmp);
-    hh_divmod_small(head, gqa_grp, kh, tmp);
+    u32 kh = hh_decode_gqa_head(head, heads, kv_heads);
     u32 tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u, g = lane >> 2u, t = lane & 3u;
 
     __shared__ PrepSmem64 sm;
-    if (tid < HH_CHUNK) {
-        u32 tk, m;
-        hh_divmod_small(tid, hh, tk, m);
-        if (tk >= HH_MAX_TOKS_CAP) tk = HH_MAX_TOKS_CAP - 1u;
-        sm.tok_step[tid] = (tk << 8u) | m;
-    }
+    hh_init_tok_step(sm.tok_step, hh, tid);
     TESSERA_PDL_WAIT();
     if (cid >= scan_buf[0]) return;
 
@@ -804,28 +845,21 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
     u32 cnt = desc.cnt;
     if (desc.dup_r != 0xFFFFFFFFu || cnt <= 1u) return;
     u32 L = cnt * hh;
-    if (tid < cnt) sm.row_idx[tid] = desc.row_idx[tid];
-    __syncthreads();
 
     SlimChunkPrep64& prep = preps[u64(cid) * u64(heads) + u64(head)];
-    if (tid < CDH_WY_THREADS)
-        prep_issue_qk_async(sm.kl.buf_k, sm.qd.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, k_u4, q_u4, tid);
-    bool bad = prep_scan_decay_rate(sm, decay, rate, heads, head, cnt, hh, L, bf_d, bf_b, warp, lane);
-    if (tid < CDH_WY_THREADS)
-        bad |= prep_finish_qk_bufs(sm.kl.buf_k, sm.qd.buf_q, sm.row_idx, sm.tok_step, q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, k_u4, q_u4, tid);
-    bad |= !(fabsf(scale) <= 64.0f);
+    bool bad = prep_stage_chunk(
+        sm, sm.kl.buf_k, sm.qd.buf_q, desc, q, k, decay, rate, scale,
+        heads, kv_heads, head, kh, cnt, hh, L, io, k_u4, q_u4, tid, warp, lane);
     if (__syncthreads_or(bad ? 1 : 0) != 0) { if (tid == 0u) prep.bad = 1u; return; }
 
     u32 a_k = hh_smem_addr(&sm.kl.buf_k[0][0]), a_q = hh_smem_addr(&sm.qd.buf_q[0][0]);
 
     // Compute Q@K^T first so qk regs die before K@K^T.
     {
-        float qk[2][4] = {{0.0f}}, qk_dummy[2][4];
-        u32 qm = (warp & 4u) << 2u, q_nb = (warp & 3u) << 4u;
-        bool has_qk = (WY_THREADS == 256 || warp >= 4u) && qm < cnt && q_nb < L && q_nb < (qm + 16u) * hh;
-        if (has_qk) {
-            hh_gemm_ab_k128<false, true>(qk, qk_dummy, a_q, 0u, a_k, qm, 0u, q_nb);
-        }
+        float qk[2][4] = {{0.0f}};
+        u32 qm = 0u, q_nb = 0u;
+        bool has_qk = prep_qk_gemm(
+            qk, qm, q_nb, a_q, a_k, cnt, hh, L, warp, WY_THREADS == 256 || warp >= 4u);
         __syncthreads();
         hh_build_decay_mat(sm.qd.dc.dmat, sm.g_tok, cnt, tid, WY_THREADS);
         for (u32 i = tid; i < HH_CQ_PACK; i += WY_THREADS) sm.qd.dc.cq_pack[i] = 0.0f;
@@ -837,20 +871,7 @@ extern "C" __global__ __launch_bounds__(WY_THREADS, CDH_WY_GROUPS) void HH_PREP_
 
     float c0[2][4] = {{0.0f}}, c1[2][4] = {{0.0f}};
     u32 mb0 = 0u, nb0 = 0u;
-    if (warp == 2u || warp == 3u) {
-        mb0 = (warp == 3u) ? 0u : 32u;
-        hh_gemm_ab_k128<true, false>(c0, c1, a_k, a_k, a_k, mb0, mb0 + 16u, 0u);
-    } else if (warp < 8u) {
-        switch (warp) {
-            case 0u: mb0 = 16u; nb0 = 16u; break;
-            case 1u: mb0 = 32u; nb0 = 16u; break;
-            case 4u: mb0 = 48u; nb0 = 16u; break;
-            case 5u: mb0 = 32u; nb0 = 32u; break;
-            case 6u: mb0 = 48u; nb0 = 32u; break;
-            default: mb0 = 48u; nb0 = 48u; break;
-        }
-        hh_gemm_ab_k128<false, false>(c0, c1, a_k, 0u, a_k, mb0, 0u, nb0);
-    }
+    prep_kk_gemm(c0, c1, mb0, nb0, a_k, warp);
     __syncthreads();
     if (tid < (HH_CQ_PACK >> 2u)) {
         reinterpret_cast<float4*>(prep.cq_pack)[tid] = reinterpret_cast<const float4*>(sm.qd.dc.cq_pack)[tid];
