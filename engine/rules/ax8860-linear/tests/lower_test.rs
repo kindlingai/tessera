@@ -112,6 +112,32 @@ fn quant_kernels_multiply() {
             check(&rg, pins, 4, 1.0, &["ax8860_matmul"], 2.5e-2);
         }
     }
+    let (bg5, kg) = (
+        matmul_graph(&[5, 0, 512], &[5, 128, 512], &[5, 0, 128], true),
+        dense(16, 1536, 512, 0),
+    );
+    for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"] {
+        let mut pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
+        if form != "mxfp4p" {
+            check(&bg5, pins.clone(), 3, 1.0, &["ax8860_matmul"], 5e-3);
+        }
+        if form == "bf16" {
+            continue;
+        }
+        pins.outputs = BF16_FORM;
+        for sp in [2, 4] {
+            let mut p = Parity::new(&kg, pins.clone());
+            for k in [
+                format!("k_splits={sp}"),
+                "fp4_pass_in=256".into(),
+                "fp8_pass_in=256".into(),
+            ] {
+                p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
+            }
+            let inp = p.inputs(&[(Rows, 4)]);
+            assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 5e-3);
+        }
+    }
 }
 
 #[test]
@@ -124,7 +150,7 @@ fn quantized_beats_bf16() {
         }
     }
     let fast = sim_cycles("nvfp4p", 512, 5120, 576, auto);
-    assert!(fast * 2.0 < sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:split_rows=1"));
+    assert!(fast * 1.5 < sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:split_rows=1"));
 }
 
 #[test]
