@@ -2193,6 +2193,10 @@
           "takes": true
         },
         {
+          "flag": "--prefill-shadow",
+          "takes": true
+        },
+        {
           "flag": "--kv-cache-tokens",
           "takes": true
         },

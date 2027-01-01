@@ -110,6 +110,17 @@ fn inputs(
     ids: &[u32],
     ple: &mut Option<PleStore>,
 ) -> Result<Vec<Tensor>, Error> {
+    inputs_at(graph, entry, ids, 0, 0.0, ple)
+}
+
+pub(super) fn inputs_at(
+    graph: &Graph,
+    entry: usize,
+    ids: &[u32],
+    pos0: u32,
+    steer_scale: f32,
+    ple: &mut Option<PleStore>,
+) -> Result<Vec<Tensor>, Error> {
     let n = ids.len();
     let rows: Vec<_> = ids
         .iter()
@@ -117,18 +128,29 @@ fn inputs(
         .map(|(i, &token)| Row {
             slot: 0,
             token,
-            position: i as u32,
+            position: pos0 + i as u32,
         })
         .collect();
     let mut feeds = Vec::new();
     for port in &graph.entries[entry].inputs {
         feeds.push(match port.role {
             Role::Tokens => Tensor::u32(vec![n], ids.to_vec()),
-            Role::Positions => Tensor::u32(vec![n], (0..n as u32).collect()),
+            Role::Positions => Tensor::u32(vec![n], (pos0..pos0 + n as u32).collect()),
             Role::Slots => Tensor::u32(vec![n], vec![0; n]),
+            Role::Steer => {
+                let bits = steer_scale.to_bits();
+                let mut ctrl = Vec::with_capacity(n * 2);
+                for _ in 0..n {
+                    ctrl.push(0u32);
+                    ctrl.push(bits);
+                }
+                Tensor::u32(vec![n, 2], ctrl)
+            }
             Role::Ple => {
                 let p = ple.as_mut().ok_or("missing PLE store")?;
-                p.seed(0, &[]);
+                if pos0 == 0 {
+                    p.seed(0, &[]);
+                }
                 p.fill(&rows, n)?
             }
             Role::Mrope

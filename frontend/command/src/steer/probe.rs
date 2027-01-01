@@ -1,6 +1,6 @@
 //! Interactive activation probe server for steering vector development.
 
-use super::inputs;
+use super::inputs_at;
 use super::math::{
     CachedFit, CachedRun, Stream, algebra, cos_sim, cross_layer, dot_f64, l2_diff, norm_f64,
     pca_2d, power_pc, token_align, top_dims,
@@ -14,9 +14,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::time::Instant;
 use tessera_chat::{ChatSettings, Message, Template};
 use tessera_engine::comm::Transport;
-use tessera_engine::{PleStore, StepRunner, Steps, Wants, steer};
+use tessera_engine::kv::steering::Mode as SteerMode;
+use tessera_engine::{PleStore, SteeringPlan, StepRunner, Steps, Tensor, Wants, Weight, steer};
 use tessera_tasks::Error;
 use tessera_tasks::task::{Run, Sink, Task};
 use tessera_tokenize::hf::Hf;
@@ -43,6 +45,12 @@ pub(crate) struct SteerProbe {
 }
 crate::task::cli_entry!("steer-probe":SteerProbe,crate::task::OnSource,false);
 
+struct SteerSlot {
+    weight: u32,
+    layer: usize,
+    is_dir: bool,
+}
+
 struct State {
     runner: StepRunner,
     control: Option<Box<dyn Transport>>,
@@ -51,21 +59,26 @@ struct State {
     hidden: usize,
     layers: usize,
     indices: Vec<usize>,
+    steer_slots: Vec<SteerSlot>,
     has_logits: bool,
     max_len: usize,
     tok: Hf,
+    eos_ids: Vec<u32>,
     chat: Option<Template>,
     chat_sha: Option<String>,
     weight_set: Option<String>,
     model_name: String,
     overlays: Vec<String>,
     next_id: u64,
+    loaded_fit: Option<u64>,
     runs: VecDeque<CachedRun>,
     fits: VecDeque<CachedFit>,
 }
 
 const MAX_RUNS: usize = 32;
 const MAX_FITS: usize = 16;
+const CMD_RUN: u8 = 1;
+const CMD_STEER: u8 = 2;
 
 fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -76,11 +89,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn send_tokens(control: &mut Option<Box<dyn Transport>>, ids: &[u32]) -> Result<(), Error> {
+fn send_run(
+    control: &mut Option<Box<dyn Transport>>,
+    ids: &[u32],
+    pos0: u32,
+    scale: f32,
+    wants_all: bool,
+) -> Result<(), Error> {
     let Some(ctrl) = control.as_mut() else {
         return Ok(());
     };
-    let mut buf = Vec::with_capacity(4 + ids.len() * 4);
+    let mut buf = Vec::with_capacity(14 + ids.len() * 4);
+    buf.push(CMD_RUN);
+    buf.push(u8::from(wants_all));
+    buf.extend_from_slice(&pos0.to_le_bytes());
+    buf.extend_from_slice(&scale.to_le_bytes());
     buf.extend_from_slice(&(ids.len() as u32).to_le_bytes());
     for &id in ids {
         buf.extend_from_slice(&id.to_le_bytes());
@@ -89,30 +112,150 @@ fn send_tokens(control: &mut Option<Box<dyn Transport>>, ids: &[u32]) -> Result<
     Ok(())
 }
 
-fn recv_tokens(control: &mut Box<dyn Transport>) -> Result<Option<Vec<u32>>, Error> {
-    let parts = control.exchange(&[]).map_err(|e| format!("control: {e}"))?;
-    let raw = parts.first().ok_or("missing rank 0 broadcast")?;
-    if raw.len() < 4 {
-        return Ok(None);
+fn send_steer(
+    control: &mut Option<Box<dyn Transport>>,
+    mode_code: f32,
+    layers: &[u32],
+    alphas: &[f32],
+    dirs: &[Vec<f32>],
+) -> Result<(), Error> {
+    let Some(ctrl) = control.as_mut() else {
+        return Ok(());
+    };
+    let h = dirs.first().map_or(0, Vec::len);
+    let mut buf = Vec::with_capacity(13 + layers.len() * (8 + h * 4));
+    buf.push(CMD_STEER);
+    buf.extend_from_slice(&mode_code.to_le_bytes());
+    buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(h as u32).to_le_bytes());
+    for ((&l, &a), d) in layers.iter().zip(alphas).zip(dirs) {
+        buf.extend_from_slice(&l.to_le_bytes());
+        buf.extend_from_slice(&a.to_le_bytes());
+        for &v in d {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
     }
-    let n = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
-    if n == 0 {
-        return Ok(None);
+    ctrl.exchange(&buf).map_err(|e| format!("control: {e}"))?;
+    Ok(())
+}
+
+fn apply_steer_weights(
+    runner: &mut StepRunner,
+    slots: &[SteerSlot],
+    hidden: usize,
+    mode_code: f32,
+    layers: &[u32],
+    alphas: &[f32],
+    dirs: &[Vec<f32>],
+) -> Result<(), Error> {
+    let zeros = vec![0.0f32; hidden];
+    for s in slots {
+        let found = layers.binary_search(&(s.layer as u32)).ok();
+        let tensor = if s.is_dir {
+            let v = found.map_or_else(|| zeros.clone(), |i| dirs[i].clone());
+            Tensor::f32(vec![1, hidden], v)
+        } else {
+            let (a, m) = found.map_or((0.0, 0.0), |i| (alphas[i], mode_code));
+            Tensor::f32(vec![1, 2], vec![a, m])
+        };
+        runner.load_one(s.weight, &Weight::Floats(tensor))?;
     }
-    let mut ids = Vec::with_capacity(n);
-    for &chunk in raw[4..].as_chunks::<4>().0.iter().take(n) {
-        ids.push(u32::from_le_bytes(chunk));
+    Ok(())
+}
+
+fn worker_loop(
+    mut runner: StepRunner,
+    mut ctrl: Box<dyn Transport>,
+    mut ple: Option<PleStore>,
+    entry: usize,
+    hidden: usize,
+    slots: &[SteerSlot],
+) -> Result<(), Error> {
+    loop {
+        let parts = ctrl.exchange(&[]).map_err(|e| format!("control: {e}"))?;
+        let raw = parts.first().ok_or("missing rank 0 broadcast")?;
+        if raw.is_empty() {
+            return Ok(());
+        }
+        match raw[0] {
+            CMD_RUN if raw.len() >= 14 => {
+                let pos0 = u32::from_le_bytes(raw[2..6].try_into().unwrap());
+                let scale = f32::from_le_bytes(raw[6..10].try_into().unwrap());
+                let n = u32::from_le_bytes(raw[10..14].try_into().unwrap()) as usize;
+                let mut ids = Vec::with_capacity(n);
+                for &chunk in raw[14..].as_chunks::<4>().0.iter().take(n) {
+                    ids.push(u32::from_le_bytes(chunk));
+                }
+                let feeds = inputs_at(runner.graph(), entry, &ids, pos0, scale, &mut ple)?;
+                let end_pos = pos0 as usize + ids.len() - 1;
+                let _ = runner.run_step(entry, &feeds, ids.len(), end_pos, 1, Wants::ALL)?;
+            }
+            CMD_STEER if raw.len() >= 13 => {
+                let mode_code = f32::from_le_bytes(raw[1..5].try_into().unwrap());
+                let count = u32::from_le_bytes(raw[5..9].try_into().unwrap()) as usize;
+                let h = u32::from_le_bytes(raw[9..13].try_into().unwrap()) as usize;
+                let mut layers = Vec::with_capacity(count);
+                let mut alphas = Vec::with_capacity(count);
+                let mut dirs = Vec::with_capacity(count);
+                let mut off = 13;
+                for _ in 0..count {
+                    layers.push(u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()));
+                    alphas.push(f32::from_le_bytes(
+                        raw[off + 4..off + 8].try_into().unwrap(),
+                    ));
+                    off += 8;
+                    let mut d = Vec::with_capacity(h);
+                    for &c in raw[off..off + h * 4].as_chunks::<4>().0 {
+                        d.push(f32::from_le_bytes(c));
+                    }
+                    off += h * 4;
+                    dirs.push(d);
+                }
+                apply_steer_weights(
+                    &mut runner,
+                    slots,
+                    hidden,
+                    mode_code,
+                    &layers,
+                    &alphas,
+                    &dirs,
+                )?;
+            }
+            _ => return Ok(()),
+        }
     }
-    Ok(Some(ids))
 }
 
 impl State {
+    fn ensure_fit_loaded(&mut self, fit_id: u64) -> Result<(), Error> {
+        if self.loaded_fit == Some(fit_id) {
+            return Ok(());
+        }
+        let fit = self.get_fit(fit_id)?;
+        let mode_code = SteerMode::parse(&fit.mode)?.code();
+        let layers = fit.layers.clone();
+        let alphas = fit.alphas.clone();
+        let dirs = fit.dirs.clone();
+        send_steer(&mut self.control, mode_code, &layers, &alphas, &dirs)?;
+        apply_steer_weights(
+            &mut self.runner,
+            &self.steer_slots,
+            self.hidden,
+            mode_code,
+            &layers,
+            &alphas,
+            &dirs,
+        )?;
+        self.loaded_fit = Some(fit_id);
+        Ok(())
+    }
+
     fn run_tokens(&mut self, ids: &[u32], top_k: usize) -> Result<Value, Error> {
         if ids.is_empty() || ids.len() > self.max_len {
             return Err(format!("token count {} outside 1..={}", ids.len(), self.max_len).into());
         }
-        send_tokens(&mut self.control, ids)?;
-        let feeds = inputs(self.runner.graph(), self.entry, ids, &mut self.ple)?;
+        send_run(&mut self.control, ids, 0, 0.0, true)?;
+        let feeds = inputs_at(self.runner.graph(), self.entry, ids, 0, 0.0, &mut self.ple)?;
         let outputs =
             self.runner
                 .run_step(self.entry, &feeds, ids.len(), ids.len() - 1, 1, Wants::ALL)?;
@@ -173,13 +316,106 @@ impl State {
             self.runs.pop_front();
         }
         Ok(json!({
-            "run_id": id,
-            "tokens": ids,
-            "pieces": pieces,
-            "next_tokens": next_tokens,
-            "entropy": entropy,
-            "layers": self.layers,
-            "hidden_size": self.hidden,
+            "run_id": id, "tokens": ids, "pieces": pieces, "next_tokens": next_tokens,
+            "entropy": entropy, "layers": self.layers, "hidden_size": self.hidden,
+        }))
+    }
+
+    fn decode_one(
+        &mut self,
+        prompt_ids: &[u32],
+        scale: f32,
+        max_tokens: usize,
+    ) -> Result<String, Error> {
+        if prompt_ids.is_empty() || prompt_ids.len() >= self.max_len {
+            return Err("prompt exceeds max_len".into());
+        }
+        let budget = max_tokens.min(self.max_len - prompt_ids.len());
+        send_run(&mut self.control, prompt_ids, 0, scale, false)?;
+        let feeds = inputs_at(
+            self.runner.graph(),
+            self.entry,
+            prompt_ids,
+            0,
+            scale,
+            &mut self.ple,
+        )?;
+        let outs = self.runner.run_step(
+            self.entry,
+            &feeds,
+            prompt_ids.len(),
+            prompt_ids.len() - 1,
+            1,
+            Wants::ALL,
+        )?;
+        let mut next = argmax_last(outs[0].floats()?, prompt_ids.len());
+        let mut out_ids = Vec::with_capacity(budget);
+        for pos in (prompt_ids.len() as u32..).take(budget) {
+            if self.eos_ids.contains(&next) {
+                break;
+            }
+            out_ids.push(next);
+            let step_ids = [next];
+            send_run(&mut self.control, &step_ids, pos, scale, false)?;
+            let f = inputs_at(
+                self.runner.graph(),
+                self.entry,
+                &step_ids,
+                pos,
+                scale,
+                &mut self.ple,
+            )?;
+            let o = self
+                .runner
+                .run_step(self.entry, &f, 1, pos as usize, 1, Wants::ALL)?;
+            next = argmax_last(o[0].floats()?, 1);
+        }
+        Ok(self.tok.decode(&out_ids))
+    }
+
+    fn generate_test(&mut self, req: GenReq) -> Result<Value, Error> {
+        if !self.has_logits {
+            return Err("model has no logits output".into());
+        }
+        let t0 = Instant::now();
+        let text = if let Some(chat) = &self.chat {
+            let mut msgs = Vec::new();
+            if let Some(sys) = &req.system
+                && !sys.trim().is_empty()
+            {
+                msgs.push(Message {
+                    role: "system".into(),
+                    content: Some(sys.trim().into()),
+                    ..Default::default()
+                });
+            }
+            msgs.push(Message {
+                role: "user".into(),
+                content: Some(req.prompt.clone()),
+                ..Default::default()
+            });
+            chat.render(&msgs, req.think)
+                .map_err(|e| format!("template: {e}"))?
+        } else {
+            req.prompt.clone()
+        };
+        let prompt_ids = self.tok.encode_special(&text)?;
+        let max_tok = req.max_tokens.unwrap_or(64).min(256);
+        let scale = req.scale.unwrap_or(1.0);
+        if let Some(fid) = req.fit_id {
+            self.ensure_fit_loaded(fid)?;
+        }
+        let steered = self.decode_one(&prompt_ids, scale, max_tok)?;
+        let baseline = if req.compare_baseline {
+            Some(self.decode_one(&prompt_ids, 0.0, max_tok)?)
+        } else {
+            None
+        };
+        Ok(json!({
+            "steered": steered,
+            "baseline": baseline,
+            "scale": scale,
+            "ms": t0.elapsed().as_millis() as u64,
         }))
     }
 
@@ -262,10 +498,8 @@ impl State {
         let va = ra.vec(req.tok_a, req.layer, stream);
         let vb = rb.vec(req.tok_b, req.layer, stream);
         let mut out = json!({
-            "tok_a": req.tok_a,
-            "tok_b": req.tok_b,
-            "piece_a": ra.pieces[req.tok_a],
-            "piece_b": rb.pieces[req.tok_b],
+            "tok_a": req.tok_a, "tok_b": req.tok_b,
+            "piece_a": ra.pieces[req.tok_a], "piece_b": rb.pieces[req.tok_b],
             "layer": req.layer,
             "top_dims": top_dims(&va, &vb, req.top_k),
             "pca": pca_2d(ra, rb, req.layer, stream),
@@ -488,8 +722,13 @@ impl State {
         Ok(resp)
     }
 
-    fn pack(&self, req: PackReq) -> Result<Value, Error> {
-        let fit = self.get_fit(req.fit_id)?;
+    fn build_safetensors(
+        &self,
+        fit_id: u64,
+        profile_name: &str,
+        base_manifest: Option<&str>,
+    ) -> Result<(Vec<u8>, String, usize, String), Error> {
+        let fit = self.get_fit(fit_id)?;
         if fit.layers.is_empty() {
             return Err("no selected layers to pack".into());
         }
@@ -502,7 +741,7 @@ impl State {
             }
         }
         let payload_sha = sha256_hex(&payload);
-        let model_id = if let Some(base) = &req.base_manifest {
+        let model_id = if let Some(base) = base_manifest {
             read_base_model(PathBuf::from(base))?
         } else {
             let zero = "0".repeat(64);
@@ -513,9 +752,9 @@ impl State {
                 "hidden_size": self.hidden, "layer_count": self.layers,
             })
         };
-        let ds_sha = sha256_hex(req.profile_name.as_bytes());
+        let ds_sha = sha256_hex(profile_name.as_bytes());
         let manifest = json!({
-            "schema_version": 1, "profile_name": req.profile_name, "model": model_id,
+            "schema_version": 1, "profile_name": profile_name, "model": model_id,
             "scope": fit.scope, "mode": fit.mode, "layers": fit.layers, "alphas": fit.alphas,
             "directions": {
                 "file": "directions.f32", "dtype": "float32-le",
@@ -544,20 +783,42 @@ impl State {
         while !hdr.len().is_multiple_of(8) {
             hdr.push(b' ');
         }
+        let mut bytes = Vec::with_capacity(8 + hdr.len() + payload.len());
+        bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&hdr);
+        bytes.extend_from_slice(&payload);
+        Ok((bytes, manifest_sha, fit.layers.len(), fit.mode.clone()))
+    }
+
+    fn pack(&self, req: PackReq) -> Result<Value, Error> {
+        let (bytes, sha, count, mode) =
+            self.build_safetensors(req.fit_id, &req.profile_name, req.base_manifest.as_deref())?;
         let out = PathBuf::from(&req.out_path);
         if let Some(p) = out.parent() {
             std::fs::create_dir_all(p)?;
         }
         let mut f = File::create(&out)?;
-        f.write_all(&(hdr.len() as u64).to_le_bytes())?;
-        f.write_all(&hdr)?;
-        f.write_all(&payload)?;
+        f.write_all(&bytes)?;
         f.flush()?;
         Ok(json!({
-            "path": req.out_path, "bytes": 8 + hdr.len() + payload.len(),
-            "manifest_sha256": manifest_sha, "layers_count": fit.layers.len(), "mode": fit.mode,
+            "path": req.out_path, "bytes": bytes.len(),
+            "manifest_sha256": sha, "layers_count": count, "mode": mode,
         }))
     }
+}
+
+fn argmax_last(logits: &[f32], rows: usize) -> u32 {
+    let vocab = logits.len() / rows.max(1);
+    let last = &logits[(rows - 1) * vocab..rows * vocab];
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in last.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
 }
 
 fn read_base_model(path: PathBuf) -> Result<Value, Error> {
@@ -593,6 +854,19 @@ struct RunReq {
 }
 fn default_top_k() -> usize {
     12
+}
+
+#[derive(Deserialize)]
+struct GenReq {
+    prompt: String,
+    system: Option<String>,
+    fit_id: Option<u64>,
+    scale: Option<f32>,
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    think: bool,
+    #[serde(default)]
+    compare_baseline: bool,
 }
 
 #[derive(Deserialize)]
@@ -664,6 +938,13 @@ struct AlgebraReq {
 }
 
 #[derive(Deserialize)]
+struct ExportReq {
+    fit_id: u64,
+    profile_name: String,
+    base_manifest: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct PackReq {
     fit_id: u64,
     profile_name: String,
@@ -694,6 +975,41 @@ fn handle_http(state: &mut State, mut stream: TcpStream) {
     }
     let mut body = vec![0u8; content_len.min(16 << 20)];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    if matches!(
+        (method, path),
+        ("POST", "/export" | "/v1/steerprobe/export")
+    ) {
+        let out = serde_json::from_slice::<ExportReq>(&body)
+            .map_err(Error::from)
+            .and_then(|r| {
+                let (bytes, _, _, _) = state.build_safetensors(
+                    r.fit_id,
+                    &r.profile_name,
+                    r.base_manifest.as_deref(),
+                )?;
+                Ok((r.profile_name, bytes))
+            });
+        match out {
+            Ok((name, bytes)) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}.safetensors\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+            Err(e) => {
+                let msg = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                let hdr = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    msg.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&msg);
+            }
+        }
         return;
     }
     let result: Result<Value, Error> = match (method, path) {
@@ -730,6 +1046,11 @@ fn handle_http(state: &mut State, mut stream: TcpStream) {
         ("POST", "/run" | "/v1/steerprobe/run") => serde_json::from_slice::<RunReq>(&body)
             .map_err(Error::from)
             .and_then(|r| state.run_tokens(&r.tokens, r.top_k_next)),
+        ("POST", "/generate" | "/v1/steerprobe/generate") => {
+            serde_json::from_slice::<GenReq>(&body)
+                .map_err(Error::from)
+                .and_then(|r| state.generate_test(r))
+        }
         ("POST", "/diff" | "/v1/steerprobe/diff") => serde_json::from_slice::<DiffReq>(&body)
             .map_err(Error::from)
             .and_then(|r| state.compute_diff(r)),
@@ -787,30 +1108,65 @@ impl Run<Source> for SteerProbe {
             o.manifest(),
         )?;
         let mut bundle = tessera_bundle::apply_overlays(bundle, &overlays)?;
-        let (entry, hidden, layers, indices, has_logits) =
-            steer::capture_with_logits(&mut bundle.graph)?;
-        let recipe = o.lowering(bundle.pins);
+        let (hidden, layers) = steer::dimensions(&bundle.graph)?;
+        let first_steer = bundle.graph.weights.len() as u32;
+        let steer_tables =
+            steer::rewrite(&mut bundle.graph, &SteeringPlan::ephemeral(hidden, layers))?;
+        let mut steer_slots = Vec::with_capacity(steer_tables.len());
+        let mut cur_layer = 0usize;
+        let mut seen_first = false;
+        for (i, t) in steer_tables.iter().enumerate() {
+            let is_dir = t.shape == [1, hidden];
+            if is_dir {
+                if seen_first {
+                    cur_layer += 1;
+                }
+                seen_first = true;
+            }
+            steer_slots.push(SteerSlot {
+                weight: first_steer + i as u32,
+                layer: cur_layer,
+                is_dir,
+            });
+        }
+        let (entry, _, _, indices, has_logits) = steer::capture_with_logits(&mut bundle.graph)?;
+        let mut recipe = o.lowering(bundle.pins);
+        recipe.pins = recipe
+            .pins
+            .pin("steering.*", tessera_engine::form::F32_FORM);
         let settings = tessera_frontend_settings::read();
         let (mut runner, control) =
             ranks.open_step_control(bundle.graph, max_len, (&recipe, &settings))?;
         bundle.weights.each(|at, w| runner.load_one(at, w))?;
-        let mut ple = bundle.ple.map(PleStore::open).transpose()?;
+        for (i, t) in steer_tables.into_iter().enumerate() {
+            runner.load_one(first_steer + i as u32, &Weight::Floats(t))?;
+        }
+        let ple = bundle.ple.map(PleStore::open).transpose()?;
 
         if ranks.rank() != 0 {
-            let mut ctrl = control.ok_or("worker rank missing control transport")?;
-            while let Some(ids) = recv_tokens(&mut ctrl)? {
-                let feeds = inputs(runner.graph(), entry, &ids, &mut ple)?;
-                let _ = runner.run_step(entry, &feeds, ids.len(), ids.len() - 1, 1, Wants::ALL)?;
-            }
-            return Ok(());
+            let ctrl = control.ok_or("worker rank missing control transport")?;
+            return worker_loop(runner, ctrl, ple, entry, hidden, &steer_slots);
         }
 
         let tok = Hf::open_dir(&o.model)?;
-        let chat_sha = bundle
+        let chat_cfg = bundle
             .chat
             .as_ref()
             .map(|c| ChatSettings::read(&c.dir, &c.text))
-            .transpose()?
+            .transpose()?;
+        let mut eos_ids = Vec::new();
+        if let Some(eos) = chat_cfg.as_ref().and_then(|s| s.eos_token.as_deref())
+            && let Some(id) = tok.id(eos)
+        {
+            eos_ids.push(id);
+        }
+        if let Some(eos) = chat_cfg.as_ref().and_then(|s| s.templated_eos())
+            && let Some(id) = tok.id(eos)
+            && !eos_ids.contains(&id)
+        {
+            eos_ids.push(id);
+        }
+        let chat_sha = chat_cfg
             .and_then(|s| s.source)
             .map(|s| sha256_hex(s.as_bytes()));
         let chat = bundle
@@ -850,15 +1206,18 @@ impl Run<Source> for SteerProbe {
             hidden,
             layers,
             indices,
+            steer_slots,
             has_logits,
             max_len,
             tok,
+            eos_ids,
             chat,
             chat_sha,
             weight_set,
             model_name,
             overlays: overlay_specs,
             next_id: 0,
+            loaded_fit: None,
             runs: VecDeque::new(),
             fits: VecDeque::new(),
         };

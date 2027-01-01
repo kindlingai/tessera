@@ -171,6 +171,26 @@ impl SteeringPlan {
         })
     }
 
+    /// Blank 1-slot plan covering every layer for live probing.
+    pub fn ephemeral(hidden: usize, layers: usize) -> Self {
+        let profile = Profile {
+            name: "ephemeral".into(),
+            scope: Scope::Full,
+            mode: Mode::Rotate,
+            hidden_size: hidden,
+            layer_count: layers,
+            layers: (0..layers as u32).collect(),
+            alphas: vec![0.0; layers],
+            directions: vec![0.0; layers * hidden],
+            manifest_sha256: [0; 32],
+            schedule: [0; 32],
+        };
+        Self {
+            profiles: Some(Arc::from([profile])),
+            forced: None,
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         self.profiles.is_some()
     }
