@@ -2245,6 +2245,10 @@
           "takes": true
         },
         {
+          "flag": "--return-tokens-as-token-ids",
+          "takes": false
+        },
+        {
           "flag": "--trust-chat-template",
           "takes": false
         },
