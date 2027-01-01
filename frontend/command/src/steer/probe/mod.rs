@@ -1,18 +1,20 @@
 //! Interactive activation probe server for steering vector development.
 
+mod http;
+
+use self::http::*;
 use super::inputs_at;
 use super::math::{
     CachedFit, CachedRun, Stream, algebra, cos_sim, cross_layer, dot_f64, l2_diff, norm_f64,
     pca_2d, power_pc, token_align, top_dims,
 };
 use crate::source::Source;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Instant;
 use tessera_chat::{ChatSettings, Message, Template};
@@ -836,255 +838,6 @@ fn read_base_model(path: PathBuf) -> Result<Value, Error> {
     }
     let m: Value = serde_json::from_slice(&data)?;
     Ok(m["model"].clone())
-}
-
-#[derive(Deserialize)]
-struct TokReq {
-    messages: Option<Vec<Message>>,
-    text: Option<String>,
-    #[serde(default)]
-    think: bool,
-}
-
-#[derive(Deserialize)]
-struct RunReq {
-    tokens: Vec<u32>,
-    #[serde(default = "default_top_k")]
-    top_k_next: usize,
-}
-fn default_top_k() -> usize {
-    12
-}
-
-#[derive(Deserialize)]
-struct GenReq {
-    prompt: String,
-    system: Option<String>,
-    fit_id: Option<u64>,
-    scale: Option<f32>,
-    max_tokens: Option<usize>,
-    #[serde(default)]
-    think: bool,
-    #[serde(default)]
-    compare_baseline: bool,
-}
-
-#[derive(Deserialize)]
-struct DiffReq {
-    run_a: u64,
-    run_b: u64,
-    #[serde(default = "default_align")]
-    align: String,
-    #[serde(default = "default_stream")]
-    stream: String,
-    fit_id: Option<u64>,
-}
-fn default_align() -> String {
-    "end".into()
-}
-fn default_stream() -> String {
-    "combined".into()
-}
-
-#[derive(Deserialize)]
-struct InspectReq {
-    run_a: u64,
-    run_b: u64,
-    tok_a: usize,
-    tok_b: usize,
-    layer: usize,
-    #[serde(default = "default_dims")]
-    top_k: usize,
-    #[serde(default = "default_stream")]
-    stream: String,
-    #[serde(default)]
-    include_align: bool,
-    #[serde(default)]
-    include_layers: bool,
-}
-fn default_dims() -> usize {
-    24
-}
-
-#[derive(Deserialize)]
-struct FitItem {
-    run_a: u64,
-    span_a: [usize; 2],
-    run_b: u64,
-    span_b: [usize; 2],
-}
-
-#[derive(Deserialize)]
-struct FitReq {
-    items: Vec<FitItem>,
-    mode: Option<String>,
-    scope: Option<String>,
-    stream: Option<String>,
-    anchor: Option<bool>,
-    strength: Option<f64>,
-    layer_start: Option<usize>,
-    layer_end: Option<usize>,
-    top_k: Option<usize>,
-    svd_rank: Option<usize>,
-}
-
-#[derive(Deserialize)]
-struct AlgebraReq {
-    op: String,
-    fit_a: u64,
-    fit_b: u64,
-    wa: Option<f64>,
-    wb: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct ExportReq {
-    fit_id: u64,
-    profile_name: String,
-    base_manifest: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct PackReq {
-    fit_id: u64,
-    profile_name: String,
-    out_path: String,
-    base_manifest: Option<String>,
-}
-
-fn handle_http(state: &mut State, mut stream: TcpStream) {
-    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
-    }
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let mut content_len = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0u8; content_len.min(16 << 20)];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
-        return;
-    }
-    if matches!(
-        (method, path),
-        ("POST", "/export" | "/v1/steerprobe/export")
-    ) {
-        let out = serde_json::from_slice::<ExportReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| {
-                let (bytes, _, _, _) = state.build_safetensors(
-                    r.fit_id,
-                    &r.profile_name,
-                    r.base_manifest.as_deref(),
-                )?;
-                Ok((r.profile_name, bytes))
-            });
-        match out {
-            Ok((name, bytes)) => {
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}.safetensors\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    bytes.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&bytes);
-            }
-            Err(e) => {
-                let msg = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
-                let hdr = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    msg.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&msg);
-            }
-        }
-        return;
-    }
-    let result: Result<Value, Error> = match (method, path) {
-        ("GET", "/health" | "/v1/steerprobe/health") => Ok(json!({
-            "status": "ok", "model": state.model_name, "hidden_size": state.hidden,
-            "layer_count": state.layers, "max_len": state.max_len, "overlays": state.overlays,
-            "chat_template_sha256": state.chat_sha, "weight_set": state.weight_set,
-        })),
-        ("POST", "/tokenize" | "/v1/steerprobe/tokenize") => {
-            serde_json::from_slice::<TokReq>(&body)
-                .map_err(Error::from)
-                .and_then(|r| {
-                    let text = if let Some(msgs) = r.messages {
-                        if let Some(chat) = &state.chat {
-                            chat.render(&msgs, r.think)
-                                .map_err(|e| format!("template: {e}"))?
-                        } else {
-                            msgs.iter()
-                                .filter_map(|m| m.content.as_deref())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        }
-                    } else {
-                        r.text.unwrap_or_default()
-                    };
-                    let tokens = state.tok.encode_special(&text)?;
-                    let pieces: Vec<String> = tokens
-                        .iter()
-                        .map(|&id| state.tok.token_text(id).0)
-                        .collect();
-                    Ok(json!({"tokens": tokens, "pieces": pieces, "rendered": text}))
-                })
-        }
-        ("POST", "/run" | "/v1/steerprobe/run") => serde_json::from_slice::<RunReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| state.run_tokens(&r.tokens, r.top_k_next)),
-        ("POST", "/generate" | "/v1/steerprobe/generate") => {
-            serde_json::from_slice::<GenReq>(&body)
-                .map_err(Error::from)
-                .and_then(|r| state.generate_test(r))
-        }
-        ("POST", "/diff" | "/v1/steerprobe/diff") => serde_json::from_slice::<DiffReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| state.compute_diff(r)),
-        ("POST", "/inspect" | "/v1/steerprobe/inspect") => {
-            serde_json::from_slice::<InspectReq>(&body)
-                .map_err(Error::from)
-                .and_then(|r| state.inspect(r))
-        }
-        ("POST", "/fit" | "/v1/steerprobe/fit") => serde_json::from_slice::<FitReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| state.fit_set(r)),
-        ("POST", "/algebra" | "/v1/steerprobe/algebra") => {
-            serde_json::from_slice::<AlgebraReq>(&body)
-                .map_err(Error::from)
-                .and_then(|r| state.run_algebra(r))
-        }
-        ("POST", "/pack" | "/v1/steerprobe/pack") => serde_json::from_slice::<PackReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| state.pack(r)),
-        _ => Err(format!("not found: {method} {path}").into()),
-    };
-    let (code, payload) = match result {
-        Ok(v) => (200, serde_json::to_vec(&v).unwrap_or_default()),
-        Err(e) => (
-            400,
-            serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default(),
-        ),
-    };
-    let header = format!(
-        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&payload);
 }
 
 impl Run<Source> for SteerProbe {
