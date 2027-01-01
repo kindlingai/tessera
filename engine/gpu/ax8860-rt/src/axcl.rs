@@ -449,9 +449,14 @@ impl AxclDriver {
         self.device_id
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn card_id(&self) -> Option<u32> {
         let f = self.ctx.api.get_device_info?;
         let mut val = INVALID_CARD_ID;
+        // SAFETY: `f` writes one `u64` into valid `val`.
         let rc = unsafe { f(self.device_id, DEV_ATTR_CARD_ID, &mut val) };
         (rc == 0 && val != INVALID_CARD_ID).then_some(val as u32)
     }

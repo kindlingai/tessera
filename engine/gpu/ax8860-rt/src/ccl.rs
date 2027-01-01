@@ -1,11 +1,11 @@
 //! Stream-ordered multi-card collectives over `libaxccl.so`.
 
-use crate::axcl::{CPtr, Ptr, check_c_err, load_fn, open_first_global};
+use crate::axcl::{AxclDriver, CPtr, Ptr, check_c_err, load_fn, open_first_global};
 use crate::driver::Driver;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int};
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// Size of `axCclRootInfo` exchanged across ranks during communicator init.
 pub const ROOT_INFO_BYTES: usize = 128;
@@ -45,7 +45,9 @@ pub(crate) struct CclApi {
     pub(crate) err_str: Option<unsafe extern "C" fn(c_int) -> *const c_char>,
 }
 
+// SAFETY: `CclApi` holds immutable process-wide C function pointers.
 unsafe impl Send for CclApi {}
+// SAFETY: `CclApi` holds immutable process-wide C function pointers.
 unsafe impl Sync for CclApi {}
 
 impl CclApi {
@@ -56,7 +58,11 @@ impl CclApi {
     fn open() -> Result<Self, String> {
         let lib = open_first_global(CCL_LIBS)
             .map_err(|last| format!("libaxccl.so unavailable ({last})"))?;
-        let find = |name: &str| -> Option<Ptr> { unsafe { lib.function::<Ptr>(name) }.ok() };
+        let find = |name: &str| -> Option<Ptr> {
+            // SAFETY: `lib` stays loaded for process lifetime.
+            unsafe { lib.function::<Ptr>(name) }.ok()
+        };
+        // SAFETY: symbol names and signatures match `axccl.h`.
         unsafe {
             let init: unsafe extern "C" fn() -> c_int = load_fn(&find, "axCclInit")?;
             let rc = init();
@@ -85,6 +91,11 @@ fn ccl_api() -> Result<&'static CclApi, String> {
         .get_or_init(CclApi::open)
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// Checks whether `libaxccl.so` is loaded and initialized.
+pub fn check_available() -> Result<(), String> {
+    ccl_api().map(|_| ())
 }
 
 /// Encodes `(card_id, device_id)` for topology exchange across ranks.
@@ -127,10 +138,9 @@ pub fn check_peers(mine: [u8; 8], peers: &[Vec<u8>], ranks: usize) -> Result<(),
 pub fn root_info() -> Result<[u8; ROOT_INFO_BYTES], String> {
     let api = ccl_api()?;
     let mut info = RootInfo([0u8; ROOT_INFO_BYTES]);
-    api.check(
-        unsafe { (api.get_root_info)(&mut info) },
-        "axCclGetRootInfo",
-    )?;
+    // SAFETY: `info` is a valid 128-byte `axCclRootInfo` buffer.
+    let rc = unsafe { (api.get_root_info)(&mut info) };
+    api.check(rc, "axCclGetRootInfo")?;
     Ok(info.0)
 }
 
@@ -139,14 +149,28 @@ pub struct AxCclComm {
     api: &'static CclApi,
     comm: Ptr,
     world_size: usize,
+    drv: Option<Arc<AxclDriver>>,
 }
 
+// SAFETY: AXCCL communicator handles are thread-safe across bound contexts.
 unsafe impl Send for AxCclComm {}
+// SAFETY: AXCCL communicator handles are thread-safe across bound contexts.
 unsafe impl Sync for AxCclComm {}
 
 impl Drop for AxCclComm {
     fn drop(&mut self) {
+        if let Some(drv) = &self.drv {
+            if drv.is_closed() {
+                return;
+            }
+            let _ = drv.drain(false);
+            if drv.bind().is_err() {
+                return;
+            }
+        }
+        // SAFETY: `comm` is live and its stream is drained.
         let _ = unsafe { (self.api.comm_finalize)(self.comm) };
+        // SAFETY: `comm` is finalized and destroyed once here.
         let _ = unsafe { (self.api.comm_destroy)(self.comm) };
     }
 }
@@ -158,19 +182,20 @@ impl AxCclComm {
         root: &[u8; ROOT_INFO_BYTES],
         world_size: usize,
         rank: usize,
+        drv: Option<Arc<AxclDriver>>,
     ) -> Result<Self, String> {
         let mut comm: Ptr = null_mut();
         let info = RootInfo(*root);
-        api.check(
-            unsafe {
-                (api.comm_init_rank)(&mut comm, device_id, &info, world_size as i32, rank as i32)
-            },
-            "axCclCommInitRank",
-        )?;
+        // SAFETY: `comm` and `info` are valid FFI pointers.
+        let rc = unsafe {
+            (api.comm_init_rank)(&mut comm, device_id, &info, world_size as i32, rank as i32)
+        };
+        api.check(rc, "axCclCommInitRank")?;
         Ok(Self {
             api,
             comm,
             world_size,
+            drv,
         })
     }
 
@@ -185,7 +210,16 @@ impl AxCclComm {
         let axcl = drv
             .axcl()
             .ok_or_else(|| "axccl requires the host AXCL runtime".to_string())?;
-        axcl.with_stream(|_| Self::init_with(api, axcl.device_id(), root, world_size, rank))
+        axcl.with_stream(|_| {
+            Self::init_with(
+                api,
+                axcl.device_id(),
+                root,
+                world_size,
+                rank,
+                Some(Arc::clone(axcl)),
+            )
+        })
     }
 
     /// Number of ranks in this communicator.
@@ -221,8 +255,9 @@ impl AxCclComm {
         count: usize,
         dtype: CclDType,
     ) -> Result<(), String> {
-        self.submit_on(stream, "axCclAllReduce", |a, c, s| unsafe {
-            (a.all_reduce)(send as CPtr, recv as Ptr, count, dtype as u32, OP_SUM, c, s)
+        self.submit_on(stream, "axCclAllReduce", |a, c, s| {
+            // SAFETY: caller supplies valid device pointers and bound stream.
+            unsafe { (a.all_reduce)(send as CPtr, recv as Ptr, count, dtype as u32, OP_SUM, c, s) }
         })
     }
 
@@ -234,8 +269,9 @@ impl AxCclComm {
         count: usize,
         dtype: CclDType,
     ) -> Result<(), String> {
-        self.submit_on(stream, "axCclAllGather", |a, c, s| unsafe {
-            (a.all_gather)(send as CPtr, recv as Ptr, count, dtype as u32, c, s)
+        self.submit_on(stream, "axCclAllGather", |a, c, s| {
+            // SAFETY: caller supplies valid device pointers and bound stream.
+            unsafe { (a.all_gather)(send as CPtr, recv as Ptr, count, dtype as u32, c, s) }
         })
     }
 
@@ -247,8 +283,11 @@ impl AxCclComm {
         count: usize,
         dtype: CclDType,
     ) -> Result<(), String> {
-        self.submit_on(stream, "axCclReduceScatter", |a, c, s| unsafe {
-            (a.reduce_scatter)(send as CPtr, recv as Ptr, count, dtype as u32, OP_SUM, c, s)
+        self.submit_on(stream, "axCclReduceScatter", |a, c, s| {
+            // SAFETY: caller supplies valid device pointers and bound stream.
+            unsafe {
+                (a.reduce_scatter)(send as CPtr, recv as Ptr, count, dtype as u32, OP_SUM, c, s)
+            }
         })
     }
 
@@ -291,10 +330,9 @@ impl AxCclComm {
     /// Reports any asynchronous collective error on this communicator.
     pub fn check_async(&self) -> Result<(), String> {
         let mut async_err: c_int = 0;
-        self.api.check(
-            unsafe { (self.api.comm_async_err)(self.comm, &mut async_err) },
-            "axCclCommGetAsyncError",
-        )?;
+        // SAFETY: `comm` is live and `async_err` is writable.
+        let rc = unsafe { (self.api.comm_async_err)(self.comm, &mut async_err) };
+        self.api.check(rc, "axCclCommGetAsyncError")?;
         self.api.check(async_err, "axCcl async")
     }
 }
