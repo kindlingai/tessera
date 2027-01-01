@@ -1,4 +1,8 @@
 // Shared Blackwell NVFP4 load, store, barrier, and epilogue helpers.
+
+#include <tessera/1/core>
+#include <tessera/1/mma>
+
 #ifndef TESSERA_NVFP4_COMMON_CUH
 #define TESSERA_NVFP4_COMMON_CUH
 
@@ -79,6 +83,60 @@ TESSERA_FN uint2 nv4_ld_cs_u2_safe(const u8* p) {
     return make_uint2(
         u32(__ldg(h)) | (u32(__ldg(h + 1)) << 16u),
         u32(__ldg(h + 2)) | (u32(__ldg(h + 3)) << 16u));
+}
+
+TESSERA_FN float4 nv4_u2_f4(uint2 v) {
+    return make_float4(
+        __uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
+        __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+}
+
+TESSERA_FN float4 nv4_load4_dyn(const u8* base, u64 elem, bool bf) {
+    if (bf) return nv4_u2_f4(nv4_ld_cs_u2_safe(base + elem * 2ull));
+    return nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN float4 nv4_load4(const u8* base, u64 elem) {
+    if constexpr (BF) return nv4_u2_f4(nv4_ld_cs_u2_safe(base + elem * 2ull));
+    else return nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN float4 nv4_load4_w(const u8* base, u64 elem) {
+    if constexpr (BF) {
+        const u8* p = base + elem * 2ull;
+        if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
+            return nv4_u2_f4(__ldg(reinterpret_cast<const uint2*>(p)));
+        }
+        const u16* h = reinterpret_cast<const u16*>(p);
+        return nv4_u2_f4(make_uint2(
+            u32(__ldg(h)) | (u32(__ldg(h + 1)) << 16u),
+            u32(__ldg(h + 2)) | (u32(__ldg(h + 3)) << 16u)));
+    }
+    return nv4_load_f32x4(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN void nv4_store4_cs(u8* base, u64 elem, float4 v) {
+    if constexpr (BF) {
+        u16* p = reinterpret_cast<u16*>(base) + elem;
+        uint2 u = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+        if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
+            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(u.x), "r"(u.y) : "memory");
+        } else {
+            p[0] = static_cast<u16>(u.x); p[1] = static_cast<u16>(u.x >> 16u);
+            p[2] = static_cast<u16>(u.y); p[3] = static_cast<u16>(u.y >> 16u);
+        }
+    } else {
+        float* p = reinterpret_cast<float*>(base) + elem;
+        if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
+            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+        } else {
+            p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+        }
+    }
 }
 
 TESSERA_FN uint4 nv4_ld_u4_safe(const u8* p, const u8* w_lo, const u8* w_hi) {

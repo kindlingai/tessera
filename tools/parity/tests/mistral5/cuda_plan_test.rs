@@ -163,9 +163,13 @@ fn k6_wide_plan() {
     let by_name =
         |p: &tessera_lower::Plan, n: &str| p.steps.iter().filter(|s| s.kernel.name() == n).count();
     let wide_wr = |p: &tessera_lower::Plan| {
-        by_name(p, "cuda_wide_write_read_norm") + by_name(p, "cuda_wide_wr2_norm")
+        by_name(p, "cuda_wide_write_read_norm")
+            + by_name(p, "cuda_wide_wr2_norm")
+            + by_name(p, "cuda_wide_wr_norm_mx8")
+            + by_name(p, "cuda_wide_wr2_norm_mx8")
     };
     assert_eq!(wide_wr(&p_pf), 92);
+    assert!(by_name(&p_pf, "cuda_wide_wr_norm_mx8") + by_name(&p_pf, "cuda_wide_wr2_norm_mx8") > 0);
     assert_eq!(by_name(&p_pf, "cuda_wide_write"), 0);
     assert!(by_name(&p_pf, "mix") <= 36);
     assert_eq!(by_name(&p_pf, "trellis_prep_rms"), 0);
