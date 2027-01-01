@@ -3,6 +3,7 @@
 use super::ranks;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tessera_engine::comm::{Backed, HostPool, Sockets, Transport};
@@ -47,6 +48,8 @@ pub(super) struct SharedState {
     opened: Mutex<Vec<(u32, bool, String)>>,
     done: AtomicUsize,
     host_live: Mutex<HashSet<u32>>,
+    /// Store files to delete after the next page upload.
+    pub(super) lose: Mutex<Option<PathBuf>>,
 }
 
 impl SharedState {
@@ -56,6 +59,7 @@ impl SharedState {
             opened: Mutex::new(Vec::new()),
             done: AtomicUsize::new(0),
             host_live: Mutex::new(HashSet::new()),
+            lose: Mutex::new(None),
         })
     }
 }
@@ -117,7 +121,6 @@ impl Run for SpyRun {
     fwd_spy!(mut upload_weight(w: u32, s: tessera_lower::Slot, b: &[u8]) -> Result<(), RunError>);
     fwd_spy!(mut upload_held_weight(w: u32, p: Option<u8>, s: tessera_lower::Slot, n: usize, b: &[u8]) -> Result<(), RunError>);
     fwd_spy!(mut download_kept_pages(p: &[u32], g: usize, dst: &mut [u8]) -> Result<bool, RunError>);
-    fwd_spy!(mut upload_kept_pages(p: &[u32], g: usize, src: &[u8]) -> Result<bool, RunError>);
     fwd_spy!(mut restore_state(dst_slot: u32, src_slot: u32, snap: u32) -> Result<bool, RunError>);
     fwd_spy!(mut clear_state_snaps(slot: u32, keep: &[u32]) -> ());
     fwd_spy!(mut trim_caches() -> Result<(), RunError>);
@@ -147,6 +150,13 @@ impl Run for SpyRun {
     fwd_spy!(ref precision() -> Precision);
     fwd_spy!(mut take_host_kv() -> Option<SavedKv>);
     fwd_spy!(mut stash_host_kv(pool: Option<SavedKv>) -> ());
+
+    fn upload_kept_pages(&mut self, p: &[u32], g: usize, src: &[u8]) -> Result<bool, RunError> {
+        if let Some(dir) = self.shared.lose.lock().unwrap().take() {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        self.inner.upload_kept_pages(p, g, src)
+    }
 
     fn copy_state(&mut self, slot: u32, snap: u32, save: bool) -> Result<bool, RunError> {
         if let (true, Fault::DenySaves(bits)) = (save, self.fault)

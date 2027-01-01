@@ -332,3 +332,8 @@ fn ranks_coalesce_and_snaps() {
 fn ranks_vote_snaps() {
     tessera_engine_cases::testing::ranks_state::ranks_vote_snaps();
 }
+
+#[test]
+fn ranks_lose_state() {
+    tessera_engine_cases::testing::ranks_state::ranks_lose_state();
+}

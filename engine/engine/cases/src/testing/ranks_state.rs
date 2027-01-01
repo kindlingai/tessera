@@ -588,3 +588,55 @@ pub fn ranks_vote_snaps() {
         );
     }
 }
+
+/// Two ranks answer correctly after one loses a stored state.
+pub fn ranks_lose_state() {
+    const CTX: usize = 256;
+    let rec = Recipe {
+        kept: Engine::paged_layout(),
+        ..snap_recipe()
+    };
+    let mut c = ik::Config::small();
+    c.stack.max_context = CTX as u64;
+    let (g, s) = (ik::stepper::<ik::Plain>(&c), host_settings());
+    let long: Vec<u32> = (0..200).map(|i| (i * 7) % 12 + 1).collect();
+    for loser in [None, Some(0), Some(1)] {
+        let dir = Scratch::new("lose-state");
+        let open = |rank: u32, sm: Sockets, ct: Sockets| {
+            let (at, ct) = ((&rec, &s), Box::new(ct));
+            let mut e = Engine::open_ranked(g.clone(), CTX, at, two_place(false), sm, ct).unwrap();
+            e.load(&float_weights(&g, 3)).unwrap();
+            let (shared, at) = (SharedState::new(), dir.join(format!("r{rank}")));
+            SpyRun::wrap(&mut e, rank, 0, Fault::None, false, shared.clone());
+            let spec = format!("ssd:{},size=64M,persist=on,keep=all", at.display());
+            e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
+            (e, shared, (loser == Some(rank)).then_some(at))
+        };
+        let run = |asks: &[&[u32]], lose: bool| {
+            let lead = |(e, shared, at): &mut (Engine, Arc<SharedState>, Option<_>)| {
+                *shared.lose.lock().unwrap() = at.take().filter(|_| lose);
+                let mut b = Batch::new(e, Box::new(Fair));
+                b.reuse();
+                let got: Vec<_> = asks
+                    .iter()
+                    .map(|p| {
+                        let ev = batch_events(&mut b, p, 8);
+                        (kept_k(&ev), collect_ids(&ev))
+                    })
+                    .collect();
+                drop(b);
+                e.dismiss().unwrap();
+                got
+            };
+            let follow = |(e, shared, at): &mut (Engine, Arc<SharedState>, Option<_>)| {
+                *shared.lose.lock().unwrap() = at.take().filter(|_| lose);
+                e.follow().unwrap();
+            };
+            ranks(open, lead, follow).0
+        };
+        let cold = run(&[&long], false);
+        let warm = run(&[&long[..100], &long], true);
+        assert_eq!((cold[0].0, cold[0].1.len()), (None, 8));
+        assert_eq!(warm[1].1, cold[0].1, "{loser:?}");
+    }
+}
