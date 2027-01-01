@@ -94,71 +94,8 @@ if inner > 0 {
     output between bf16[batch * picks, inner]
 }
 
-const unity = conv.scale(1.0)
 const unity32 = teng.fp32(1.0)
-const silu = teng.silu_table()
-const bf16_one = teng.value(1.0)
-const bf16_zero = teng.value(0.0)
-# Entry b is the bf16 value of the E8M0 scale b, which is b << 7.
-const e8m0_table = sdma.words(
-    8388608, 25166080, 41943552, 58721024, 75498496, 92275968, 109053440, 125830912,
-    142608384, 159385856, 176163328, 192940800, 209718272, 226495744, 243273216, 260050688,
-    276828160, 293605632, 310383104, 327160576, 343938048, 360715520, 377492992, 394270464,
-    411047936, 427825408, 444602880, 461380352, 478157824, 494935296, 511712768, 528490240,
-    545267712, 562045184, 578822656, 595600128, 612377600, 629155072, 645932544, 662710016,
-    679487488, 696264960, 713042432, 729819904, 746597376, 763374848, 780152320, 796929792,
-    813707264, 830484736, 847262208, 864039680, 880817152, 897594624, 914372096, 931149568,
-    947927040, 964704512, 981481984, 998259456, 1015036928, 1031814400, 1048591872, 1065369344,
-    1082146816, 1098924288, 1115701760, 1132479232, 1149256704, 1166034176, 1182811648, 1199589120,
-    1216366592, 1233144064, 1249921536, 1266699008, 1283476480, 1300253952, 1317031424, 1333808896,
-    1350586368, 1367363840, 1384141312, 1400918784, 1417696256, 1434473728, 1451251200, 1468028672,
-    1484806144, 1501583616, 1518361088, 1535138560, 1551916032, 1568693504, 1585470976, 1602248448,
-    1619025920, 1635803392, 1652580864, 1669358336, 1686135808, 1702913280, 1719690752, 1736468224,
-    1753245696, 1770023168, 1786800640, 1803578112, 1820355584, 1837133056, 1853910528, 1870688000,
-    1887465472, 1904242944, 1921020416, 1937797888, 1954575360, 1971352832, 1988130304, 2004907776,
-    2021685248, 2038462720, 2055240192, 2072017664, 2088795136, 2105572608, 2122350080, 2139127552
-)
-
-# The scales of 128 outputs as the bf16 tensor turned[block of inputs, output]
-def turn_scales(turned, long, scales, blocks_in, to_bf16, unit) {
-    long[:] = teng.lookup(u8[512] of to_bf16, u8[lanes * wide * blocks_in] of scales) on teng[unit]
-    let s = fp8[lanes * wide, 2 * blocks_in] of long
-    for c in 0..div_ceil(blocks_in, columns) {
-        # The last columns can have some scales again.
-        let from = 2 * min(columns * c, blocks_in - columns)
-        turned[from..+2 * columns, :] = dau.transpose(s[:, from..+2 * columns])
-    }
-}
-
-# to[r, o] = w[o, from + c] * x[r, from + c] for 128 outputs of matrices with `width` inputs
-def product(to, x, codes, turned, params, width, from, unit, one, one32, one16, zero) {
-    let size = min(most, width - from)
-    let xs = x[:, from..+size]
-    if format == 0 {
-        let w = bf16[lanes * wide, width] of codes
-        to[:] = conv.bf16(xs, w[:, from..+size], one) on conv[unit]
-    } else {
-        let n = size / block
-        let s = bf16[width / block, lanes * wide] of turned
-        let used = params[..512 + 512 * n]
-        let offsets = bf16[2, lanes * wide] of used[..512]
-        offsets[:] = teng.mul(s[..2, :], zero) on teng[unit]
-        if format == 1 {
-            # The unit needs a scale for 16 inputs.
-            let pairs = bf16[n, 2, lanes * wide] of used[512..+512 * n]
-            for half in 0..2 {
-                pairs[:, half, :] = teng.mul(s[from / block..+n, :], one16) on teng[unit]
-            }
-            let w = s4[lanes * wide, width] of codes
-            to[:] = conv.g16_bf16(xs, w[:, from..+size], used, [0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]) on conv[unit]
-        } else {
-            let singles = fp32[n, lanes * wide] of used[512..+512 * n]
-            singles[:] = teng.mul(s[from / block..+n, :], one32) on teng[unit]
-            let w = fp8[lanes * wide, width] of codes
-            to[:] = conv.fp8_g32_fp32(xs, w[:, from..+size], used) on conv[unit]
-        }
-    }
-}
+include "product.axk"
 
 # out[q, r, 16 * i + o] = set[order[i], at + 16 * q + o] * x[r]
 # The load `q` uses the weight buffer `turn + q`. Each stored matrix has `stored` rows.

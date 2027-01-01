@@ -1,0 +1,529 @@
+# Pick i of row r uses expert e = ids[r, i]:
+#   v[r, i] = first[e] * x[r], or silu(first[e] * x[r]) * (up[e] * x[r])
+#   v[r, i] = down[e] * v[r, i], if there is a second product
+# The result is v, or for each row the sum of gates[r, i] * v[r, i].
+# A visit loads one expert and applies it to `share` or fewer of its picks.
+kernel experts
+
+param n_cores = 4 in [1, 4]
+param batch = 1
+param picks = 8
+param experts = 64
+param inputs = 1024
+param outputs = 1024
+# Outputs of the first product. 0 if there is one product.
+param inner = 0
+param gated = 0 in [0, 1]
+param mixed = 0 in [0, 1]
+# Each pick has its own row of x.
+param own_inputs = 0 in [0, 1]
+# 0: bf16 weights.
+# 1: each matrix has FP4 codes, then an E8M0 scale for 32 inputs.
+# 2: a set has a header, FP8 codes of all matrices, then their E8M0 scales for 32 inputs.
+param format = 0 in 0..=2
+# Rows of one stored matrix, and the first row to use.
+param first_rows = 1024
+param first_at = 0
+param up_rows = 1024
+param up_at = 0
+param down_rows = 1024
+param down_at = 0
+param fp32_inputs = 0 in [0, 1]
+param fp32_gates = 1 in [0, 1]
+param fp32_results = 0 in [0, 1]
+# Rows that share their experts.
+param rows = 1
+# Picks of one visit.
+param share = 8
+# Weight tensors in OCM.
+param buffers = 4
+# Rows of one comparison of picks.
+param band = 32
+# OCM bytes for the picks that one segment adds.
+param sum_bytes = 2097152
+
+cores n_cores
+
+let units = 4
+# Inputs of one product.
+let most = 384 * (1 + (format > 0))
+# Inputs of one product that uses the stored E8M0 scales.
+param native = 1536 in 1024..=1536 step 32
+# Scales of one output that the DAU transposes together, if they are bytes.
+let bytes_wide = 32
+# Inputs with one scale, and scales of one output that the DAU transposes together.
+let block = 32
+let columns = 16
+# Codes of 32 inputs in bytes.
+let code_bytes = 64 * (format == 0) + 16 * (format == 1) + 32 * (format == 2)
+let header = 128 * (format == 2)
+let between = inner + outputs * (inner == 0)
+let least = min(inputs, inner + inputs * (inner == 0))
+let per = picks * (own_inputs == 0) + own_inputs
+# Picks of one part, in full beats.
+let slots = div_ceil(min(rows, batch) * picks, 8) * 8
+# Visits of one part, and lines of the plan of one core.
+let different = min(slots, experts)
+let visits = different + (slots - different) / share
+let lines = div_ceil(div_ceil(visits, cores) + 1, 8) * 8
+assert inputs % 16 == 0 && between % 16 == 0 && outputs % 16 == 0, "the sizes must be multiples of 16"
+assert format == 0 || least >= block * columns, "a product with scales needs 512 inputs"
+assert share % 8 == 0 && band % 8 == 0, "a list has a multiple of 8 rows"
+assert outputs / 16 >= cores, "each core must have outputs"
+assert experts * slots < 1 << 23, "a sort key must be exact in fp32"
+
+let x_rows = batch * picks / per
+if fp32_inputs == 1 {
+    input x fp32[x_rows, inputs]
+} else {
+    input x bf16[x_rows, inputs]
+}
+input ids s32[batch * picks]
+input first u8[header + experts * first_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+if gated == 1 {
+    input up u8[header + experts * up_rows * (inputs * code_bytes / block + inputs / block * (format > 0))]
+}
+if inner > 0 {
+    input down u8[header + experts * down_rows * (inner * code_bytes / block + inner / block * (format > 0))]
+}
+if mixed == 1 {
+    if fp32_gates == 1 {
+        input gates fp32[batch * picks]
+    } else {
+        input gates bf16[batch * picks]
+    }
+}
+let out_rows = batch * (1 + (picks - 1) * (mixed == 0))
+if fp32_results == 1 {
+    output out fp32[out_rows, outputs]
+} else {
+    output out bf16[out_rows, outputs]
+}
+# Temporary memory: `sorted`, the plan, then `picked`.
+let sorted_size = cores * (slots + share) * 8
+let plan_size = cores * lines
+let plan_at = sorted_size + 17 * plan_size
+output work fp32[plan_at + slots * outputs * mixed]
+# Picks in the order of their experts: the expert, the pick and its row of x.
+let sorted = fp32[cores, slots + share, 8] of work[..sorted_size]
+# The first bytes of the expert, 1 after the last visit, and the first byte in `sorted`.
+let plan_facts = s32[cores, lines, 8] of work[sorted_size..+8 * plan_size]
+let plan_over = fp32[cores, lines, 8] of work[sorted_size + 8 * plan_size..+8 * plan_size]
+let plan_start = s32[cores, lines] of work[sorted_size + 16 * plan_size..+plan_size]
+
+# expert_facts: the first bytes of the codes and the scales of `first`, `up` and `down`.
+# line: the numbers from 0 in fp32.
+# steps: for each line of a plan, 32 and 4 times the next line, and the byte of its own next line.
+include "constants"
+include "ids.axk"
+include "int_math.axk"
+const unity32 = teng.fp32(1.0)
+const zero32 = teng.fp32(0.0)
+# Larger than each number here.
+const large = teng.fp32(16777216.0)
+const all_picks = teng.fp32(1.0 * slots)
+const share_size = teng.fp32(1.0 * share)
+const share_part = teng.fp32(1.0 / share)
+const share_down = teng.fp32(0.5 / share - 0.5)
+const row_part = teng.fp32(1.0 / per)
+const row_down = teng.fp32(0.5 / per - 0.5)
+const line_bytes = teng.fp32(32.0)
+const core_count = teng.fp32(1.0 * cores)
+include "product.axk"
+
+# As outputs_of, for a loaded matrix with many FP4 codes.
+def native_product(to, x, own, own_scales, turned, params, raw, width, step) {
+    let n = width / block
+    let passes = div_ceil(width, native)
+    let unit = step % 4
+    let flat = fp8[n, 128] of turned[..128 * n]
+    let from = fp8[128, n] of own_scales
+    for c in 0..div_ceil(n, bytes_wide) {
+        # The last columns can have some scales again.
+        let first_of = min(bytes_wide * c, n - bytes_wide)
+        flat[first_of..+bytes_wide, :] = dau.transpose(from[:, first_of..+bytes_wide]) on dau[(unit + c) % 4]
+    }
+    let codes = fp4[128, width] of own
+    for i in 0..passes {
+        let size = min(native, width - native * i)
+        let of = native * i..+size
+        let ps = params[i][..512 + 4 * size]
+        ps[:] = dau.add_zeros(u8[4 * size] of turned[4 * native * i..+4 * size]) on dau[(unit + i) % 4]
+        if passes == 1 {
+            to[:] = conv.mxfp4(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if passes > 1 && i == 0 {
+            raw[:] = conv.mxfp4.first(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if i > 0 && i < passes - 1 {
+            raw[:] = conv.mxfp4.middle(x[:, of], codes[:, of], ps) on conv[unit]
+        }
+        if i > 0 && i == passes - 1 {
+            to[:] = conv.mxfp4.last(x[:, of], codes[:, of], ps, raw) on conv[unit]
+        }
+    }
+}
+
+# to[r, o] = w[at + o] * x[r] for `size` outputs of the matrix at `codes_at` and `scales_at` of `set`.
+# `step` selects the buffers and the units.
+def outputs_of(to, x, set, codes_at, scales_at, stored, at, size, width, step, weights, scales, long, turns, params, raw, count, one, one32, one16, zero, to_bf16) {
+    let parts = div_ceil(width, most)
+    let row = width * code_bytes / block
+    let scale_row = width / block * (format > 0) + (format == 0)
+    let b = step % buffers
+    let codes = u8[stored, row] at set + codes_at
+    let own = u8[128, row] of weights[b][..128 * row]
+    own[..size, :] = load codes[at..+size, :] on sdma[step % 2]
+    let own_scales = u8[128, scale_row] of scales[b][..128 * scale_row]
+    if format > 0 {
+        let after = u8[stored, scale_row] at set + scales_at
+        own_scales[..size, :] = load after[at..+size, :] on sdma[step % 2]
+    }
+    if format == 1 && scale_row >= bytes_wide {
+        buffer some_params[div_ceil(width, native)] u8[512 + 4 * min(native, width)]
+        buffer partial fp32[div_ceil(count, 8) * 8, 128]
+        native_product(to, x, own, own_scales, turns[b], some_params, partial, width, step)
+    } else {
+        let turned = fp8[2 * scale_row, 128] of turns[b][..256 * scale_row]
+        if format > 0 {
+            turn_scales(turned, fp4[512 * scale_row] of long[b][..256 * scale_row], own_scales, scale_row, to_bf16, step % 4)
+        }
+        for j in 0..parts {
+            let unit = (step * parts + j) % 4
+            if parts == 1 {
+                product(to, x, own, turned, params[b], width, 0, unit, one, one32, one16, zero)
+            } else {
+                product(raw[j], x, own, turned, params[b + buffers * j], width, most * j, unit, one, one32, one16, zero)
+            }
+        }
+        for j in 1..parts {
+            if j < parts - 1 {
+                raw[0][:] = teng.add(raw[0], raw[j]) on teng[step % 4]
+            } else {
+                to[:] = teng.add(raw[0], raw[j]) on teng[step % 4]
+            }
+        }
+    }
+}
+
+
+# to[i] = the number of elements of `line_of` that are less than limit[i]
+def count_less(to, limit, line_of, n, one, zero, d) {
+    for b in 0..div_ceil(n, band) {
+        let size = min(band, n - b * band)
+        let unit = b % units
+        let v = d[unit][..size, :]
+        v[:] = teng.sub(limit[b * band..+size, :], line_of) on teng[unit]
+        v[:] = teng.min(v, one) on teng[unit]
+        v[:] = teng.max(v, zero) on teng[unit]
+        for g in 0..size / 8 {
+            to[b * band + 8 * g..+8, :] = teng.sum(v[8 * g..+8, :]) on teng[unit]
+        }
+    }
+}
+
+# a[i] and b[i] = the least a_of[p] and b_of[p] for which at[p] = wanted[i]
+def find(a, b, wanted, at, a_of, b_of, n, big, d, e) {
+    for k in 0..div_ceil(n, band) {
+        let size = min(band, n - k * band)
+        let unit = k % units
+        let v = d[unit][..size, :]
+        let w = e[unit][..size, :]
+        v[:] = teng.sub(wanted[k * band..+size, :], at) on teng[unit]
+        v[:] = teng.mul(v, v) on teng[unit]
+        w[:] = teng.mul_add(v, big, a_of) on teng[unit]
+        v[:] = teng.mul_add(v, big, b_of) on teng[unit]
+        for g in 0..size / 8 {
+            a[k * band + 8 * g..+8, :] = teng.row_min(w[8 * g..+8, :]) on teng[unit]
+            b[k * band + 8 * g..+8, :] = teng.row_min(v[8 * g..+8, :]) on teng[unit]
+        }
+    }
+}
+
+# to = the whole part of number * part. `down` is half of `part` less 0.5.
+def whole_part(to, number, part, down) {
+    base = load whole
+    to[:] = teng.mul_add(number, part, down) on teng[0]
+    to[:] = teng.add(to, base) on teng[0]
+    to[:] = teng.sub(to, base) on teng[0]
+}
+
+# Writes `sorted` and the plan of this core for picks `start..+n` of `ids`.
+def sort_picks(start, n) {
+    one = load unity32
+    zero = load zero32
+    big = load large
+    size = load all_picks
+    numbers = load line
+    let along = fp32[max(max(slots, lines), 8)] of numbers
+    let count = fp32[slots, 1] of along[..slots]
+    let across = fp32[1, slots] of along[..slots]
+    buffer d[units] fp32[band, slots]
+    buffer e[units] fp32[band, slots]
+    buffer list s32[slots]
+    list[..n] = load ids[start..+n]
+    for i in n..slots {
+        list[i..+1] = load ids[start + n - 1..+1] on sdma[i % 2]
+    }
+    buffer expert fp32[slots, 1]
+    to_values(expert, list, slots)
+    buffer key fp32[slots, 1]
+    buffer at fp32[slots, 1]
+    buffer order fp32[slots, 1]
+    buffer own fp32[slots, 1]
+    key[:] = teng.mul_add(expert, size, count) on teng[0]
+    count_less(at, key, fp32[1, slots] of key, slots, one, zero, d)
+    find(order, own, count, fp32[1, slots] of at, across, fp32[1, slots] of expert, slots, big, d, e)
+    # A visit starts at each `share` picks of an expert.
+    share_n = load share_size
+    share_f = load share_part
+    share_d = load share_down
+    buffer rank fp32[slots, 1]
+    buffer visit fp32[slots, 1]
+    buffer starts fp32[slots, 1]
+    count_less(rank, own, fp32[1, slots] of expert, slots, one, zero, d)
+    rank[:] = teng.sub(count, rank) on teng[0]
+    whole_part(visit, rank, share_f, share_d)
+    visit[:] = teng.mul_sub(visit, share_n, rank) on teng[0]
+    starts[:] = teng.add(visit, one) on teng[0]
+    starts[:] = teng.max(starts, zero) on teng[0]
+    # visit[q] = the starts up to q
+    for b in 0..div_ceil(slots, band) {
+        let rows_of = min(band, slots - b * band)
+        let unit = b % units
+        let v = d[unit][..rows_of, :]
+        v[:] = teng.sub(count[b * band..+rows_of, :], across) on teng[unit]
+        v[:] = teng.add(v, one) on teng[unit]
+        v[:] = teng.min(v, one) on teng[unit]
+        v[:] = teng.max(v, zero) on teng[unit]
+        v[:] = teng.mul(v, fp32[1, slots] of starts) on teng[unit]
+        for g in 0..rows_of / 8 {
+            visit[b * band + 8 * g..+8, :] = teng.sum(v[8 * g..+8, :]) on teng[unit]
+        }
+    }
+    let last = visit[slots - 1..+1, :]
+    # This core has the visits core + 1, core + 1 + cores and so on.
+    step = load core_count
+    buffer mine fp32[lines, 1]
+    buffer from fp32[lines, 1]
+    buffer whose fp32[lines, 1]
+    buffer over fp32[lines, 8]
+    let far = fp32[lines, 1] of along[..lines]
+    mine[:] = teng.mul_add(far, step, along[core + 1..+1]) on teng[0]
+    over[:, ..1] = teng.sub(mine, last) on teng[1]
+    over[:, ..1] = teng.max(over[:, ..1], zero) on teng[1]
+    over[:, ..1] = teng.min(over[:, ..1], one) on teng[1]
+    over[:, ..1] = teng.add(over[:, ..1], zero) on teng[1]
+    plan_over[core, :, :] = store over
+    mine[:] = teng.min(mine, last) on teng[0]
+    find(from, whose, mine, fp32[1, slots] of visit, across, fp32[1, slots] of own, lines, big, d, e)
+    bytes_of = load line_bytes
+    from[:] = teng.mul(from, bytes_of) on teng[0]
+    buffer first_byte s32[lines]
+    to_s32(first_byte, from, lines)
+    plan_start[core, :] = store first_byte
+    buffer who s32[lines]
+    to_s32(who, whose, lines)
+    buffer facts_of s32[lines, 8]
+    let known = s32[experts, 8] of expert_facts
+    facts_of[:] = load known[who, :] on sdma[1]
+    plan_facts[core, :, :] = store facts_of
+    # Picks after the end are the last pick.
+    row_f = load row_part
+    row_d = load row_down
+    buffer table_of fp32[slots + share, 8]
+    buffer limited fp32[slots, 1]
+    buffer row_of fp32[slots, 1]
+    limited[:] = teng.min(order, along[n - 1..+1]) on teng[0]
+    whole_part(row_of, limited, row_f, row_d)
+    table_of[..slots, ..1] = teng.mul(own, one) on teng[0]
+    table_of[..slots, 1..2] = teng.mul(limited, one) on teng[0]
+    table_of[..slots, 2..3] = teng.mul(row_of, one) on teng[0]
+    for c in 0..3 {
+        table_of[slots..+share, c..+1] = teng.sub(zero, one) on teng[0]
+    }
+    sorted[core, :, :] = store table_of
+}
+
+# to[r, :] = all outputs of the matrix at `codes_at` and `scales_at` of `set`
+def whole_product(to, x, set, codes_at, scales_at, stored, at, size, width, turn, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16) {
+    for b in 0..div_ceil(size, 128) {
+        let first_of = 128 * b
+        let n = min(128, size - first_of)
+        outputs_of(to[b], x, set, codes_at, scales_at, stored, at + first_of, n, width, turn + b, weights, scales, long, turns, params, raw, share, one, one32, one16, zero, to_bf16)
+    }
+}
+
+# y[r, :] = the first product of x[r, :], with its gate
+def first_stage(y, x, facts, size, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16) {
+    let parts = div_ceil(size, 128)
+    buffer u[parts] fp32[share, 128]
+    if gated {
+        buffer g[parts] bf16[share, 128]
+        buffer bent[parts] bf16[share, 128]
+        whole_product(g, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        whole_product(u, x, up, facts[0, 2..3], facts[0, 3..4], up_rows, up_at, size, inputs, parts, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        for b in 0..parts {
+            let n = min(128, size - 128 * b)
+            bent[b][:, ..n] = teng.silu(table, g[b][:, ..n]) on teng[b % units]
+            y[:, 128 * b..+n] = teng.mul(bent[b][:, ..n], u[b][:, ..n]) on teng[b % units]
+        }
+    } else {
+        whole_product(u, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        for b in 0..parts {
+            let n = min(128, size - 128 * b)
+            y[:, 128 * b..+n] = teng.mul(u[b][:, ..n], one32) on teng[b % units]
+        }
+    }
+}
+
+# One expert and `share` picks. `y` gets the results. Then the plan goes to its next line.
+def visit_expert(y, x_of, target, facts, begin, over, pass) {
+    one = load unity
+    one32 = load unity32
+    table = load silu
+    one16 = load bf16_one
+    zero = load bf16_zero
+    to_bf16 = load e8m0_table
+    lines_of = load (fp32[share, 8] at sorted[core, :, :] + begin[..1])
+    # A pick of another expert becomes the first pick.
+    buffer other fp32[share, 1]
+    buffer apart fp32[share, 1]
+    buffer chosen[2] fp32[share, 1]
+    buffer lists[2] s32[share]
+    other[:] = teng.sub(lines_of[:, ..1], lines_of[..1, ..1]) on teng[0]
+    other[:] = teng.mul(other, other) on teng[0]
+    other[:] = teng.min(other, one32) on teng[0]
+    for i in 0..2 {
+        apart[:] = teng.sub(lines_of[..1, i + 1..+1], lines_of[:, i + 1..+1]) on teng[0]
+        chosen[i][:] = teng.mul_add(other, apart, lines_of[:, i + 1..+1]) on teng[0]
+        to_s32(lists[i], chosen[i], share)
+    }
+    let rows_of = lists[1]
+    buffer xs bf16[share, inputs]
+    if fp32_inputs == 1 {
+        wider = load x_of[rows_of, :] on sdma[1]
+        xs[:] = teng.mul(wider, one32)
+    } else {
+        xs[:] = load x_of[rows_of, :] on sdma[1]
+    }
+    let widest = max(inputs, inner)
+    let row = widest * code_bytes / block
+    let scale_row = widest / block * (format > 0) + (format == 0)
+    let parts = div_ceil(widest, most)
+    buffer weights[buffers] u8[128 * row]
+    buffer scales[buffers] u8[128 * scale_row]
+    buffer turns[buffers] u8[256 * scale_row]
+    # FP4 products with enough scales do not use these.
+    let other_way = format != 1 || least / block < bytes_wide
+    let used = other_way * parts + (other_way == 0)
+    buffer long[buffers] u8[other_way * 256 * scale_row + (other_way == 0) * 32]
+    buffer params[buffers * used] u8[512 + other_way * 512 * min(most / block, scale_row)]
+    buffer raw[used] fp32[share, 128]
+    if inner == 0 {
+        first_stage(y, xs, facts, outputs, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16)
+    } else {
+        buffer h bf16[share, inner]
+        first_stage(h, xs, facts, inner, weights, scales, long, turns, params, raw, one, one32, table, one16, zero, to_bf16)
+        let blocks = div_ceil(outputs, 128)
+        buffer wide[blocks] fp32[share, 128]
+        whole_product(wide, h, down, facts[0, 4..5], facts[0, 5..6], down_rows, down_at, outputs, inner, (1 + gated) * div_ceil(inner, 128), weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16)
+        for b in 0..blocks {
+            let n = min(128, outputs - 128 * b)
+            y[:, 128 * b..+n] = teng.mul(wide[b][:, ..n], one32) on teng[b % units]
+        }
+    }
+    # A segment cannot load from temporary memory after it stores there.
+    facts[:] = load (s32[1, 8] at plan_facts[core, :, :] + pass[..1]) on sdma[0]
+    begin[..1] = load (s32[1] at plan_start[core, :] + pass[1..2]) on sdma[0]
+    over[:] = load (fp32[1, 8] at plan_over[core, :, :] + pass[2..3]) on sdma[1]
+    pass[:] = load (s32[8] at steps + pass[3..4]) on sdma[1]
+    let picks_of = lists[0]
+    target[picks_of, :] = store y
+}
+
+# The sums of the picks of rows `at..+count` of a part for the outputs of this core
+def mix(start, at, count) {
+    let picked = fp32[slots, outputs] of work[plan_at..]
+    one = load unity32
+    let base = core * (outputs / 16) / cores * 16
+    let own = (core + 1) * (outputs / 16) / cores * 16 - base
+    buffer all fp32[count * picks, own]
+    let v = fp32[count, picks, own] of all
+    buffer g fp32[count, picks]
+    buffer sums fp32[count, own]
+    for s in 0..2 {
+        let from = s * (count * picks) / 2
+        let n = (s + 1) * (count * picks) / 2 - from
+        if n > 0 {
+            all[from..+n, :] = load picked[at * picks + from..+n, base..+own] on sdma[s]
+        }
+    }
+    let line_of = fp32[count * picks] of g
+    if fp32_gates == 1 {
+        line_of[:] = load gates[(start + at) * picks..+count * picks]
+    } else {
+        narrow = load gates[(start + at) * picks..+count * picks]
+        line_of[:] = teng.mul(narrow, one)
+    }
+    for u in 0..min(units, count) {
+        let r = u * count / min(units, count)
+        let n = (u + 1) * count / min(units, count) - r
+        sums[r..+n, :] = teng.mul(v[r..+n, 0, :], g[r..+n, ..1]) on teng[u]
+        for i in 1..picks {
+            sums[r..+n, :] = teng.mul_add(v[r..+n, i, :], g[r..+n, i..+1], sums[r..+n, :]) on teng[u]
+        }
+    }
+    if fp32_results == 1 {
+        out[start + at..+count, base..+own] = store sums
+    } else {
+        buffer small bf16[count, own]
+        small[:] = teng.mul(sums, one)
+        out[start + at..+count, base..+own] = store small
+    }
+}
+
+for part in 0..div_ceil(batch, rows) {
+    let start = part * rows
+    let count = min(rows, batch - start)
+    let n = count * picks
+    segment {
+        sort_picks(start * picks, n)
+    }
+    segment {
+        keep buffer facts s32[1, 8]
+        keep buffer begin s32[8]
+        keep buffer over fp32[1, 8]
+        keep buffer pass s32[8]
+        facts[:] = load plan_facts[core, ..1, :] on sdma[0]
+        begin[..1] = load plan_start[core, ..1] on sdma[0]
+        pass[:] = load steps[..8] on sdma[1]
+    }
+    segment until (s32[8] of over)[0] {
+        let x_of = x[start * picks / per..+n / per, :]
+        if mixed == 1 {
+            buffer y fp32[share, outputs]
+            visit_expert(y, x_of, fp32[slots, outputs] of work[plan_at..], facts, begin, over, pass)
+        } else {
+            if fp32_results == 1 {
+                buffer y fp32[share, outputs]
+                visit_expert(y, x_of, out[start * picks..+n, :], facts, begin, over, pass)
+            } else {
+                buffer y bf16[share, outputs]
+                visit_expert(y, x_of, out[start * picks..+n, :], facts, begin, over, pass)
+            }
+        }
+    }
+    if mixed == 1 {
+        let widest_own = div_ceil(outputs / 16, cores) * 16
+        let each = max(1, sum_bytes / (4 * picks * widest_own))
+        for i in 0..div_ceil(count, each) {
+            segment {
+                if cores > 1 && i == 0 {
+                    exchange
+                }
+                mix(start, i * each, min(each, count - i * each))
+            }
+        }
+    }
+}

@@ -106,6 +106,18 @@ impl Axk {
         self.largest_with(tree, params, &[], knob, most)
     }
 
+    /// The kernel for exactly `params` and `consts`, if it fits.
+    pub fn exact_with(
+        &self,
+        tree: &Tree,
+        params: &[(&'static str, usize)],
+        consts: &Consts,
+    ) -> Option<&'static str> {
+        let finite = |c: &Const| !matches!(c, Const::Value(v) if !v.is_finite());
+        let can = tree.lanes == LANES && consts.iter().all(|(_, c)| finite(c));
+        can.then(|| self.build_with(params, consts)).flatten()
+    }
+
     /// As `largest`, with `consts`.
     pub fn largest_with(
         &self,
@@ -115,16 +127,12 @@ impl Axk {
         knob: &'static str,
         most: usize,
     ) -> Option<(&'static str, usize)> {
-        let finite = |c: &Const| !matches!(c, Const::Value(v) if !v.is_finite());
-        if tree.lanes != LANES || !consts.iter().all(|(_, c)| finite(c)) {
-            return None;
-        }
         let mut params = params.to_vec();
         params.push((knob, most));
         let mut value = most;
         while value > 0 {
             params.last_mut()?.1 = value;
-            if let Some(text) = self.build_with(&params, consts) {
+            if let Some(text) = self.exact_with(tree, &params, consts) {
                 return Some((text, value));
             }
             value /= 2;

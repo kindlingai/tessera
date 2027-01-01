@@ -3,21 +3,34 @@ use tessera_ax8860_experts as _;
 use tessera_ax8860_linear as _;
 use tessera_ax8860_rows as _;
 use tessera_graph::{Dim, DimName::Rows, Graph, Op, Row, Stage};
+use tessera_interp::Tensor;
 use tessera_lower::{Compute, Pins, form::BF16_FORM, form::named};
 use tessera_testkit::graphs::*;
 
-fn check(g: &Graph, form: &str, rules: &[&str]) {
+/// If `hot`, one row has only infinities.
+fn check(g: &Graph, form: &str, rules: &[&str], hot: bool) {
     let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
     let mut parity = Parity::new(g, pins.pin("before*", BF16_FORM).pin("after*", BF16_FORM));
-    for m in [1, 5] {
-        let x = parity.inputs(&[(Rows, m)]);
+    for m in [1, 33] {
+        let mut x = parity.inputs(&[(Rows, m)]);
+        if hot && m > 1 {
+            let mut v = x[0].floats().unwrap().to_vec();
+            let width = v.len() / m as usize;
+            v[width..2 * width].fill(f32::INFINITY);
+            x[0] = Tensor::f32(x[0].shape.clone(), v);
+        }
         assert!(parity.step(&[(Rows, m)], &x, rules) < 1e-2, "{form}, {m}");
     }
 }
 
 fn routed(form: &str, sizes: [u64; 4]) {
     let rules = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
-    check(&moe_layer(&[Dim::bounded(Rows, 64)], sizes), form, &rules);
+    check(
+        &moe_layer(&[Dim::bounded(Rows, 64)], sizes),
+        form,
+        &rules,
+        false,
+    );
 }
 
 #[test]
@@ -49,7 +62,7 @@ fn single_products_match() {
             let one = n.op == Op::Row(Row(vec![Stage::Scale(1.0)]));
             *a = if one { n.args[0] } else { *a };
         }
-        check(&g, "mxfp4p", &["ax8860_experts"]);
+        check(&g, "mxfp4p", &["ax8860_experts"], true);
     }
 }
 
@@ -83,7 +96,7 @@ fn routers_match() {
             (parity.planned, parity.device.compute) = (planned, Compute::Bf16);
             let mut x = parity.inputs(&[(Rows, m)]);
             let scores = x[0].floats().unwrap().iter().enumerate().map(hard);
-            x[0] = tessera_interp::Tensor::f32(x[0].shape.clone(), scores.collect());
+            x[0] = Tensor::f32(x[0].shape.clone(), scores.collect());
             assert!(parity.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-6);
         }
     }
