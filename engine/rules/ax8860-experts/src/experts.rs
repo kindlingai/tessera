@@ -5,7 +5,7 @@ use tessera_ax8860_axk::{
     AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, is_bf16,
 };
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, T, Tree, plan_target};
+use tessera_lower::{Draft, Share, T, Tree, plan_target};
 
 const PRODUCT: (&str, &str) = ("product.axk", include_str!("product.axk"));
 /// Loads an expert for each pick.
@@ -154,6 +154,16 @@ fn first_bytes(site: &Experts, format: usize) -> Option<Vec<i32>> {
     Some(facts)
 }
 
+/// Experts of all ranks.
+fn all_experts(tree: &Tree, site: &Experts) -> usize {
+    let whole = |share: Share| match (share.axis, share.outer_axis) {
+        (0, _) => share.whole,
+        (_, Some([_, _, whole])) => whole,
+        _ => site.count,
+    };
+    tree.share(site.first.w).map_or(site.count, whole)
+}
+
 /// The kernel, its rows and its temporary elements.
 fn visit(
     tree: &Tree,
@@ -168,9 +178,10 @@ fn visit(
     }
     let facts = first_bytes(site, format)?;
     let tune = ExpertsTune::at(&tree.knobs, plan_target(tree, site.rows));
+    let all = all_experts(tree, site);
     let mut rows = tune.rows().min(site.rows);
     while rows > 0 {
-        let wanted = tune.share() * (rows * site.picks).div_ceil(site.count);
+        let wanted = tune.share() * (rows * site.picks).div_ceil(all);
         let share = wanted.next_multiple_of(LIST_STEP);
         let part = Visits::new(site, rows, share, cores);
         let mut tables = part.tables(facts.clone())?;
@@ -186,7 +197,8 @@ fn visit(
                 ]);
                 if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
                     // Each core visits its part of the experts.
-                    let visits = (rows * site.picks).min(site.count).div_ceil(cores);
+                    let here = (rows * site.picks * site.count).div_ceil(all);
+                    let visits = here.min(site.count).div_ceil(cores);
                     return Some((text, rows, visits, part.scratch(site, share, cores)));
                 }
             }
