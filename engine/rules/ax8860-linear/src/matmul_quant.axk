@@ -18,6 +18,8 @@ param pass_in = 1024
 param joined = 1
 param ahead = 6
 param raw_ring = 6
+param split_rows = 0 in [0, 1]
+param dual_x = 1 in [0, 1]
 
 include "constants"
 
@@ -26,6 +28,8 @@ cores n_cores
 let group = 32 * (format < 3) + 16 * (format == 3)
 let header = 128 * (format > 1)
 let products = div_ceil(outputs, 128)
+let prod_stride = cores * (split_rows == 0) + (split_rows == 1)
+let prod_off = core * (split_rows == 0)
 let max_pass = min(pass_in, inputs)
 let parts = div_ceil(inputs, pass_in)
 let loads = div_ceil(parts, joined)
@@ -38,7 +42,7 @@ let raws = min(each, raw_ring) * (format == 3) + (format != 3)
 
 assert outputs >= 1, "outputs must be positive"
 assert (format == 2 && inputs % 32 == 0) || (format != 2 && inputs % 64 == 0), "inputs must align to weight line"
-assert products >= cores, "each core must have a product"
+assert (split_rows == 0 && products >= cores) || (split_rows == 1 && batch >= cores), "each core must have work"
 assert ahead < buffers, "ahead needs buffers"
 
 if fp32_inputs == 1 {
@@ -115,7 +119,7 @@ def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weigh
             let line = min(pass_in * joined, inputs - of)
             let s_of = of / group
             let s_line = line / group
-            let row = 128 * (step / loads * cores + core)
+            let row = 128 * (step / loads * prod_stride + prod_off)
             let width = min(128, outputs - row)
             let buf = step % buffers
             if format == 1 {
@@ -142,7 +146,7 @@ def compute_loop(b, first, count, x, raw_tile, out_tile, partial, ts_line, weigh
             let i = now / loads
             let buf = now % buffers
             let unit = i % 4
-            let row = 128 * (i * cores + core)
+            let row = 128 * (i * prod_stride + prod_off)
             let width = min(128, outputs - row)
             let part_from = (now % loads) * joined
             for p in part_from..min(parts, part_from + joined) {
@@ -232,16 +236,25 @@ def with_weights(b, first, count, x, out_tile, partial, from, to) {
     }
 }
 
-let own = div_ceil(products - core, cores)
+let own = div_ceil(products - prod_off, prod_stride)
+let row_start = (core * batch / cores) * (split_rows == 1)
+let row_own = ((core + 1) * batch / cores - row_start) * (split_rows == 1) + batch * (split_rows == 0)
 for b in 0..batches {
-    for block in 0..div_ceil(batch, rows) {
+    for block in 0..div_ceil(row_own, rows) {
         for turn in 0..div_ceil(own, each) {
             segment {
-                let first = b * batch + block * rows
-                let count = min(rows, batch - block * rows)
+                let first = b * batch + row_start + block * rows
+                let count = min(rows, row_own - block * rows)
                 buffer x bf16[count, inputs]
                 if fp32_inputs == 1 {
-                    wide = load a[first..+count, :]
+                    buffer wide fp32[count, inputs]
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        wide[..half, :] = load a[first..+half, :] on sdma[0]
+                        wide[half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        wide[:] = load a[first..+count, :] on sdma[0]
+                    }
                     one32 = load unity32
                     let w_parts = div_ceil(inputs, 384)
                     for j in 0..w_parts {
@@ -249,7 +262,13 @@ for b in 0..batches {
                         x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
                     }
                 } else {
-                    x[:] = load a[first..+count, :]
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        x[..half, :] = load a[first..+half, :] on sdma[0]
+                        x[half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        x[:] = load a[first..+count, :] on sdma[0]
+                    }
                 }
                 let from = turn * each * loads
                 let to = min(own, (turn + 1) * each) * loads

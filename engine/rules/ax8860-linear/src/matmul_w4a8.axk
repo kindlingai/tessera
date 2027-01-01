@@ -15,11 +15,14 @@ param buffers = 6
 param pass_in = 1024
 param joined = 1
 param ahead = 4
+param split_rows = 0 in [0, 1]
 
 cores n_cores
 
 let header = 128
 let products = div_ceil(outputs, 128)
+let prod_stride = cores * (split_rows == 0) + (split_rows == 1)
+let prod_off = core * (split_rows == 0)
 let tiles = div_ceil(stored_outputs, 128)
 let groups = inputs / 128
 let max_pass = min(pass_in, inputs)
@@ -29,7 +32,7 @@ let load_in = min(pass_in * joined, inputs)
 
 assert inputs % 128 == 0 && outputs >= 1, "inputs must align to 128 and outputs must be positive"
 assert pass_in % 128 == 0 && pass_in >= 128 && pass_in <= 1536, "pass_in must align to 128"
-assert products >= cores, "each core must have a product"
+assert (split_rows == 0 && products >= cores) || (split_rows == 1 && batch >= cores), "each core must have work"
 assert ahead < buffers, "ahead needs buffers"
 
 if fp32_inputs == 1 {
@@ -133,7 +136,7 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
             let line = min(pass_in * joined, inputs - of)
             let g0 = of / 128
             let gn = line / 128
-            let tile = step / loads * cores + core
+            let tile = step / loads * prod_stride + prod_off
             let row = 128 * tile
             let width = min(128, outputs - row)
             let buf = step % buffers
@@ -145,7 +148,7 @@ def compute_loop(b, first, count, x_s8, row_scale, raw, out_tile, partial, from,
             let i = now / loads
             let buf = now % buffers
             let unit = i % 4
-            let row = 128 * (i * cores + core)
+            let row = 128 * (i * prod_stride + prod_off)
             let width = min(128, outputs - row)
             let part_from = (now % loads) * joined
             for p in part_from..min(parts, part_from + joined) {
@@ -179,11 +182,13 @@ def run_turn(b, first, count, x_s8, row_scale, from, to) {
     }
 }
 
-let own = div_ceil(products - core, cores)
+let own = div_ceil(products - prod_off, prod_stride)
+let row_start = (core * batch / cores) * (split_rows == 1)
+let row_own = ((core + 1) * batch / cores - row_start) * (split_rows == 1) + batch * (split_rows == 0)
 for b in 0..batches {
-    for block in 0..div_ceil(batch, rows) {
-        let first = b * batch + block * rows
-        let count = min(rows, batch - block * rows)
+    for block in 0..div_ceil(row_own, rows) {
+        let first = b * batch + row_start + block * rows
+        let count = min(rows, row_own - block * rows)
         if own > each {
             segment {
                 keep buffer x_s8 s8[count, inputs]

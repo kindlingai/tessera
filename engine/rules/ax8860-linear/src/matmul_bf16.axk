@@ -22,14 +22,18 @@ param most = 256
 param joined = 4
 # Loads that start before the products of the weights before them.
 param ahead = 2
+param split_rows = 0 in [0, 1]
+param dual_x = 1 in [0, 1]
 
 cores n_cores
 
 let products = div_ceil(outputs, 128)
+let prod_stride = cores * (split_rows == 0) + (split_rows == 1)
+let prod_off = core * (split_rows == 0)
 let parts = div_ceil(inputs, most)
 assert inputs % 16 == 0 && outputs >= 1, "inputs must align to 16 and outputs must be positive"
 assert most % 16 == 0 && most >= 128 && most <= 384, "most must align to 16"
-assert products >= cores, "each core must have a product"
+assert (split_rows == 0 && products >= cores) || (split_rows == 1 && batch >= cores), "each core must have work"
 assert ahead < buffers, "the loads ahead need buffers"
 let loads = div_ceil(parts, joined)
 
@@ -48,24 +52,39 @@ if fp32_results == 1 {
 const unity = conv.scale(1.0)
 const unity32 = teng.fp32(1.0)
 
-# Products of this core. Core 0 has the most.
-let own = div_ceil(products - core, cores)
+# Products and rows owned by this core.
+let own = div_ceil(products - prod_off, prod_stride)
+let row_start = (core * batch / cores) * (split_rows == 1)
+let row_own = ((core + 1) * batch / cores - row_start) * (split_rows == 1) + batch * (split_rows == 0)
 for b in 0..batches {
-    for block in 0..div_ceil(batch, rows) {
+    for block in 0..div_ceil(row_own, rows) {
         for turn in 0..div_ceil(own, each) {
             segment {
-                let first = b * batch + block * rows
-                let count = min(rows, batch - block * rows)
+                let first = b * batch + row_start + block * rows
+                let count = min(rows, row_own - block * rows)
                 buffer x bf16[count, inputs]
                 if fp32_inputs == 1 {
-                    wide = load a[first..+count, :]
+                    buffer wide fp32[count, inputs]
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        wide[..half, :] = load a[first..+half, :] on sdma[0]
+                        wide[half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        wide[:] = load a[first..+count, :] on sdma[0]
+                    }
                     one32 = load unity32
                     for j in 0..parts {
                         let of = most * j..+min(most, inputs - most * j)
                         x[:, of] = teng.mul(wide[:, of], one32) on teng[j % 4]
                     }
                 } else {
-                    x[:] = load a[first..+count, :]
+                    if dual_x == 1 && count >= 2 {
+                        let half = count / 2
+                        x[..half, :] = load a[first..+half, :] on sdma[0]
+                        x[half.., :] = load a[first + half..+count - half, :] on sdma[1]
+                    } else {
+                        x[:] = load a[first..+count, :] on sdma[0]
+                    }
                 }
                 one = load unity
                 buffer sum[each] fp32[count, 128]
@@ -77,14 +96,14 @@ for b in 0..batches {
                     if step < to {
                         let of = most * joined * (step % loads)
                         let line = min(most * joined, inputs - of)
-                        let row = 128 * (step / loads * cores + core)
+                        let row = 128 * (step / loads * prod_stride + prod_off)
                         let width = min(128, outputs - row)
                         weights[step % buffers][..width, ..line] = load w[b, row..+width, of..+line] on sdma[step % 2]
                     }
                     if step >= from + ahead {
                         let now = step - ahead
                         let i = now / loads
-                        let row = 128 * (i * cores + core)
+                        let row = 128 * (i * prod_stride + prod_off)
                         let width = min(128, outputs - row)
                         let part_from = now % loads * joined
                         for j in part_from..min(parts, part_from + joined) {

@@ -15,10 +15,10 @@ fn check(g: &Graph, pins: Pins, m: u64, scale: f32, rules: &[&str], lim: f64) {
     assert!(p.step(&[(Rows, m)], &x, rules) < lim);
 }
 
-fn sim_cycles(form: &str, m: u64, k: u64, n: u64) -> f64 {
-    let g = chain(&[Dim::bounded(Rows, 64)], k, n, 1);
-    let dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
-    let plan = lower(&g, 0, &[(Rows, m)], &dev).unwrap();
+fn sim_cycles(form: &str, m: u64, k: u64, n: u64, kv: &str) -> f64 {
+    let mut dev = device(Pins::all(named(form).unwrap()).activations(BF16_FORM));
+    dev.knobs.parse(kv).unwrap();
+    let plan = lower(&dense(m.max(64), k, n, 0), 0, &[(Rows, m)], &dev).unwrap();
     plan.steps[0].kernel.load(m as usize).unwrap().trip.float
 }
 
@@ -96,27 +96,35 @@ fn quant_kernels_multiply() {
     let bg = matmul_graph(&[3, 0, 256], &[3, 144, 256], &[3, 0, 144], true);
     let rg = matmul_graph(&[2, 0, 256], &[256, 256], &[2, 0, 128], true);
     let ks = "most=256 joined=2 bf16_buffers=2 bf16_ahead=1 buffers=2 ahead=1 \
-              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256";
+              fp4_pass_in=512 fp8_pass_in=512 w4a8_buffers=2 w4a8_ahead=1 w4a8_pass_in=256 \
+              split_rows=2 dual_x=1";
     for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p", "w4a8p"] {
         let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
         let mut p = Parity::new(&bg, pins.clone());
         for k in ks.split_whitespace() {
             p.device.knobs.parse(&format!("ax8860_matmul:{k}")).unwrap();
         }
-        let inp = p.inputs(&[(Rows, 4)]);
-        assert!(p.step(&[(Rows, 4)], &inp, &["ax8860_matmul"]) < 2.5e-2);
+        let inp = p.inputs(&[(Rows, 9)]);
+        assert!(p.step(&[(Rows, 9)], &inp, &["ax8860_matmul"]) < 2.5e-2);
         if form == "mxfp4p" {
             assert!(lower(&rg, 0, &[(Rows, 4)], &device(pins)).is_err());
         } else {
             check(&rg, pins, 4, 1.0, &["ax8860_matmul"], 2.5e-2);
         }
     }
+}
+
+#[test]
+fn quantized_beats_bf16() {
+    let auto = "ax8860_matmul:split_rows=0";
     for m in [1u64, 64] {
-        let bf = sim_cycles("bf16", m, 4096, 4096);
+        let bf = sim_cycles("bf16", m, 4096, 4096, auto);
         for f in ["mxfp8p", "mxfp4p", "nvfp4p", "w4a8p"] {
-            assert!(sim_cycles(f, m, 4096, 4096) < bf);
+            assert!(sim_cycles(f, m, 4096, 4096, auto) < bf);
         }
     }
+    let fast = sim_cycles("nvfp4p", 512, 5120, 576, auto);
+    assert!(fast * 2.0 < sim_cycles("nvfp4p", 512, 5120, 576, "ax8860_matmul:split_rows=1"));
 }
 
 #[test]

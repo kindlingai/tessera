@@ -4,7 +4,7 @@ use crate::cost::{BEAT_BYTES, OCM_BYTES, OCM_SAFE, SIM_COST, SimCost, transfer_b
 use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, is_bf16};
 use tessera_graph::{Op, View};
 use tessera_lower::form::Load as Stored;
-use tessera_lower::{Draft, T, Term, Tree, plan_target};
+use tessera_lower::{Draft, Kernel, T, Term, Tree, plan_target};
 use tessera_sites::Matmul;
 
 const SRC_BF16: &str = include_str!("matmul_bf16.axk");
@@ -64,6 +64,12 @@ tessera_lower::knob_table! {
     pair_ratio_pct = 150, knob 0..=1000;
     // FP32 output-tile ring slots for nvfp4p tensor scaling.
     raw_ring = 6, knob 1..=1024;
+    // Core split: 0 auto, 1 outputs, 2 rows.
+    split_rows = 0, knob 0..=2;
+    // Percent score margin to simulate both split modes.
+    split_sim_pct = 110, knob 100..=200;
+    // Split activation loads across both SDMA engines.
+    dual_x = 1, knob 0..=1;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -294,6 +300,7 @@ pub(crate) struct CostCtx {
     pub(crate) kind: Kind,
     pub(crate) fp32_inputs: bool,
     pub(crate) fp32_results: bool,
+    pub(crate) dual_x: bool,
     pub(crate) cores: usize,
     pub(crate) m: usize,
     pub(crate) k: usize,
@@ -610,8 +617,10 @@ impl CostCtx {
                 + (self.products * loads) as f64
                     * (sdma_ops * self.sim.dram_latency + self.load_cycles));
         let x_elem = if self.fp32_inputs { 4 } else { 2 };
-        // Activation loads use one SDMA engine per segment.
-        let x_dram = (turns * self.m * self.k * x_elem) as f64 / bw_single;
+        let x_dual = (self.kind == Kind::W4a8p && rows > 8)
+            || (self.kind != Kind::W4a8p && self.dual_x && rows >= 2);
+        let x_bw = if x_dual { bw } else { bw_single };
+        let x_dram = (turns * self.m * self.k * x_elem) as f64 / x_bw;
         let out_elem = if self.fp32_results { 4 } else { 2 };
         let out_bw = if prods_seg >= 2 { bw } else { bw_single };
         let out_dram = (self.m * self.products * JOB_OUTPUTS * out_elem) as f64 / out_bw;
@@ -658,6 +667,7 @@ struct FitCfg<'a> {
     want_bufs: usize,
     want_ahead: usize,
     max_rows: usize,
+    full_batch: usize,
     max_joined_knob: usize,
 }
 
@@ -685,7 +695,8 @@ fn fit_best(
     base: &[(&'static str, usize)],
     cfg: &FitCfg<'_>,
     cost: &CostCtx,
-) -> Option<(&'static str, usize, usize)> {
+    limit_cost: f64,
+) -> Option<(f64, &'static str, usize)> {
     let probe_cap = cost.products.min(64);
     // 1. Score all analytical candidates up front and probe best-first.
     let mut queue: Vec<Cand> = Vec::new();
@@ -736,7 +747,7 @@ fn fit_best(
     let mut failed_one: Vec<(bool, usize, usize, usize, usize)> = Vec::new();
     let mut upper_each: Vec<(bool, usize, usize, usize, usize, usize)> = Vec::new();
     let mut cands: Vec<Cand> = Vec::new();
-    let mut best_cost = f64::INFINITY;
+    let mut best_cost = limit_cost;
     for (opt_score, pass_in, rows, joined, est_each, cur_bufs, ahead) in queue {
         if opt_score >= best_cost {
             break;
@@ -765,7 +776,7 @@ fn fit_best(
                 ("buffers", cur_bufs),
                 ("ahead", ahead),
                 ("joined", joined),
-                ("batch", cost.m),
+                ("batch", cfg.full_batch),
                 ("rows", rows),
             ]);
             if let Some((text, got)) = cfg
@@ -773,7 +784,7 @@ fn fit_best(
                 .largest_with(tree, &full, cfg.consts, "each", est_each)
                 && got == est_each
             {
-                return Some((text, rows, pass_in));
+                return Some((opt_score, text, rows));
             }
         }
         let tail = [
@@ -814,14 +825,14 @@ fn fit_best(
     }
 
     cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, pass_in, rows, joined, each, cur_bufs, ahead) in cands {
+    for (sc, pass_in, rows, joined, each, cur_bufs, ahead) in cands {
         let mut params = base.to_vec();
         params.extend([
             (cfg.pass_key, pass_in),
             ("buffers", cur_bufs),
             ("ahead", ahead),
             ("joined", joined),
-            ("batch", cost.m),
+            ("batch", cfg.full_batch),
             ("rows", rows),
         ]);
         if let Some((text, got)) = cfg
@@ -829,21 +840,19 @@ fn fit_best(
             .largest_with(tree, &params, cfg.consts, "each", each)
             && got == each
         {
-            return Some((text, rows, pass_in));
+            return Some((sc, text, rows));
         }
     }
     None
 }
 
-fn build_kernel(
+fn build_kernels(
     tree: &Tree,
     kind: Kind,
-    base: &[(&'static str, usize)],
     site: &Site,
-    (cores, products, fp32_inputs, fp32_results): (usize, usize, bool, bool),
+    (fp32_inputs, fp32_results): (bool, bool),
     tune: &MatmulTune,
-) -> Option<(&'static str, usize, usize)> {
-    let max_rows = site.m.min(tune.max_rows()).min(MAX_ROWS);
+) -> Vec<(&'static str, usize)> {
     let (kernel, want_bufs, want_ahead) = match kind {
         Kind::Bf16 => (
             &KERNEL_BF16,
@@ -857,47 +866,97 @@ fn build_kernel(
         ),
         _ => (&KERNEL_QUANT, tune.buffers().max(2), tune.ahead().max(1)),
     };
-    let pass_key = kind.pass_key();
     let consts = match kind {
         Kind::Bf16 | Kind::W4a8p => Vec::new(),
         _ => vec![("scale_table", Const::Words(kind.scale_table()))],
     };
-    let mut base = base.to_vec();
     let raw_ring = tune.raw_ring().max(1);
-    if let Some(fmt) = kind.quant_format() {
-        base.push(("format", fmt));
-        base.push(("raw_ring", raw_ring));
-    }
+    let dual_x = tune.dual_x() != 0;
+    let margin = tune.split_sim_pct() as f64 / 100.0;
     let passes = kind.pass_candidates(site.k, kind.pass_inputs(tune));
-    let cfg = FitCfg {
-        kernel,
-        consts: &consts,
-        pass_key,
-        passes,
-        want_bufs,
-        want_ahead,
-        max_rows,
-        max_joined_knob: tune.joined().max(1),
-    };
     let sim = SimCost {
         idma_pass_cycles: tune.idma_pass_cycles() as f64,
         pair_ratio: tune.pair_ratio_pct() as f64 / 100.0,
         ..SIM_COST
     };
-    let cost = CostCtx {
-        sim,
-        kind,
-        fp32_inputs,
-        fp32_results,
-        cores,
-        m: site.m,
-        k: site.k,
-        products,
-        raw_ring,
-        seg_cycles: tune.seg_cycles() as f64,
-        load_cycles: tune.load_cycles() as f64,
+    let total_prods = site.n.div_ceil(JOB_OUTPUTS);
+    let modes: &[bool] = match tune.split_rows() {
+        1 => &[false],
+        2 if site.m >= 4 => &[true],
+        0 if site.m >= 4 => &[false, true],
+        _ => &[false],
     };
-    fit_best(tree, &base, &cfg, &cost)
+    let mut scored: Vec<(f64, &'static str, usize)> = Vec::with_capacity(modes.len());
+    for &split_rows in modes {
+        let cores = if split_rows || total_prods >= 4 { 4 } else { 1 };
+        let core_m = if split_rows {
+            site.m.div_ceil(cores)
+        } else {
+            site.m
+        };
+        let products = if split_rows {
+            total_prods
+        } else {
+            total_prods.div_ceil(cores)
+        };
+        let mut base = vec![
+            ("n_cores", cores),
+            ("batches", site.batches),
+            ("inputs", site.k),
+            ("outputs", site.n),
+            ("stored_outputs", site.stored_n),
+            ("fp32_inputs", usize::from(fp32_inputs)),
+            ("fp32_results", usize::from(fp32_results)),
+            ("split_rows", usize::from(split_rows)),
+        ];
+        if kind != Kind::W4a8p {
+            base.push(("dual_x", usize::from(dual_x)));
+        }
+        if let Some(fmt) = kind.quant_format() {
+            base.push(("format", fmt));
+            base.push(("raw_ring", raw_ring));
+        }
+        let cfg = FitCfg {
+            kernel,
+            consts: &consts,
+            pass_key: kind.pass_key(),
+            passes: passes.clone(),
+            want_bufs,
+            want_ahead,
+            max_rows: core_m.min(tune.max_rows()).min(MAX_ROWS),
+            full_batch: site.m,
+            max_joined_knob: tune.joined().max(1),
+        };
+        let cost = CostCtx {
+            sim,
+            kind,
+            fp32_inputs,
+            fp32_results,
+            dual_x,
+            cores,
+            m: core_m,
+            k: site.k,
+            products,
+            raw_ring,
+            seg_cycles: tune.seg_cycles() as f64,
+            load_cycles: tune.load_cycles() as f64,
+        };
+        let limit = scored
+            .first()
+            .map_or(f64::INFINITY, |&(s, _, _)| s * margin);
+        if let Some(cand) = fit_best(tree, &base, &cfg, &cost, limit) {
+            scored.push(cand);
+        }
+    }
+    let best = scored
+        .iter()
+        .map(|&(s, _, _)| s)
+        .fold(f64::INFINITY, f64::min);
+    scored
+        .into_iter()
+        .filter(|&(s, _, _)| s <= best * margin)
+        .map(|(_, text, rows)| (text, rows))
+        .collect()
 }
 
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
@@ -913,40 +972,37 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let fp32_inputs = !is_bf16(x_form)?;
     let fp32_results = !is_bf16(out_form)?;
     let tune = MatmulTune::at(&tree.knobs, plan_target(tree, site.batches * site.m));
-    // Kernels use 1 or 4 cores. Each needs a product.
-    let cores = if site.n.div_ceil(JOB_OUTPUTS) < 4 {
-        1
-    } else {
-        4
-    };
-    let base = vec![
-        ("n_cores", cores),
-        ("batches", site.batches),
-        ("inputs", site.k),
-        ("outputs", site.n),
-        ("stored_outputs", site.stored_n),
-        ("fp32_inputs", usize::from(fp32_inputs)),
-        ("fp32_results", usize::from(fp32_results)),
-    ];
-    let products = site.n.div_ceil(JOB_OUTPUTS).div_ceil(cores);
-    let (text, rows, _) = build_kernel(
-        tree,
-        kind,
-        &base,
-        &site,
-        (cores, products, fp32_inputs, fp32_results),
-        &tune,
-    )?;
+    let built = build_kernels(tree, kind, &site, (fp32_inputs, fp32_results), &tune);
+    if built.is_empty() {
+        return None;
+    }
     let total_m = site.batches * site.m;
-    let kernel = AxKernel {
-        name: kind.name(),
-        text,
-        sizes: vec![site.batches, site.m, site.n, site.k, rows],
-        work: total_m * site.n * site.k,
-        reads: vec![x_form, site.w_form],
-        writes: vec![out_form],
+    let make = |(text, rows)| {
+        let kernel = AxKernel {
+            name: kind.name(),
+            text,
+            sizes: vec![site.batches, site.m, site.n, site.k, rows],
+            work: total_m * site.n * site.k,
+            reads: vec![x_form, site.w_form],
+            writes: vec![out_form],
+        };
+        let cycles = if built.len() > 1 {
+            kernel.load(total_m).map_or(f64::INFINITY, |l| l.trip.float)
+        } else {
+            0.0
+        };
+        (
+            cycles,
+            Draft::new(kernel, [site.x, site.w], total_m * site.n),
+        )
     };
-    Some(vec![Draft::new(kernel, [site.x, site.w], total_m * site.n)])
+    let draft = built
+        .iter()
+        .copied()
+        .map(make)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?
+        .1;
+    Some(vec![draft])
 }
 
 tessera_lower::rule!("ax8860_matmul", propose, lacks = LACKS);

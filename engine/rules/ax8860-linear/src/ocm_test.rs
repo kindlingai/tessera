@@ -92,6 +92,7 @@ fn ocm_budget_matches_compiler() {
             kind,
             fp32_inputs: fi,
             fp32_results: fo,
+            dual_x: true,
             cores: 1,
             m: rows,
             k,
