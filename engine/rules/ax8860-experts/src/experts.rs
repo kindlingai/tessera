@@ -3,7 +3,7 @@
 use crate::site::{Experts, Set};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, is_bf16};
 use tessera_lower::form::F32_FORM;
-use tessera_lower::{Draft, Load, Ops, T, Tree, plan_target};
+use tessera_lower::{Draft, T, Tree, plan_target};
 
 const PRODUCT: (&str, &str) = ("product.axk", include_str!("product.axk"));
 /// Loads an expert for each pick.
@@ -29,10 +29,6 @@ const SCALE_INPUTS: usize = 32;
 const NVFP4_SCALE_INPUTS: usize = 16;
 /// Bytes before the codes of a planar set.
 const PLANAR_HEADER: usize = 128;
-/// Outputs of one product: 16 for each of 8 picks.
-const JOB_OUTPUTS: usize = 128;
-/// Bytes of one OCM line.
-const LINE_BYTES: usize = 128;
 /// A list of rows has a multiple of this.
 const LIST_STEP: usize = 8;
 /// Bytes of one line of a plan.
@@ -281,23 +277,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bytes.push(node.form.bytes(elements) as f64);
     }
     // 16 results of each of 8 picks are used.
-    let products = (picked * weights).div_ceil(JOB_OUTPUTS);
-    let load = Load {
-        group_bytes: 0.0,
-        flight: (2 * LINE_BYTES) as f64,
-        reads: bytes,
-        trip: Ops {
-            bf16_flops: (2 * JOB_OUTPUTS) as f64,
-            loads: (2 * JOB_OUTPUTS) as f64 / LINE_BYTES as f64,
-            width: LINE_BYTES as f64,
-            fresh: 1.0,
-            ..Ops::default()
-        },
-        trips: products.div_ceil(cores) as f64,
-        group: 1,
-        threads: cores,
-        written: node.form.bytes(tree.elements(at)) as f64,
-    };
     let mut writes = vec![node.form];
     if scratch > 0 {
         writes.push(F32_FORM);
@@ -316,7 +295,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: picked * weights,
         reads: reads.iter().map(|&t| tree.node(t).form).collect(),
         writes,
-        load,
     };
     let draft = Draft::new(kernel, reads, tree.elements(at)).scratch(scratch);
     Some(vec![draft])
