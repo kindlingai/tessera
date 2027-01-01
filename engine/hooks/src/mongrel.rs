@@ -116,6 +116,53 @@ fn validate_mkkv_layer_in_place(layer: &MkkvLayer, quant: KvQuantKind) -> Result
     Ok(())
 }
 
+fn resolve_mkkv_limit_env(
+    var_name: &str,
+    default_bytes: usize,
+    hard_max: usize,
+) -> Result<usize, MongrelError> {
+    match std::env::var(var_name) {
+        Ok(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(MongrelError::Validation(format!(
+                    "{var_name} must be a positive base-10 integer byte count"
+                )));
+            }
+            let parsed = raw.parse::<usize>().map_err(|_| {
+                MongrelError::Validation(format!(
+                    "{var_name} value '{raw}' exceeds supported integer range"
+                ))
+            })?;
+            if parsed == 0 || parsed > hard_max {
+                return Err(MongrelError::Validation(format!(
+                    "{var_name} ({parsed}) must be in 1..={hard_max}"
+                )));
+            }
+            Ok(parsed)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(default_bytes),
+        Err(std::env::VarError::NotUnicode(_)) => Err(MongrelError::Validation(format!(
+            "{var_name} must be valid UTF-8 ASCII digits"
+        ))),
+    }
+}
+
+fn resolve_mkkv_byte_caps() -> Result<(usize, usize), MongrelError> {
+    let default_blob = (1024usize * 1024 * 1024).max(MAX_MKKV_BLOB_BYTES);
+    #[cfg(target_pointer_width = "64")]
+    let (default_decoded, hard_blob, hard_decoded) = (
+        4usize * 1024 * 1024 * 1024,
+        4usize * 1024 * 1024 * 1024,
+        16usize * 1024 * 1024 * 1024,
+    );
+    #[cfg(not(target_pointer_width = "64"))]
+    let (default_decoded, hard_blob, hard_decoded) = (usize::MAX, usize::MAX, usize::MAX);
+    Ok((
+        resolve_mkkv_limit_env("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?,
+        resolve_mkkv_limit_env("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?,
+    ))
+}
+
 /// Zero-copy metadata-only parse of `blob` (`MKKV` v1/v2 including `scope_id=8`, `MHSP` v1/v2,
 /// or `CHSP` v1/v2). Validates header geometry, descriptor bounds, and size caps without copying
 /// or dequantizing multi-MB tensor payloads.
@@ -123,12 +170,13 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
     let format = PageFormat::detect(blob)?;
     match format {
         PageFormat::Mkkv => {
+            let (max_blob_bytes, max_decoded_bytes) = resolve_mkkv_byte_caps()?;
             if blob.len() < mongrelkv::MKKV_HEADER_BYTES {
                 return Err(MongrelError::Validation("MKKV header truncated".into()));
             }
-            if blob.len() > MAX_MKKV_BLOB_BYTES {
+            if blob.len() > max_blob_bytes {
                 return Err(MongrelError::Validation(format!(
-                    "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+                    "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
                     blob.len()
                 )));
             }
@@ -330,10 +378,10 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
                     expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
                         MongrelError::Validation("MKKV expanded FP32 overflow".into())
                     })?;
-                if expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
-                    return Err(MongrelError::Validation(
-                        "MKKV expanded FP32 size exceeds 256 MiB ceiling".into(),
-                    ));
+                if expanded_fp32_bytes > max_decoded_bytes {
+                    return Err(MongrelError::Validation(format!(
+                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
+                    )));
                 }
                 let skip = k_len
                     .checked_add(v_len)
@@ -485,9 +533,10 @@ fn decode_mkkv_with_scope8(
             "MKKV scope_id 8 ('generic_global') is incompatible with strict Bolt geometry".into(),
         ));
     }
-    if blob.len() > MAX_MKKV_BLOB_BYTES {
+    let (max_blob_bytes, max_decoded_bytes) = resolve_mkkv_byte_caps()?;
+    if blob.len() > max_blob_bytes {
         return Err(MongrelError::Validation(format!(
-            "MKKV blob length {} exceeds limit {MAX_MKKV_BLOB_BYTES}",
+            "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
             blob.len()
         )));
     }
@@ -630,10 +679,10 @@ fn decode_mkkv_with_scope8(
         expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
             .ok_or_else(|| MongrelError::Validation("MKKV expanded FP32 overflow".into()))?;
-        if expanded_fp32_bytes > MAX_MKKV_BLOB_BYTES {
-            return Err(MongrelError::Validation(
-                "MKKV expanded FP32 size exceeds 256 MiB ceiling".into(),
-            ));
+        if expanded_fp32_bytes > max_decoded_bytes {
+            return Err(MongrelError::Validation(format!(
+                "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
+            )));
         }
         let take = |cursor: &mut usize, len: usize| -> Result<Vec<u8>, MongrelError> {
             let end = cursor
