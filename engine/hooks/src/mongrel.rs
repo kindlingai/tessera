@@ -147,19 +147,40 @@ fn resolve_mkkv_limit_env(
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+const HARD_MKKV_MAX_BLOB_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const HARD_MKKV_MAX_BLOB_BYTES: usize = usize::MAX;
+#[cfg(target_pointer_width = "64")]
+const HARD_MKKV_MAX_DECODED_BYTES: usize = 16 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const HARD_MKKV_MAX_DECODED_BYTES: usize = usize::MAX;
+
+fn format_mkkv_cap_hint(var_name: &str, required: usize, hard_max: usize) -> String {
+    if required > hard_max {
+        format!("exceeds hard maximum {hard_max} bytes")
+    } else {
+        format!("set {var_name} to at least {required} to override")
+    }
+}
+
 fn resolve_mkkv_byte_caps() -> Result<(usize, usize), MongrelError> {
     let default_blob = (1024usize * 1024 * 1024).max(MAX_MKKV_BLOB_BYTES);
     #[cfg(target_pointer_width = "64")]
-    let (default_decoded, hard_blob, hard_decoded) = (
-        4usize * 1024 * 1024 * 1024,
-        4usize * 1024 * 1024 * 1024,
-        16usize * 1024 * 1024 * 1024,
-    );
+    let default_decoded = 4usize * 1024 * 1024 * 1024;
     #[cfg(not(target_pointer_width = "64"))]
-    let (default_decoded, hard_blob, hard_decoded) = (usize::MAX, usize::MAX, usize::MAX);
+    let default_decoded = usize::MAX;
     Ok((
-        resolve_mkkv_limit_env("MONGRELKV_MAX_BLOB_BYTES", default_blob, hard_blob)?,
-        resolve_mkkv_limit_env("MONGRELKV_MAX_DECODED_BYTES", default_decoded, hard_decoded)?,
+        resolve_mkkv_limit_env(
+            "MONGRELKV_MAX_BLOB_BYTES",
+            default_blob,
+            HARD_MKKV_MAX_BLOB_BYTES,
+        )?,
+        resolve_mkkv_limit_env(
+            "MONGRELKV_MAX_DECODED_BYTES",
+            default_decoded,
+            HARD_MKKV_MAX_DECODED_BYTES,
+        )?,
     ))
 }
 
@@ -175,8 +196,13 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
                 return Err(MongrelError::Validation("MKKV header truncated".into()));
             }
             if blob.len() > max_blob_bytes {
+                let hint = format_mkkv_cap_hint(
+                    "MONGRELKV_MAX_BLOB_BYTES",
+                    blob.len(),
+                    HARD_MKKV_MAX_BLOB_BYTES,
+                );
                 return Err(MongrelError::Validation(format!(
-                    "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
+                    "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
                     blob.len()
                 )));
             }
@@ -378,11 +404,6 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
                     expanded_fp32_bytes.checked_add(layer_fp32).ok_or_else(|| {
                         MongrelError::Validation("MKKV expanded FP32 overflow".into())
                     })?;
-                if expanded_fp32_bytes > max_decoded_bytes {
-                    return Err(MongrelError::Validation(format!(
-                        "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
-                    )));
-                }
                 let skip = k_len
                     .checked_add(v_len)
                     .and_then(|v| v.checked_add(ks_len))
@@ -410,6 +431,16 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
                     blob.len() - pos
                 )));
             }
+            if expanded_fp32_bytes > max_decoded_bytes {
+                let hint = format_mkkv_cap_hint(
+                    "MONGRELKV_MAX_DECODED_BYTES",
+                    expanded_fp32_bytes,
+                    HARD_MKKV_MAX_DECODED_BYTES,
+                );
+                return Err(MongrelError::Validation(format!(
+                    "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
+                )));
+            }
             let first_hd = layers.first().map_or(0, |l| u32::from(l.head_dim));
             Ok(MongrelPageMeta {
                 format,
@@ -430,9 +461,10 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
         }
         PageFormat::Mhsp => {
             if blob.len() > MAX_HYBRID_PAGE_BYTES {
-                return Err(MongrelError::Validation(
-                    "MHSP exceeds 256 MiB limit".into(),
-                ));
+                return Err(MongrelError::Validation(format!(
+                    "MHSP length {} exceeds limit {MAX_HYBRID_PAGE_BYTES} bytes",
+                    blob.len()
+                )));
             }
             let env = mongrelkv::hybrid::HybridEnvelope::decode(
                 blob.get(..mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES)
@@ -476,9 +508,10 @@ pub fn inspect_page_metadata(blob: &[u8]) -> Result<MongrelPageMeta, MongrelErro
         }
         PageFormat::Chsp => {
             if blob.len() > MAX_HYBRID_PAGE_BYTES {
-                return Err(MongrelError::Validation(
-                    "CHSP exceeds 256 MiB limit".into(),
-                ));
+                return Err(MongrelError::Validation(format!(
+                    "CHSP length {} exceeds limit {MAX_HYBRID_PAGE_BYTES} bytes",
+                    blob.len()
+                )));
             }
             let env = mongrelkv::hybrid::HybridEnvelope::decode(
                 blob.get(..mongrelkv::hybrid::HYBRID_ENVELOPE_BYTES)
@@ -535,8 +568,13 @@ fn decode_mkkv_with_scope8(
     }
     let (max_blob_bytes, max_decoded_bytes) = resolve_mkkv_byte_caps()?;
     if blob.len() > max_blob_bytes {
+        let hint = format_mkkv_cap_hint(
+            "MONGRELKV_MAX_BLOB_BYTES",
+            blob.len(),
+            HARD_MKKV_MAX_BLOB_BYTES,
+        );
         return Err(MongrelError::Validation(format!(
-            "MKKV blob length {} exceeds limit {max_blob_bytes} (set MONGRELKV_MAX_BLOB_BYTES to override)",
+            "MKKV blob length {} exceeds limit {max_blob_bytes} ({hint})",
             blob.len()
         )));
     }
@@ -595,7 +633,7 @@ fn decode_mkkv_with_scope8(
     let mut pos = mongrelkv::MKKV_HEADER_BYTES;
     let mut prev_lid: Option<u16> = None;
     let mut expanded_fp32_bytes = 0usize;
-    let mut layers = Vec::with_capacity(n_layers);
+    let mut layer_specs = Vec::with_capacity(n_layers);
     for idx in 0..n_layers {
         let (layer_id, head_dim, lq, k_len, v_len, ks_len, vs_len) = if !is_mixed_v2 {
             let end = pos
@@ -679,12 +717,7 @@ fn decode_mkkv_with_scope8(
         expanded_fp32_bytes = expanded_fp32_bytes
             .checked_add(layer_fp32)
             .ok_or_else(|| MongrelError::Validation("MKKV expanded FP32 overflow".into()))?;
-        if expanded_fp32_bytes > max_decoded_bytes {
-            return Err(MongrelError::Validation(format!(
-                "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} (set MONGRELKV_MAX_DECODED_BYTES to override)"
-            )));
-        }
-        let take = |cursor: &mut usize, len: usize| -> Result<Vec<u8>, MongrelError> {
+        let take_slice = |cursor: &mut usize, len: usize| -> Result<&[u8], MongrelError> {
             let end = cursor
                 .checked_add(len)
                 .ok_or_else(|| MongrelError::Validation("MKKV slice overflow".into()))?;
@@ -692,26 +725,52 @@ fn decode_mkkv_with_scope8(
                 .get(*cursor..end)
                 .ok_or_else(|| MongrelError::Validation("MKKV truncated payload".into()))?;
             *cursor = end;
-            Ok(sl.to_vec())
+            Ok(sl)
         };
-        let layer = MkkvLayer {
+        let k_data = take_slice(&mut pos, k_len)?;
+        let v_data = take_slice(&mut pos, v_len)?;
+        let k_scales_f16 = take_slice(&mut pos, ks_len)?;
+        let v_scales_f16 = take_slice(&mut pos, vs_len)?;
+        layer_specs.push((
             layer_id,
             head_dim,
-            is_global: true,
-            quant: is_mixed_v2.then_some(lq),
-            k_data: take(&mut pos, k_len)?,
-            v_data: take(&mut pos, v_len)?,
-            k_scales_f16: take(&mut pos, ks_len)?,
-            v_scales_f16: take(&mut pos, vs_len)?,
-        };
-        validate_mkkv_layer_in_place(&layer, lq)?;
-        layers.push(layer);
+            lq,
+            k_data,
+            v_data,
+            k_scales_f16,
+            v_scales_f16,
+        ));
     }
     if pos != blob.len() {
         return Err(MongrelError::Validation(format!(
             "MKKV trailing bytes after payload: {}",
             blob.len() - pos
         )));
+    }
+    if expanded_fp32_bytes > max_decoded_bytes {
+        let hint = format_mkkv_cap_hint(
+            "MONGRELKV_MAX_DECODED_BYTES",
+            expanded_fp32_bytes,
+            HARD_MKKV_MAX_DECODED_BYTES,
+        );
+        return Err(MongrelError::Validation(format!(
+            "MKKV expanded FP32 size {expanded_fp32_bytes} exceeds limit {max_decoded_bytes} ({hint})"
+        )));
+    }
+    let mut layers = Vec::with_capacity(n_layers);
+    for (layer_id, head_dim, lq, k_data, v_data, k_scales_f16, v_scales_f16) in layer_specs {
+        let layer = MkkvLayer {
+            layer_id,
+            head_dim,
+            is_global: true,
+            quant: is_mixed_v2.then_some(lq),
+            k_data: k_data.to_vec(),
+            v_data: v_data.to_vec(),
+            k_scales_f16: k_scales_f16.to_vec(),
+            v_scales_f16: v_scales_f16.to_vec(),
+        };
+        validate_mkkv_layer_in_place(&layer, lq)?;
+        layers.push(layer);
     }
     Ok((
         MkkvPage {
