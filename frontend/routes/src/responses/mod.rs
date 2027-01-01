@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, mpsc};
 pub use store::{MemoryStore, ResponseStore, StoreError, StoredResponse};
-use stream::Meta;
+use stream::{Meta, Namespaces};
 use tessera_chat::{FunctionCall, Message, MessagePart, RenderOptions, ResponseParser, ToolCall};
 use tessera_engine::{Ask, Cancel};
 use tessera_tasks::api::{Format, Params, Refused, Step, ToolChoice, ToolSpec};
@@ -239,8 +239,25 @@ fn norm_message(mut obj: Map<String, Value>) -> Result<Value, Refusal> {
     Ok(Value::Object(obj))
 }
 
+/// Copies the stored item that an `item_reference` names.
+fn stored_item(store: &dyn ResponseStore, id: Option<&Value>) -> Result<Value, Refusal> {
+    let id = id
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("item_reference missing `id`", "input"))?;
+    let found = store
+        .item(id)
+        .map_err(|e| refuse(500, format!("store error: {e}"), None))?;
+    found.ok_or_else(|| {
+        refuse(
+            404,
+            format!("Item with id `{id}` not found."),
+            Some("input"),
+        )
+    })
+}
+
 /// Normalizes one input item into canonical OpenAI JSON.
-fn norm_item(item: Value) -> Result<Value, Refusal> {
+fn norm_item(item: Value, store: &dyn ResponseStore) -> Result<Value, Refusal> {
     let Value::Object(mut obj) = item else {
         return Err(bad("input item must be an object", "input"));
     };
@@ -249,6 +266,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| obj.contains_key("role").then(|| "message".into()))
+        .or_else(|| obj.contains_key("id").then(|| "item_reference".into()))
         .ok_or_else(|| bad("input item missing `type`", "input"))?;
     match kind.as_str() {
         "message" => norm_message(obj),
@@ -290,6 +308,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
                 .or_insert_with(|| json!(next_id("rs")));
             Ok(Value::Object(obj))
         }
+        "item_reference" => stored_item(store, obj.get("id")),
         other => Err(bad(
             format!("unsupported input item type `{other}`"),
             "input",
@@ -298,7 +317,7 @@ fn norm_item(item: Value) -> Result<Value, Refusal> {
 }
 
 /// Normalizes request `input` into canonical item objects.
-fn normalize_input(input: Input) -> Result<Vec<Value>, Refusal> {
+fn normalize_input(input: Input, store: &dyn ResponseStore) -> Result<Vec<Value>, Refusal> {
     match input {
         Input::Text(s) => Ok(vec![json!({
             "id": next_id("msg"),
@@ -309,7 +328,7 @@ fn normalize_input(input: Input) -> Result<Vec<Value>, Refusal> {
         Input::Items(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(norm_item(item)?);
+                out.push(norm_item(item, store)?);
             }
             Ok(out)
         }
@@ -495,6 +514,7 @@ struct ParsedTools {
     echoed: Vec<Value>,
     names: Vec<String>,
     specs: Vec<ToolSpec>,
+    namespaces: Namespaces,
 }
 
 /// Hosted built-in Responses tools skipped by local servers.
@@ -526,12 +546,23 @@ fn collect_tool_bags(prefix: &str, tools: &[ToolDef], nested: &mut Vec<String>) 
     }
 }
 
-/// Appends one validated `"function"` tool into `out`.
-fn push_function_tool(tool: ToolDef, out: &mut ParsedTools) -> Result<(), Refusal> {
+/// Appends one validated `"function"` tool, in `namespace` if given.
+fn push_function_tool(
+    tool: ToolDef,
+    namespace: Option<&str>,
+    out: &mut ParsedTools,
+) -> Result<(), Refusal> {
     let name = tool
         .name
         .filter(|n| !n.trim().is_empty())
         .ok_or_else(|| bad("tool function name is empty", "tools"))?;
+    let seen = out
+        .namespaces
+        .insert(name.clone(), namespace.map(str::to_string));
+    if seen.is_some_and(|s| s.as_deref() != namespace) {
+        // The model sees bare names, so shared names stay bare.
+        out.namespaces.insert(name.clone(), None);
+    }
     let mut func = Map::from_iter([("name".into(), Value::String(name.clone()))]);
     let mut wire_tool = Map::from_iter([
         ("type".into(), json!("function")),
@@ -565,13 +596,13 @@ fn parse_tools(given: Option<Vec<ToolDef>>) -> Result<ParsedTools, Refusal> {
     let mut out = ParsedTools::default();
     for tool in given.unwrap_or_default() {
         match tool.kind.as_str() {
-            "function" => push_function_tool(tool, &mut out)?,
+            "function" => push_function_tool(tool, None, &mut out)?,
             "namespace" => {
                 for child in tool.tools.unwrap_or_default() {
                     if child.kind != "function" {
                         return Err(bad("only \"function\" tools are supported", "tools"));
                     }
-                    push_function_tool(child, &mut out)?;
+                    push_function_tool(child, tool.name.as_deref(), &mut out)?;
                 }
             }
             kind if HOSTED_TOOLS.contains(&kind) => {}
@@ -666,6 +697,7 @@ struct Started {
     parallel_tools: bool,
     tool_choice: ToolChoice,
     allowed_tools: Vec<String>,
+    namespaces: Namespaces,
     forced_prefix: String,
     steps: mpsc::Receiver<Step>,
     store: Arc<dyn ResponseStore>,
@@ -715,7 +747,7 @@ fn start(
             input_items.extend(out.iter().cloned());
         }
     }
-    input_items.extend(normalize_input(req.input)?);
+    input_items.extend(normalize_input(req.input, &*store)?);
     if input_items.is_empty() {
         return Err(bad("`input` must not be empty", "input"));
     }
@@ -840,6 +872,7 @@ fn start(
         parallel_tools,
         tool_choice,
         allowed_tools: tools.names,
+        namespaces: tools.namespaces,
         forced_prefix,
         steps,
         store,

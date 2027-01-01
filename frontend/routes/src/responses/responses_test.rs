@@ -1,6 +1,6 @@
 use super::{MemoryStore, ResponseStore, StoreError, StoredResponse, to_messages};
 use crate::fixtures::{TemplateChat, chat_slot, glm53v, loaded_glm53, tags_parser};
-use crate::mocks::{MockGenerator, MockTokens, call, events, exchange, on_chat};
+use crate::mocks::{MockGenerator, MockTokens, call, events, exchange, on_chat, refused};
 use crate::{Slot, route_with};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
@@ -33,24 +33,24 @@ fn responses_crud_and_chain() {
     assert!(first["object"] == "response" && first["status"] == "completed");
     assert!(id.starts_with("resp_") && first["output"][0]["content"][0]["text"] == "hello");
     assert_eq!(first["metadata"]["k"], "v");
-    let (gs, got) = get(&format!("/v1/responses/{id}"));
-    assert_eq!((gs, got["id"].as_str()), (200, Some(id.as_str())));
+    assert_eq!(get(&format!("/v1/responses/{id}")), (200, first.clone()));
     let (cs, second) = post(json!({"model": "m", "previous_response_id": id, "input": "next"}));
     let id2 = second["id"].as_str().unwrap();
     assert!(cs == 200 && second["previous_response_id"] == id.as_str());
     let (is, items) = get(&format!("/v1/responses/{id2}/input_items"));
     assert!(is == 200 && items["object"] == "list" && items["has_more"] == false);
     assert_eq!(items["data"].as_array().unwrap().len(), 3);
-    let (_, temp) = post(json!({"model": "m", "input": "ephemeral", "store": false}));
-    let temp_id = temp["id"].as_str().unwrap();
-    assert_eq!(get(&format!("/v1/responses/{temp_id}")).0, 404);
-    let del_path = format!("/v1/responses/{id}");
+    let del_path = format!("/v1/responses/{id2}");
     let (ds, del) = send_json((&slot, &store), "DELETE", &del_path, None);
     assert!(ds == 200 && del["deleted"] == true && del["object"] == "response.deleted");
     assert_eq!(get(&del_path).0, 404);
+    let refs = json!([{"type": "item_reference", "id": items["data"][0]["id"]}, {"id": first["output"][0]["id"]}, {"role": "user", "content": "next"}]);
+    let (ts, temp) = post(json!({"model": "m", "input": refs, "store": false}));
+    assert!(ts == 200 && temp["usage"] == second["usage"], "{temp}");
+    assert!(get(&format!("/v1/responses/{}", temp["id"].as_str().unwrap())).0 == 404);
     let missing = json!({"model": "m", "previous_response_id": "missing", "input": "a"});
     for (bad_body, want) in [
-        (json!({"model": "x", "input": "a"}), 404),
+        (json!({"model": "m", "input": [{"id": "msg_0"}]}), 404),
         (missing, 400),
         (json!({"model": "m", "input": "a", "background": true}), 400),
     ] {
@@ -77,7 +77,7 @@ fn responses_tools_and_stream() {
     let mock = Arc::new(MockGenerator::saying(&pieces));
     let slot = chat_slot(mock, Some(tags_parser(true)));
     let store: Arc<dyn ResponseStore> = Arc::new(MemoryStore::default());
-    let body = json!({
+    let mut body = json!({
         "model": "m", "input": "go", "client_metadata": {"client": "codex"},
         "tools": [
             {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "save", "parameters": {"type": "object"}}]},
@@ -88,11 +88,10 @@ fn responses_tools_and_stream() {
     let (status, whole) = send_json((&slot, &store), "POST", "/v1/responses", Some(body.clone()));
     let (o0, o1) = (&whole["output"][0], &whole["output"][1]);
     assert!(status == 200 && o0["type"] == "reasoning" && o1["type"] == "function_call");
-    assert_eq!(o1["name"], "save");
-    let mut streamed = body;
-    streamed["stream"] = Value::Bool(true);
-    let (ss, sse) = send((&slot, &store), "POST", "/v1/responses", Some(streamed));
-    assert_eq!(ss, 200);
+    assert!(o1["name"] == "save" && o1["namespace"] == "ns");
+    body["stream"] = Value::Bool(true);
+    let (ss, sse) = send((&slot, &store), "POST", "/v1/responses", Some(body.clone()));
+    assert_eq!((ss, sse.matches(r#""namespace":"ns""#).count()), (200, 3));
     let (mut args, mut completed_id) = (String::new(), String::new());
     for (seq, v) in events(&sse).into_iter().enumerate() {
         assert_eq!(v["sequence_number"].as_u64(), Some(seq as u64));
@@ -107,13 +106,14 @@ fn responses_tools_and_stream() {
         }
     }
     assert!(sse.contains("event: response.reasoning_text.delta\n"));
-    let parsed: Value = serde_json::from_str(&args).unwrap();
-    assert_eq!(parsed, json!({"body": "alpha beta"}));
+    assert!(serde_json::from_str::<Value>(&args).unwrap() == json!({"body": "alpha beta"}));
     let get_path = format!("/v1/responses/{completed_id}");
     assert_eq!(send_json((&slot, &store), "GET", &get_path, None).0, 200);
-    let bad = Some(json!({"model": "m", "input": "hi", "tools": [{"type": "bogus"}]}));
-    let (status, _) = send_json((&slot, &store), "POST", "/v1/responses", bad);
-    assert_eq!(status, 400);
+    body["tools"][1] = json!({"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "save"}]});
+    let (ss, sse) = send((&slot, &store), "POST", "/v1/responses", Some(body.clone()));
+    assert!(ss == 200 && sse.contains(r#""type":"function_call""#) && !sse.contains("namespace"));
+    body["tools"] = json!([{"type": "bogus"}]);
+    refused(&slot, "/v1/responses", body, "tools");
 }
 struct FailingStore;
 impl ResponseStore for FailingStore {
