@@ -3,7 +3,7 @@
 use crate::{ATTEND_INCLUDES, BEAT_BYTES, PRODUCT_KEYS};
 use std::iter::successors;
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag};
-use tessera_graph::Op;
+use tessera_graph::{Op, SparseIndex};
 use tessera_lower::form::{Load as Stored, U32_FORM, kv_read, plain};
 use tessera_lower::{Draft, Read, T, Term, Tree, plan_target};
 
@@ -210,6 +210,20 @@ fn live_cand_len(tree: &Tree, c: T, cand_stride: usize, cand_off: usize) -> usiz
     raw.min(live.max(1))
 }
 
+/// Whether the candidate list of `at` has all visible blocks.
+fn lists_all_blocks(tree: &Tree, at: T, cfg: &SparseIndex, max_blks: usize) -> bool {
+    let args = &tree.node(at).args;
+    let source = tree.node(args[3]);
+    let Term::Op(Op::SparseIndex(src)) = &source.term else {
+        return false;
+    };
+    let same = (src.ratio, src.block_size, src.ragged) == (cfg.ratio, cfg.block_size, cfg.ragged);
+    same && !src.has_cand
+        && src.topk == cfg.cand_off
+        && src.cand_topk as usize >= max_blks
+        && (source.args[2], &source.args[3..]) == (args[2], &args[4..])
+}
+
 fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let node = tree.node(at);
     let Term::Op(Op::SparseIndex(cfg)) = &node.term else {
@@ -268,7 +282,9 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let q_form = plain(tree.node(q).form);
     let w_form = plain(tree.node(w).form);
     let (fq, fw, fk) = (fp32_flag(q_form)?, fp32_flag(w_form)?, fp32_flag(k_form)?);
-    let (cand, cand_stride, cand_off, cand_len) = if cfg.has_cand {
+    let max_comp = ctx / ratio;
+    let has_cand = cfg.has_cand && !lists_all_blocks(tree, at, cfg, max_comp.div_ceil(bs));
+    let (cand, cand_stride, cand_off, cand_len) = if has_cand {
         let c = *node.args.get(3)?;
         if tree.node(c).form.name() != "u32" {
             return None;
@@ -303,12 +319,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let hw_cores = if active > 1 { 4 } else { 1 };
     let min_core = total_rows / active;
     let max_core = total_rows.div_ceil(active);
-    let max_comp = ctx / ratio;
-    let max_cols = if cfg.has_cand {
-        cand_len * bs
-    } else {
-        max_comp
-    };
+    let max_cols = if has_cand { cand_len * bs } else { max_comp };
     let max_prods = max_cols.div_ceil(PRODUCT_KEYS).min(tune.products()).max(1);
     let out_w = cfg.out_len() as usize;
     let k_elem = if fk == 1 { 4 } else { 2 };
@@ -320,7 +331,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             .checked_mul(if fq == 1 { 4 } else { 2 })?,
         w_row: ih.checked_mul(if fw == 1 { 4 } else { 2 })?,
         out_row: out_w.checked_mul(4)?,
-        cand_row: if cfg.has_cand {
+        cand_row: if has_cand {
             cand_stride.checked_mul(4)?
         } else {
             0
@@ -340,7 +351,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         ("topk", topk),
         ("cand_topk", ctopk),
         ("bs", bs),
-        ("has_cand", usize::from(cfg.has_cand)),
+        ("has_cand", usize::from(has_cand)),
         ("cand_stride", cand_stride),
         ("cand_off", cand_off),
         ("cand_len", cand_len),
@@ -369,11 +380,16 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         reads.extend([Read::Node(s), Read::Node(p)]);
         read_forms.extend([U32_FORM, U32_FORM]);
     }
-    let skip_tail = usize::from(dep.is_some());
+    let bound = reads.len();
     if let Some(d) = dep {
         reads.push(d);
         read_forms.push(tree.node(k).form);
     }
+    if cfg.has_cand && !has_cand {
+        reads.push(Read::Node(node.args[3]));
+        read_forms.push(U32_FORM);
+    }
+    let skip_tail = reads.len() - bound;
     let out_len = total_rows * out_w;
     let kernel = KeptKernel {
         base: AxKernel {
