@@ -8,7 +8,8 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SYNC_RC: AtomicI32 = AtomicI32::new(0);
 static NOUT: AtomicU64 = AtomicU64::new(1);
 static DESC_MODE: AtomicU64 = AtomicU64::new(0);
-static NEXT: AtomicU64 = AtomicU64::new(0x1000);
+static DEVADDR_CALLS: AtomicU64 = AtomicU64::new(0);
+static NEXT: AtomicU64 = AtomicU64::new(0x1000_0000);
 
 macro_rules! cfn {
     ($(fn $n:ident($($a:ident: $t:ty),*) -> $r:ty $b:block)*) => {
@@ -38,13 +39,13 @@ cfn! {
     fn one(_p: Ptr) -> u32 { 1 }
     fn nout(_p: Ptr) -> u32 { NOUT.load(Ordering::Relaxed) as u32 }
     fn devaddr(p: CPtr, n: u64, d: *mut crate::axcl::AxclDevMemDesc) -> c_int {
-        unsafe {
-            match DESC_MODE.load(Ordering::Relaxed) {
-                1 => { (*d).device_va = (p as u64) - 64; (*d).device_pa = 0x8000; (*d).size = 256; }
-                2 => { (*d).device_pa = p as u64; (*d).size = n.saturating_sub(1); }
-                _ => { (*d).device_pa = p as u64; (*d).size = n; }
-            }
-        }
+        DEVADDR_CALLS.fetch_add(1, Ordering::Relaxed);
+        let (pa, sz) = match DESC_MODE.load(Ordering::Relaxed) {
+            1 => (if n == 256 { 0x8000 } else { 0 }, n),
+            2 => (p as u64, n.saturating_sub(1)),
+            _ => (p as u64, n),
+        };
+        unsafe { (*d).device_va = 0xffff_8000_0000_0000; (*d).device_pa = pa; (*d).size = sz; }
         0
     }
     fn size(_p: Ptr, _g: u32, _i: u32) -> u64 { 64 }
@@ -126,13 +127,15 @@ fn other_card_and_shot() {
     let e = AxclDriver::open(1).unwrap();
     let (ea, eb) = (e.alloc(64, false).unwrap(), e.alloc(64, false).unwrap());
     assert!(e.enqueue(&m, &[ea], &[eb]).is_err());
-    let big = d.alloc(256, false).unwrap();
+    let (big, short) = (d.alloc(256, false).unwrap(), d.alloc(256, false).unwrap());
     DESC_MODE.store(1, Ordering::Relaxed);
+    DEVADDR_CALLS.store(0, Ordering::Relaxed);
     assert_eq!(d.phys_addr(big + 64, 64), Ok(0x8040));
+    assert_eq!(d.phys_addr(big, 64), Ok(0x8000));
+    assert!(DEVADDR_CALLS.load(Ordering::Relaxed) == 1 && d.phys_addr(big + 192, 65).is_err());
     DESC_MODE.store(2, Ordering::Relaxed);
-    assert!(d.phys_addr(big, 64).is_err());
+    assert!(d.phys_addr(short, 64).is_err());
     DESC_MODE.store(0, Ordering::Relaxed);
-    d.free(big);
     drop((d, m, e));
 
     let drv = crate::driver::Driver::open(0).unwrap();
@@ -140,10 +143,7 @@ fn other_card_and_shot() {
     let src = "kernel add\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
         segment {\n a = load x[core, :]\n y[core, :] = store teng.add(a, a)\n}\n";
     let k = drv.compile(src).unwrap();
-    let (a, b) = (
-        drv.alloc_cmm(512, false).unwrap(),
-        drv.alloc_cmm(512, false).unwrap(),
-    );
+    let [a, b] = [512; 2].map(|n| drv.alloc_cmm(n, false).unwrap());
     NOUT.store(3, Ordering::Relaxed);
     let steps = vec![(k.clone(), vec![a], vec![b]), (k.clone(), vec![b], vec![a])];
     let g = drv.graph(steps).unwrap();

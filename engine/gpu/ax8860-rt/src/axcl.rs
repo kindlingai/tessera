@@ -237,19 +237,20 @@ fn axcl_api() -> Result<&'static AxclApi, String> {
         .map_err(Clone::clone)
 }
 
-/// Tracked allocation span `(bytes, id)` for ABA-safe UAF checks.
+/// Tracked allocation span and cached base physical address.
 #[derive(Clone, Copy)]
 struct AllocEntry {
     size: usize,
     id: u64,
+    pa: Option<u64>,
 }
 
 fn find_span(
     allocs: &HashMap<u64, AllocEntry>,
     ptr: u64,
     size: usize,
-) -> Result<(usize, u64), String> {
-    for (&base, entry) in allocs {
+) -> Result<(u64, AllocEntry), String> {
+    for (&base, &entry) in allocs {
         let off = match ptr.checked_sub(base).and_then(|o| usize::try_from(o).ok()) {
             Some(o) if o < entry.size => o,
             _ => continue,
@@ -258,7 +259,7 @@ fn find_span(
             .checked_add(size)
             .ok_or_else(|| "AXCL span overflow".to_string())?;
         need(end <= entry.size, "AXCL span out of bounds")?;
-        return Ok((entry.size - off, entry.id));
+        return Ok((base, entry));
     }
     Err(format!("unknown AXCL buffer {ptr:#x}+{size}"))
 }
@@ -542,7 +543,7 @@ impl AxclDriver {
         need(!ptr.is_null(), "axclrtMalloc returned null")?;
         let addr = ptr as u64;
         let id = self.next_alloc.fetch_add(1, Ordering::Relaxed);
-        lock(&self.allocs).insert(addr, AllocEntry { size, id });
+        lock(&self.allocs).insert(addr, AllocEntry { size, id, pa: None });
         Ok(addr)
     }
 
@@ -566,8 +567,8 @@ impl AxclDriver {
     }
 
     pub(crate) fn check_span_id(&self, ptr: u64, size: usize, id: u64) -> Result<(), String> {
-        let (_, cur) = find_span(&lock(&self.allocs), ptr, size)?;
-        need(cur == id, "graph buffer was freed")
+        let (_, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        need(entry.id == id, "graph buffer was freed")
     }
 
     pub fn cache_op(&self, ptr: u64, sz: usize, flush: bool) -> Result<(), String> {
@@ -596,48 +597,55 @@ impl AxclDriver {
     }
 
     pub fn resolve_span(&self, ptr: u64, size: usize) -> Result<(u64, usize), String> {
-        let (avail, _) = find_span(&lock(&self.allocs), ptr, size)?;
-        Ok((ptr, avail))
+        let (base, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        Ok((ptr, entry.size - (ptr - base) as usize))
     }
 
     pub fn has_phys_addr(&self) -> bool {
         self.ctx.api.mem_get_dev_addr.is_some()
     }
 
-    pub fn phys_addr(&self, ptr: u64, size: usize) -> Result<u64, String> {
+    fn phys_addr_with_id(&self, ptr: u64, size: usize) -> Result<(u64, u64), String> {
         self.fault.check()?;
         let f = self
             .ctx
             .api
             .mem_get_dev_addr
             .ok_or_else(|| "axclrtMemGetDevAddr unavailable".to_string())?;
-        self.bind()?;
-        self.resolve_span(ptr, size)?;
-        let mut desc = AxclDevMemDesc::default();
-        let req = size.max(1) as u64;
-        self.ctx.api.check(
-            unsafe { f(ptr as CPtr, req, &mut desc) },
-            "axclrtMemGetDevAddr",
-        )?;
-        need(desc.device_pa != 0, "axclrtMemGetDevAddr returned zero pa")?;
-        need(
-            desc.size >= req,
-            "axclrtMemGetDevAddr span shorter than requested",
-        )?;
-        if desc.device_va != 0 && ptr != desc.device_va {
-            let off = ptr
-                .checked_sub(desc.device_va)
-                .ok_or_else(|| "axclrtMemGetDevAddr va past pointer".to_string())?;
-            need(
-                off.checked_add(req).is_some_and(|end| end <= desc.size),
-                "axclrtMemGetDevAddr interior span out of bounds",
-            )?;
-            return desc
-                .device_pa
-                .checked_add(off)
-                .ok_or_else(|| "axclrtMemGetDevAddr pa overflow".to_string());
-        }
-        Ok(desc.device_pa)
+        let (base, entry) = find_span(&lock(&self.allocs), ptr, size)?;
+        let off = ptr - base;
+        let base_pa = match entry.pa {
+            Some(pa) => pa,
+            None => {
+                self.bind()?;
+                let mut desc = AxclDevMemDesc::default();
+                let full = entry.size as u64;
+                self.ctx.api.check(
+                    unsafe { f(base as CPtr, full, &mut desc) },
+                    "axclrtMemGetDevAddr",
+                )?;
+                need(desc.device_pa != 0, "axclrtMemGetDevAddr returned zero pa")?;
+                need(
+                    desc.size >= full,
+                    "axclrtMemGetDevAddr span shorter than allocation",
+                )?;
+                let mut allocs = lock(&self.allocs);
+                let cur = allocs
+                    .get_mut(&base)
+                    .filter(|e| e.id == entry.id)
+                    .ok_or_else(|| "AXCL buffer was freed".to_string())?;
+                cur.pa = Some(desc.device_pa);
+                desc.device_pa
+            }
+        };
+        let pa = base_pa
+            .checked_add(off)
+            .ok_or_else(|| "axclrtMemGetDevAddr pa overflow".to_string())?;
+        Ok((pa, entry.id))
+    }
+
+    pub fn phys_addr(&self, ptr: u64, size: usize) -> Result<u64, String> {
+        self.phys_addr_with_id(ptr, size).map(|(pa, _)| pa)
     }
 
     pub fn resolve_tensors_tracked(
@@ -658,8 +666,7 @@ impl AxclDriver {
             .chain(outs.iter().zip(&model.outputs))
         {
             let sz = usize::try_from(spec.bytes).map_err(|_| "io size overflow".to_string())?;
-            let (_, id) = find_span(&lock(&self.allocs), ptr, sz)?;
-            let pa = self.phys_addr(ptr, sz)?;
+            let (pa, id) = self.phys_addr_with_id(ptr, sz)?;
             need(pa.is_multiple_of(32), "unaligned AXCL tensor pa")?;
             out.push(pa);
             tracked.push((ptr, sz, id));
