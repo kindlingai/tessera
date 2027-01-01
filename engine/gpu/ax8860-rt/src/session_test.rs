@@ -135,7 +135,7 @@ fn chains_run() {
     let commands = source.commands(&defines).unwrap();
     assert!(Session::new(sim.clone(), commands.clone(), 4, mk_stay(59_999, 50, 1_000)).is_err());
     let session = |s| Session::new(sim.clone(), commands.clone(), 4, s).unwrap();
-    let (late, session) = (session(mk_stay(20_000, 400, 30)), session(stay));
+    let (late, session) = (session(mk_stay(20_000, 400, 1_000)), session(stay));
     let zero_run = mk_stay(20_000, 50, 0);
     let [a, b, c, d] = [(); 4].map(|()| sim.memory.alloc(BYTES as u64, 32, false).unwrap().0);
     let two = vec![entry("first", a, b), entry("second", b, c)];

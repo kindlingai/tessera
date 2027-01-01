@@ -38,16 +38,7 @@ cfn! {
     fn getio(_m: u64, p: *mut Ptr) -> c_int { unsafe { *p = NEXT.fetch_add(0x1000, Ordering::Relaxed) as Ptr }; 0 }
     fn one(_p: Ptr) -> u32 { 1 }
     fn nout(_p: Ptr) -> u32 { NOUT.load(Ordering::Relaxed) as u32 }
-    fn devaddr(p: CPtr, n: u64, d: *mut crate::axcl::AxclDevMemDesc) -> c_int {
-        DEVADDR_CALLS.fetch_add(1, Ordering::Relaxed);
-        let (pa, sz) = match DESC_MODE.load(Ordering::Relaxed) {
-            1 => (if n == 256 { 0x8000 } else { 0 }, n),
-            2 => (p as u64, n.saturating_sub(1)),
-            _ => (p as u64, n),
-        };
-        unsafe { (*d).device_va = 0xffff_8000_0000_0000; (*d).device_pa = pa; (*d).size = sz; }
-        0
-    }
+    fn devaddr(p: CPtr, n: u64, d: *mut crate::axcl::AxclDevMemDesc) -> c_int { DEVADDR_CALLS.fetch_add(1, Ordering::Relaxed); let (pa, sz) = match DESC_MODE.load(Ordering::Relaxed) { 1 => (if n == 256 { 0x8000 } else { 0 }, n), 2 => (p as u64, n.saturating_sub(1)), _ => (p as u64, n) }; unsafe { (*d).device_va = 0xffff_8000_0000_0000; (*d).device_pa = pa; (*d).size = sz; } 0 }
     fn size(_p: Ptr, _g: u32, _i: u32) -> u64 { 64 }
     fn name(_p: Ptr, _i: u32) -> *const c_char { c"x".as_ptr() }
     fn mkio(_p: Ptr, o: *mut Ptr) -> c_int { unsafe { *o = NEXT.fetch_add(0x1000, Ordering::Relaxed) as Ptr }; 0 }
