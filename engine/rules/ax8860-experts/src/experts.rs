@@ -1,7 +1,9 @@
 //! Picked products of bf16 or planar quantized experts.
 
 use crate::site::{Experts, Set};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, LACKS, is_bf16};
+use tessera_ax8860_axk::{
+    AxKernel, Axk, Const, IDS_AXK, INT_MATH_AXK, KeptKernel, KeptOut, LACKS, is_bf16,
+};
 use tessera_lower::form::F32_FORM;
 use tessera_lower::{Draft, T, Tree, plan_target};
 
@@ -159,7 +161,7 @@ fn visit(
     params: &[(&'static str, usize)],
     limits: &[(&'static str, Const)],
     (format, cores): (usize, usize),
-) -> Option<(&'static str, usize, usize)> {
+) -> Option<(&'static str, usize, usize, usize)> {
     // One row of bf16 is faster without the sort.
     if format == 0 && site.rows == 1 && site.first.from.is_none() {
         return None;
@@ -183,7 +185,9 @@ fn visit(
                     ("program", program),
                 ]);
                 if let Some(text) = VISITS.exact_with(tree, &params, &tables) {
-                    return Some((text, rows, part.scratch(site, share, cores)));
+                    // Each core visits its part of the experts.
+                    let visits = (rows * site.picks).min(site.count).div_ceil(cores);
+                    return Some((text, rows, visits, part.scratch(site, share, cores)));
                 }
             }
         }
@@ -280,13 +284,14 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
-    let (text, rows, scratch) = match visit(tree, &site, &params, &limits, (format, cores)) {
+    let (text, rows, passes, scratch) = match visit(tree, &site, &params, &limits, (format, cores))
+    {
         Some(built) => built,
         // The other kernel needs all matrices of a set.
         None if site.first.from.is_some() => return None,
         None => {
             let (text, rows) = each_pick(tree, &site, &params, &limits)?;
-            (text, rows, between)
+            (text, rows, 1, between)
         }
     };
 
@@ -294,7 +299,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if scratch > 0 {
         writes.push(F32_FORM);
     }
-    let kernel = AxKernel {
+    let base = AxKernel {
         name: "ax8860_experts",
         text,
         sizes: vec![
@@ -308,6 +313,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         work: picked * weights,
         reads: reads.iter().map(|&t| tree.node(t).form).collect(),
         writes,
+    };
+    let kernel = KeptKernel {
+        base,
+        kept_out: KeptOut::None,
+        skip_tail: 0,
+        passes,
+        commit_text: None,
     };
     let draft = Draft::new(kernel, reads, tree.elements(at)).scratch(scratch);
     Some(vec![draft])
