@@ -53,6 +53,17 @@ fn routed_nvfp4p_match() {
 }
 
 #[test]
+fn clamped_gate_match() {
+    let rules = ["ax8860_matmul", "ax8860_experts", "ax8860_matmul"];
+    let g = limited_moe_layer(&[Dim::bounded(Rows, 64)], [9, 2, 576, 512], Some(16.0));
+    for (form, scale) in [("mxfp4p", 1.0), ("nvfp4p", 0.3318336)] {
+        for knobs in ["ax8860_experts:buffers=1", "ax8860_experts:buffers=2"] {
+            check(&g, form, &rules, false, scale, knobs, &[1, 5, 33]);
+        }
+    }
+}
+
+#[test]
 fn single_products_match() {
     for kind in [PickKind::Plain, PickKind::Mix, PickKind::Gated] {
         let mut g = picked_rows(&PickedRows {

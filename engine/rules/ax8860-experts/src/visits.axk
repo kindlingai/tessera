@@ -14,6 +14,8 @@ param outputs = 1024
 # Outputs of the first product. 0 if there is one product.
 param inner = 0
 param gated = 0 in [0, 1]
+# 1: both branches of the gate have limits.
+param clamped = 0 in [0, 1]
 param mixed = 0 in [0, 1]
 # Each pick has its own row of x.
 param own_inputs = 0 in [0, 1]
@@ -337,9 +339,20 @@ def first_stage(y, x, facts, size, weights, scales, long, turns, params, raw, on
         buffer bent[parts] bf16[share, 128]
         whole_product(g, x, first, facts[0, ..1], facts[0, 1..2], first_rows, first_at, size, inputs, 0, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_first)
         whole_product(u, x, up, facts[0, 2..3], facts[0, 3..4], up_rows, up_at, size, inputs, parts, weights, scales, long, turns, params, raw, one, one32, one16, zero, to_bf16, ts_up)
+        if clamped == 1 {
+            top = load gate_top
+            low = load up_low
+            high = load up_high
+            for b in 0..parts {
+                let n = min(128, size - 128 * b)
+                limit_gate(bent[b][:, ..n], u[b][:, ..n], table, g[b][:, ..n], top, low, high, b % units)
+            }
+        }
         for b in 0..parts {
             let n = min(128, size - 128 * b)
-            bent[b][:, ..n] = teng.silu(table, g[b][:, ..n]) on teng[b % units]
+            if clamped == 0 {
+                bent[b][:, ..n] = teng.silu(table, g[b][:, ..n]) on teng[b % units]
+            }
             y[:, 128 * b..+n] = teng.mul(bent[b][:, ..n], u[b][:, ..n]) on teng[b % units]
         }
     } else {

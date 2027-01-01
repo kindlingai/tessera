@@ -758,7 +758,16 @@ struct ExpertLayer {
 }
 
 /// Gated picked experts between two dense products.
-pub fn moe_layer(bounded: &[Dim], [experts, top_k, hidden, ffn]: [u64; 4]) -> Graph {
+pub fn moe_layer(bounded: &[Dim], sizes: [u64; 4]) -> Graph {
+    limited_moe_layer(bounded, sizes, None)
+}
+
+/// As `moe_layer`, with both gate branches clamped to `limit`.
+pub fn limited_moe_layer(
+    bounded: &[Dim],
+    [experts, top_k, hidden, ffn]: [u64; 4],
+    limit: Option<f32>,
+) -> Graph {
     let fixed = [
         (Experts, experts),
         (TopK, top_k),
@@ -779,8 +788,10 @@ pub fn moe_layer(bounded: &[Dim], [experts, top_k, hidden, ffn]: [u64; 4]) -> Gr
     let [x, ids, gates] = m.entry(EntryKind::Forward, ports);
     let x = x.matmul(&w.before);
     let on = |set: &Linears| x.matmul_rows(&m.pick(set, &ids));
-    let gate = on(&w.pair.rows(0u64, Ffn)).act(Act::Silu);
-    let inner = gate.mul(&on(&w.pair.rows(Ffn, Ffn)));
+    let gate = on(&w.pair.rows(0u64, Ffn));
+    let gate = limit.map_or(gate.clone(), |l| gate.min(l)).act(Act::Silu);
+    let up = on(&w.pair.rows(Ffn, Ffn));
+    let inner = gate.mul(&limit.map_or(up.clone(), |l| up.min(l).max(-l)));
     let picked = inner.matmul_rows(&m.pick(&w.down, &ids));
     let out = picked.mix(bounded.len() as u32, &gates).matmul(&w.after);
     m.finish([(Role::Logits, &out)])

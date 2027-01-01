@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use tessera_gpukit::{backend::Backend, platform::Asked, platform::Platform};
 use tessera_graph::{DimName, Graph};
 use tessera_interp::{Store, Tensor, run_kept};
-use tessera_lower::form::Load as Stored;
+use tessera_lower::form::{BF16_FORM, Load as Stored};
 use tessera_lower::{Arg, Device, Extent, Limits, PEEK, Pins, Plan, Slot, Source, Step, lower};
 use tessera_testkit::{Noise, fill_port, weights};
 
@@ -415,6 +415,14 @@ fn rms_error(got: &[Vec<u8>], plan: &Plan, want: &[Tensor]) -> f64 {
         most = most.max((error / signal).sqrt());
     }
     most
+}
+
+/// Each step of `g` must have an NPU rule.
+pub fn assert_covered(g: &Graph, sizes: &[(DimName, u64)]) {
+    let dev = device(Pins::all(BF16_FORM).activations(BF16_FORM));
+    for step in lower(g, 0, sizes, &dev).unwrap().steps {
+        assert!(step.rule.starts_with("ax8860_"), "{}", step.rule);
+    }
 }
 
 /// Pins for bf16 weights and bf16 rows between steps.

@@ -157,6 +157,7 @@ fn visit(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
+    limits: &[(&'static str, Const)],
     (format, cores): (usize, usize),
 ) -> Option<(&'static str, usize, usize)> {
     // One row of bf16 is faster without the sort.
@@ -170,7 +171,8 @@ fn visit(
         let wanted = tune.share() * (rows * site.picks).div_ceil(site.count);
         let share = wanted.next_multiple_of(LIST_STEP);
         let part = Visits::new(site, rows, share, cores);
-        let tables = part.tables(facts.clone())?;
+        let mut tables = part.tables(facts.clone())?;
+        tables.extend_from_slice(limits);
         for buffers in (1..=tune.buffers()).rev() {
             for program in [0, tune.program()] {
                 let mut params = params.to_vec();
@@ -195,6 +197,7 @@ fn each_pick(
     tree: &Tree,
     site: &Experts,
     params: &[(&'static str, usize)],
+    limits: &[(&'static str, Const)],
 ) -> Option<(&'static str, usize)> {
     let tune = ExpertsTune::at(&tree.knobs, plan_target(tree, site.rows));
     let halves = std::iter::successors(Some(tune.buffers()), |n| (*n > 1).then_some(n / 2));
@@ -205,11 +208,12 @@ fn each_pick(
         let mut one = params.clone();
         one.retain(|(name, _)| *name != "batch");
         one.push(("batch", 1));
-        let small = PICKS.largest(tree, &one, "rows", 1);
-        let built = small.and_then(|_| PICKS.largest(tree, &params, "rows", site.rows));
+        let small = PICKS.largest_with(tree, &one, limits, "rows", 1);
+        let built =
+            small.and_then(|_| PICKS.largest_with(tree, &params, limits, "rows", site.rows));
         built.or_else(|| {
             params.push(("program", tune.program()));
-            PICKS.largest(tree, &params, "rows", 1)
+            PICKS.largest_with(tree, &params, limits, "rows", 1)
         })
     })
 }
@@ -249,6 +253,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     if let Some(up) = site.up {
         params.extend([("gated", 1), ("up_rows", up.stride), ("up_at", up.offset)]);
     }
+    let mut limits = Vec::new();
+    if let Some(clamp) = site.clamp {
+        params.push(("clamped", 1));
+        limits.extend([
+            ("gate_top", Const::Value(clamp.gate_top)),
+            ("up_low", Const::Value(clamp.up[0])),
+            ("up_high", Const::Value(clamp.up[1])),
+        ]);
+    }
     if let Some(down) = site.down {
         params.extend([("inner", site.middle), ("down_rows", down.stride)]);
         params.push(("down_at", down.offset));
@@ -259,10 +272,10 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     }
     let weights: usize = sets.iter().map(|(_, k, n)| k * n).sum();
     let between = site.down.map_or(0, |_| (picked * site.middle).div_ceil(2));
-    let (text, rows, scratch) = match visit(tree, &site, &params, (format, cores)) {
+    let (text, rows, scratch) = match visit(tree, &site, &params, &limits, (format, cores)) {
         Some(built) => built,
         None => {
-            let (text, rows) = each_pick(tree, &site, &params)?;
+            let (text, rows) = each_pick(tree, &site, &params, &limits)?;
             (text, rows, between)
         }
     };
