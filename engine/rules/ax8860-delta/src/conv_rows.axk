@@ -86,13 +86,14 @@ def same(to, a, b, one, zero, u) {
     to[:] = teng.min(to, zero) on teng[u]
 }
 
-# to = the largest value of a row
-def top_of(to, row, one, u) {
+# to = the largest value of a row, never -0
+def top_of(to, row, one, zero, u) {
     buffer two fp32[2, all]
     for i in 0..2 {
         two[i..+1, :] = teng.mul(row, one) on teng[u]
     }
     to[:] = teng.row_max(two) on teng[u]
+    to[:] = teng.add(to, zero) on teng[u]
 }
 
 # to = flag ? yes : no
@@ -241,13 +242,14 @@ def add_next(next, from_x, rows, mask, from_lag, to_lag, c0, c_len, c_pad) {
     }
 }
 
-# to = 1 if a source is in use
-def any_of(to, flags, n, one, u) {
+# to = 1 if a source is in use, never -0
+def any_of(to, flags, n, one, zero, u) {
     buffer two fp32[2, n]
     for i in 0..2 {
         two[i..+1, :] = teng.mul(fp32[1, n] of flags, one) on teng[u]
     }
     to[:] = teng.row_max(two) on teng[u]
+    to[:] = teng.add(to, zero) on teng[u]
 }
 
 segment {
@@ -299,7 +301,7 @@ segment {
     buffer next_slot fp32[all, 1]
     next_slot[:] = teng.add(given, one) on teng[0]
     next_slot[:] = teng.mul(next_slot, valid) on teng[0]
-    top_of(top, fp32[1, all] of next_slot, one, 0)
+    top_of(top, fp32[1, all] of next_slot, one, zero, 0)
     top[:] = teng.add(top, low) on teng[0]
     top[:] = teng.max(top, zero) on teng[0]
     choose(slot_of, valid, given, top[..1, :], all, 1, one, 0)
@@ -331,7 +333,7 @@ segment {
     first[:] = teng.sub(zero, before) on teng[1]
     other[:] = teng.max(other, first) on teng[1]
     other[:] = teng.min(other, in_batch) on teng[1]
-    top_of(general, fp32[1, all] of other, one, 1)
+    top_of(general, fp32[1, all] of other, one, zero, 1)
     direct[:] = teng.sub(one, general) on teng[1]
     steps_f = load hist_f
     buffer lines fp32[hist, all]
@@ -455,7 +457,7 @@ when s32[1] of general[..1, :] {
         is_same[:] = teng.mul(is_same, equal) on teng[0]
         buffer again fp32[all, 1]
         again[:] = teng.mul(is_same, valid) on teng[0]
-        top_of(repeats, fp32[1, all] of again, one, 0)
+        top_of(repeats, fp32[1, all] of again, one, zero, 0)
         adv[:] = teng.sub(valid, again) on teng[0]
         starts[:] = teng.sub(one, pos) on teng[1]
         starts[:] = teng.max(starts, zero) on teng[1]
@@ -546,10 +548,10 @@ when s32[1] of general[..1, :] {
         buffer f_row fp32[all, 1]
         clear(f_row, zero, 1)
         f_row[..v_all, :] = teng.mul(fresh, one) on teng[1]
-        top_of(any_fresh, fp32[1, all] of f_row, one, 1)
+        top_of(any_fresh, fp32[1, all] of f_row, one, zero, 1)
         f_slot[:] = teng.add(item_slot, one) on teng[1]
         f_row[..v_all, :] = teng.mul(f_slot, fresh) on teng[1]
-        top_of(f_top, fp32[1, all] of f_row, one, 1)
+        top_of(f_top, fp32[1, all] of f_row, one, zero, 1)
         f_top[:] = teng.add(f_top, low) on teng[1]
         f_top[:] = teng.max(f_top, zero) on teng[1]
         choose(f_slot, fresh, item_slot, f_top[..1, :], v_all, 1, one, 1)
@@ -560,14 +562,14 @@ when s32[1] of general[..1, :] {
             fp32[1, all] of rank, num[..hist, :], hist, v_all, one, zero, low, 2
         )
         let n_taps = (taps - 1) * all
-        any_of(taps_x, out_in_x[all..+n_taps, :], n_taps, one, 0)
-        any_of(taps_s, out_in_s[all..+n_taps, :], n_taps, one, 0)
-        any_of(last_x, new_in_x[..v_all, :], v_all, one, 1)
-        any_of(last_s, new_in_s[..v_all, :], v_all, one, 1)
+        any_of(taps_x, out_in_x[all..+n_taps, :], n_taps, one, zero, 0)
+        any_of(taps_s, out_in_s[all..+n_taps, :], n_taps, one, zero, 0)
+        any_of(last_x, new_in_x[..v_all, :], v_all, one, zero, 1)
+        any_of(last_s, new_in_s[..v_all, :], v_all, one, zero, 1)
         if hist > 1 {
             let n_old = (hist - 1) * v_all
-            any_of(old_x, new_in_x[v_all..+n_old, :], n_old, one, 1)
-            any_of(old_s, new_in_s[v_all..+n_old, :], n_old, one, 1)
+            any_of(old_x, new_in_x[v_all..+n_old, :], n_old, one, zero, 1)
+            any_of(old_s, new_in_s[v_all..+n_old, :], n_old, one, zero, 1)
         }
         stride = load hist_f
         buffer back fp32[hist, 1]
