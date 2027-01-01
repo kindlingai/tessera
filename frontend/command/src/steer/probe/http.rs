@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use tessera_chat::Message;
 use tessera_tasks::Error;
 
-use super::State;
+use super::super::math::Stream;
+use super::{State, apply_steer_weights, send_steer};
 
 #[derive(Deserialize)]
 pub(super) struct TokReq {
@@ -109,6 +110,14 @@ pub(super) struct AlgebraReq {
 }
 
 #[derive(Deserialize)]
+pub(super) struct SpanMeanReq {
+    pub(super) run_id: u64,
+    pub(super) span: [usize; 2],
+    #[serde(default = "default_stream")]
+    pub(super) stream: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ExportReq {
     pub(super) fit_id: u64,
     pub(super) profile_name: String,
@@ -146,6 +155,125 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
     }
     let mut body = vec![0u8; content_len.min(16 << 20)];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    if matches!(
+        (method, path),
+        ("POST", "/span_mean" | "/v1/steerprobe/span_mean")
+    ) {
+        let out = serde_json::from_slice::<SpanMeanReq>(&body)
+            .map_err(Error::from)
+            .and_then(|r| {
+                let run = state
+                    .runs
+                    .iter()
+                    .find(|x| x.id == r.run_id)
+                    .ok_or_else(|| format!("run_id {} not found", r.run_id))?;
+                let stream = Stream::parse(&r.stream);
+                let lo = r.span[0].min(run.tokens.len());
+                let hi = r.span[1].min(run.tokens.len()).max(lo);
+                if lo == hi {
+                    return Err("empty token span".into());
+                }
+                let n = (hi - lo) as f64;
+                let h = run.hidden;
+                let mut bytes = Vec::with_capacity(run.layers * h * 4);
+                for l in 0..run.layers {
+                    let mut sum = vec![0.0f64; h];
+                    for t in lo..hi {
+                        let v = run.vec(t, l, stream);
+                        for (s_i, &v_i) in sum.iter_mut().zip(&v) {
+                            *s_i += v_i as f64;
+                        }
+                    }
+                    for s_i in sum {
+                        bytes.extend_from_slice(&((s_i / n) as f32).to_le_bytes());
+                    }
+                }
+                Ok((run.layers, h, hi - lo, bytes))
+            });
+        match out {
+            Ok((layers, hidden, n_tok, bytes)) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Layers: {layers}\r\nX-Hidden: {hidden}\r\nX-Tokens: {n_tok}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+            Err(e) => {
+                let msg = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
+                let hdr = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    msg.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&msg);
+            }
+        }
+        return;
+    }
+    if matches!(
+        (method, path),
+        ("POST", "/load_vector" | "/v1/steerprobe/load_vector")
+    ) {
+        let out: Result<Value, Error> = (|| {
+            if body.len() < 9 {
+                return Err("load_vector body too short".into());
+            }
+            let mode_code = body[0] as f32;
+            let count = u32::from_le_bytes(body[1..5].try_into().unwrap()) as usize;
+            let h = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
+            if h != state.hidden {
+                return Err(format!("hidden mismatch: got {h}, want {}", state.hidden).into());
+            }
+            let stride = 8 + h * 4;
+            if body.len() < 9 + count * stride {
+                return Err("truncated load_vector payload".into());
+            }
+            let mut layers = Vec::with_capacity(count);
+            let mut alphas = Vec::with_capacity(count);
+            let mut dirs = Vec::with_capacity(count);
+            let mut off = 9usize;
+            for _ in 0..count {
+                let layer = u32::from_le_bytes(body[off..off + 4].try_into().unwrap());
+                let alpha = f32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap());
+                off += 8;
+                let mut dir = Vec::with_capacity(h);
+                for &chunk in body[off..off + h * 4].as_chunks::<4>().0 {
+                    dir.push(f32::from_le_bytes(chunk));
+                }
+                off += h * 4;
+                layers.push(layer);
+                alphas.push(alpha);
+                dirs.push(dir);
+            }
+            send_steer(&mut state.control, mode_code, &layers, &alphas, &dirs)?;
+            apply_steer_weights(
+                &mut state.runner,
+                &state.steer_slots,
+                h,
+                mode_code,
+                &layers,
+                &alphas,
+                &dirs,
+            )?;
+            state.loaded_fit = None;
+            Ok(json!({ "ok": true, "layers": count }))
+        })();
+        let (code, body_out) = match out {
+            Ok(v) => ("200 OK", serde_json::to_vec(&v).unwrap_or_default()),
+            Err(e) => (
+                "400 Bad Request",
+                serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default(),
+            ),
+        };
+        let hdr = format!(
+            "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_out.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(&body_out);
         return;
     }
     if matches!(
