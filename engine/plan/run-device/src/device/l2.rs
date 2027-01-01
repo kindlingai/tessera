@@ -23,6 +23,28 @@ tessera_lower::knob_table! {
     max_rows = 0, knob 0..=usize::MAX as u64;
 }
 
+/// Sets overlap and the L2 window of the next launch.
+pub(super) fn hint<D: Device>(ctx: &D, overlap: bool, l2: (u64, usize, usize, bool)) {
+    if let Some(hints) = ctx.hints() {
+        hints.overlap(overlap);
+        hints.launch_l2(l2);
+    }
+}
+
+/// Runs `f` with a persisting L2 window, where supported.
+pub(super) fn with_l2<D: Device, T, E: From<tessera_gpukit::Error>>(
+    ctx: &D,
+    l2: (u64, usize, usize),
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(hints) = ctx.hints() else {
+        return f();
+    };
+    let (mut f, mut out) = (Some(f), None);
+    hints.persist_l2(l2, &mut || out = f.take().map(|f| f()))?;
+    out.expect("an L2 window runs its launches")
+}
+
 /// Resolves per-runner Metal replay chunk limits for `(rows, chip)`.
 pub(crate) fn replay_chunks_for(knobs: &Knobs, chip: &str, rows: u64) -> (usize, usize) {
     let tune = ReplayKnobs::at(knobs, Target { rows, chip });
