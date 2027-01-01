@@ -17,7 +17,8 @@ param buffers = 8
 param pass_in = 1024
 param joined = 1
 param ahead = 6
-param raw_ring = 6
+param raw_ring = 4
+param out_ring = 4
 param k_splits = 1 in [1, 2, 4]
 param split_rows = 0 in [0, 1]
 param dual_x = 1 in [0, 1]
@@ -39,11 +40,12 @@ let min_t = 16 * (format < 3) + 32 * (format == 3)
 let s_cap = max(min_t, max_pass / group)
 let ls_cap = max(load_in / group, (min(parts, joined) - 1) * (pass_in / group) + min_t)
 let p_scale_bytes = 128 * (format != 2) + 512 * (format == 2)
+let out_slots = min(each, out_ring)
 let raws = min(each, raw_ring) * (format == 3 && k_splits == 1) + (format != 3 || k_splits > 1)
 let prep_ring = min(buffers, 8 / k_splits)
 let prep_slots = buffers * (k_splits == 1) + prep_ring * k_splits * (k_splits > 1)
 let max_sub_parts = div_ceil(parts, k_splits)
-let p_slots = each * k_splits * (max_sub_parts > 1) + (max_sub_parts == 1)
+let p_slots = out_slots * k_splits * (max_sub_parts > 1) + (max_sub_parts == 1)
 
 assert outputs >= 1, "outputs must be positive"
 assert (format == 2 && inputs % 32 == 0) || (format != 2 && inputs % 64 == 0), "inputs must align to weight line"
@@ -194,6 +196,7 @@ def compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial
             let first = b * batch + row_off
             if k_splits == 1 {
                 let unit = i % 4
+                let os = i % out_slots
                 let part_from = (now % loads) * joined
                 for p in part_from..min(parts, part_from + joined) {
                     let local_p = p - part_from
@@ -208,20 +211,21 @@ def compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial
                     let wf = weights[buf][:, local_of..+line]
                     let prms = params[buf][..512 + p_scale_bytes * s_line]
                     if format == 3 {
-                        run_conv(raw_tile[i % raws], xs, wf, prms, partial[(i % each) % p_slots], p, parts, unit)
+                        run_conv(raw_tile[i % raws], xs, wf, prms, partial[os % p_slots], p, parts, unit)
                         if p == parts - 1 {
-                            out_tile[i % each][:] = teng.mul(raw_tile[i % raws], ts_line[:, ..1]) on teng[unit]
-                            out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                            out_tile[os][:] = teng.mul(raw_tile[i % raws], ts_line[:, ..1]) on teng[unit]
+                            out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
                         }
                     } else {
-                        run_conv(out_tile[i % each], xs, wf, prms, partial[(i % each) % p_slots], p, parts, unit)
+                        run_conv(out_tile[os], xs, wf, prms, partial[os % p_slots], p, parts, unit)
                         if p == parts - 1 {
-                            out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                            out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
                         }
                     }
                 }
             } else {
-                let base_sp = (i % each) * k_splits
+                let os = i % out_slots
+                let base_sp = os * k_splits
                 for ks in 0..k_splits {
                     let p_lo = ks * parts / k_splits
                     let p_hi = (ks + 1) * parts / k_splits
@@ -244,21 +248,21 @@ def compute_loop(b_lo, job_start, row_off, count, x, raw_tile, out_tile, partial
                 if k_splits == 2 {
                     if format == 3 {
                         split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[i % 4]
-                        out_tile[i % each][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
+                        out_tile[os][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
                     } else {
-                        out_tile[i % each][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[i % 4]
+                        out_tile[os][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[i % 4]
                     }
                 } else {
                     split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 1]) on teng[(i * 2) % 4]
                     split_out[base_sp + 2][:] = teng.add(split_out[base_sp + 2], split_out[base_sp + 3]) on teng[(i * 2 + 1) % 4]
                     if format == 3 {
                         split_out[base_sp][:] = teng.add(split_out[base_sp], split_out[base_sp + 2]) on teng[i % 4]
-                        out_tile[i % each][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
+                        out_tile[os][:] = teng.mul(split_out[base_sp], ts_line[:, ..1]) on teng[i % 4]
                     } else {
-                        out_tile[i % each][:] = teng.add(split_out[base_sp], split_out[base_sp + 2]) on teng[i % 4]
+                        out_tile[os][:] = teng.add(split_out[base_sp], split_out[base_sp + 2]) on teng[i % 4]
                     }
                 }
-                out[first..+count, row..+width] = store out_tile[i % each][:, ..width] on sdma[i % 2]
+                out[first..+count, row..+width] = store out_tile[os][:, ..width] on sdma[i % 2]
             }
         }
     }
@@ -347,13 +351,13 @@ for block in 0..div_ceil(row_own, rows) {
             let p_rows = div_ceil(count, 8) * 8 * (max_sub_parts > 1) + (max_sub_parts == 1)
             buffer partial[p_slots] fp32[p_rows, 128]
             let split_rows_sz = count * (k_splits > 1) + (k_splits == 1)
-            let split_slots = each * k_splits * (k_splits > 1) + (k_splits == 1)
+            let split_slots = out_slots * k_splits * (k_splits > 1) + (k_splits == 1)
             buffer split_out[split_slots] fp32[split_rows_sz, 128]
             if fp32_results == 1 {
-                buffer out_tile[each] fp32[count, 128]
+                buffer out_tile[out_slots] fp32[count, 128]
                 with_weights(b_lo, job_start, row_off, count, x, out_tile, partial, split_out, from, to)
             } else {
-                buffer out_tile[each] bf16[count, 128]
+                buffer out_tile[out_slots] bf16[count, 128]
                 with_weights(b_lo, job_start, row_off, count, x, out_tile, partial, split_out, from, to)
             }
         }

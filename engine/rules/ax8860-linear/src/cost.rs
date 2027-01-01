@@ -124,7 +124,7 @@ pub(crate) fn transfer_bytes(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlanCfg {
     pub pass_in: usize,
     pub rows: usize,
@@ -133,6 +133,7 @@ pub(crate) struct PlanCfg {
     pub bufs: usize,
     pub ahead: usize,
     pub k_splits: usize,
+    pub out_ring: usize,
 }
 
 impl PlanCfg {
@@ -153,6 +154,7 @@ impl PlanCfg {
             bufs,
             ahead: bufs - 1,
             k_splits,
+            out_ring: 4,
         }
     }
 }
@@ -201,7 +203,7 @@ impl CostCtx {
         }
     }
 
-    /// Conservative OCM buffer lower bound `(fixed, per_each)` in bytes.
+    /// Conservative OCM buffer lower bound `(fixed, per_ring)` in bytes.
     fn ocm_budget(
         &self,
         pass_in: usize,
@@ -230,15 +232,22 @@ impl CostCtx {
                     0
                 };
                 let weights = bufs * JOB_OUTPUTS * load_in * 2;
-                let per_each = rows * JOB_OUTPUTS * (6 + (parts - 1) * 4);
-                (x + wide + weights, per_each)
+                let part = if parts > 1 {
+                    4 * rows * JOB_OUTPUTS * 4
+                } else {
+                    0
+                };
+                let sum_b = if self.fp32_results || parts > 1 { 4 } else { 0 };
+                let rnd_b = if !self.fp32_results { 2 } else { 0 };
+                let per_ring = rows * JOB_OUTPUTS * (sum_b + rnd_b);
+                (x + wide + weights + part, per_ring)
             }
             Kind::W4a8p => {
                 let x_s8 = rows * self.k;
                 let per_buf = 64 * load_in + load_in + 512 + max_pass;
                 let base = x_s8 + rows * 4 + bufs * per_buf;
-                let per_each = p_rows * JOB_OUTPUTS * 4 + rows * JOB_OUTPUTS * (4 + out_b);
-                (base, per_each)
+                let per_ring = p_rows * JOB_OUTPUTS * 4 + rows * JOB_OUTPUTS * (4 + out_b);
+                (base, per_ring)
             }
             Kind::Mxfp4p | Kind::Mxfp8p | Kind::Nvfp4p => {
                 let x = b_cnt * rows * self.k * 2;
@@ -293,8 +302,8 @@ impl CostCtx {
                 } else {
                     0
                 };
-                let per_each = p_each + sp_each + rows * JOB_OUTPUTS * out_b;
-                (base, per_each)
+                let per_ring = p_each + sp_each + rows * JOB_OUTPUTS * out_b;
+                (base, per_ring)
             }
         }
     }
@@ -308,7 +317,7 @@ impl CostCtx {
     }
 
     pub(crate) fn ocm_used(&self, p: PlanCfg) -> usize {
-        let (base, per_each) = self.ocm_budget(
+        let (base, per_ring) = self.ocm_budget(
             p.pass_in,
             p.rows,
             p.joined,
@@ -317,7 +326,7 @@ impl CostCtx {
             p.k_splits,
         );
         let q_extra = if self.kind == Kind::W4a8p && p.each >= self.products {
-            let slots = 1 + usize::from(p.rows > 8);
+            let slots = p.rows.div_ceil(8).min(4);
             slots * p.rows.min(8) * self.k * 10
         } else {
             0
@@ -326,9 +335,10 @@ impl CostCtx {
             .each
             .min(self.raw_ring)
             .saturating_mul(self.raw_bytes(p.rows, p.k_splits));
+        let ring_used = p.each.min(p.out_ring).saturating_mul(per_ring);
         base.saturating_add(q_extra)
             .saturating_add(raw_used)
-            .saturating_add(p.each.saturating_mul(per_each))
+            .saturating_add(ring_used)
     }
 
     pub(crate) fn ocm_safe(&self, p: PlanCfg) -> bool {
@@ -344,38 +354,37 @@ impl CostCtx {
         joined: usize,
         bufs: usize,
         k_splits: usize,
+        out_ring: usize,
     ) -> usize {
-        let (base, per_each) = self.ocm_budget(
-            pass_in,
-            rows,
-            joined,
-            bufs,
-            self.max_b_cnt(self.products),
-            k_splits,
-        );
-        if base >= OCM_BYTES {
-            return if self.batches > 1 {
-                let (b1, pe) = self.ocm_budget(pass_in, rows, joined, bufs, 1, k_splits);
-                if b1 >= OCM_BYTES {
-                    0
+        let fit_with = |b_cnt: usize, cap: usize| -> usize {
+            let (base, per_ring) = self.ocm_budget(pass_in, rows, joined, bufs, b_cnt, k_splits);
+            if base >= OCM_BYTES {
+                return 0;
+            }
+            let free = OCM_BYTES - base;
+            let raw = self.raw_bytes(rows, k_splits);
+            let ring_max = out_ring.saturating_mul(per_ring) + self.raw_ring.saturating_mul(raw);
+            if ring_max < free {
+                return cap;
+            }
+            let mut best = 0;
+            for e in 1..=cap.min(out_ring.max(self.raw_ring)) {
+                let need = e.min(out_ring).saturating_mul(per_ring)
+                    + e.min(self.raw_ring).saturating_mul(raw);
+                if need < free {
+                    best = e;
                 } else {
-                    ((OCM_BYTES - b1) / (pe + self.raw_bytes(rows, k_splits)).max(1))
-                        .min(self.out_products.min(self.products))
+                    break;
                 }
-            } else {
-                0
-            };
-        }
-        let free = OCM_BYTES - base;
-        let raw = self.raw_bytes(rows, k_splits);
-        let e1 = (free / (per_each + raw).max(1)).min(self.raw_ring);
-        let ring = self.raw_ring.saturating_mul(raw);
-        let e2 = if ring < free {
-            (free - ring) / per_each.max(1)
-        } else {
-            0
+            }
+            best
         };
-        e1.max(e2).min(self.products)
+        let all = fit_with(self.max_b_cnt(self.products), self.products);
+        if all > 0 || self.batches <= 1 {
+            all
+        } else {
+            fit_with(1, self.out_products.min(self.products))
+        }
     }
 
     fn weight_dram(
@@ -483,6 +492,7 @@ impl CostCtx {
         let beat = BEAT_BYTES as f64;
         let unit = self.sim.unit_latency;
         let mut prod_cycles = 0.0;
+        let mut teng_red = 0.0;
         for block in 0..weight_loads {
             let r = rows.min(self.m - block * rows) as f64;
             for p in 0..parts {
@@ -506,7 +516,7 @@ impl CostCtx {
                 prod_cycles += w_beats + in_beats.max(out_beats) + self.sim.conv_latency + prep;
             }
             if k_splits > 1 {
-                prod_cycles += (k_splits - 1) as f64 * (r * 16.0 + unit);
+                teng_red += (k_splits - 1) as f64 * (r * 16.0 + unit);
             }
         }
         let x_batches = turns * self.max_b_cnt(each);
@@ -528,10 +538,9 @@ impl CostCtx {
         } else {
             0.0
         };
-        (
-            (self.products as f64) * prod_cycles / (par as f64) + x_prep,
-            one_tail,
-        )
+        let conv_total = (self.products as f64) * prod_cycles / (par as f64);
+        let teng_total = (self.products as f64) * teng_red / 4.0;
+        (conv_total.max(teng_total) + x_prep, one_tail)
     }
 
     pub(crate) fn score(&self, p: PlanCfg) -> f64 {
@@ -557,9 +566,8 @@ impl CostCtx {
         let w_cyc = w_pair * pair_w + w_solo * (1.0 - pair_w);
         let sdma_ops = if self.kind == Kind::Bf16 { 1.0 } else { 2.0 };
         let w_dram = (weight_loads as f64)
-            * (w_cyc
-                + (self.products * loads) as f64
-                    * (sdma_ops * self.sim.dram_latency + self.load_cycles));
+            * (w_cyc + (self.products * loads) as f64 * sdma_ops * self.sim.dram_latency);
+        let load_oh = (weight_loads * self.products * loads) as f64 * self.load_cycles;
         let x_elem = if self.fp32_inputs { 4 } else { 2 };
         let x_batches = turns * self.max_b_cnt(each);
         let x_dual = (self.kind == Kind::W4a8p && rows > 8)
@@ -584,19 +592,18 @@ impl CostCtx {
             0.0
         };
         let serial = dram + comp;
-        let drain = if self.kind == Kind::Bf16 {
+        let pipelined = if self.kind == Kind::Bf16 {
             let pass_tail = if comp < w_dram {
                 (JOB_OUTPUTS * pass_in.min(self.k) * 2 / BEAT_BYTES) as f64
             } else {
                 0.0
             };
-            w_dram.min(comp) / (steps_seg as f64) + pass_tail
-        } else if self.kind.quant_format().is_some() && comp < dram {
-            one_tail.min(comp)
+            dram.max(comp) + w_dram.min(comp) / (steps_seg as f64) + pass_tail
+        } else if self.kind.quant_format().is_some() {
+            (dram + one_tail.min(comp)).max(comp + dram.min(comp) / (prods_seg as f64))
         } else {
-            dram.min(comp) / (prods_seg as f64)
+            dram.max(comp) + dram.min(comp) / (prods_seg as f64)
         };
-        let pipelined = dram.max(comp) + drain;
         let pipe = serial * (1.0 - overlap) + pipelined * overlap;
         // Microcode fetch scales with segments and passes.
         let pass_w = match self.kind {
@@ -607,8 +614,13 @@ impl CostCtx {
         let idma_passes = (weight_loads * self.products * self.k.div_ceil(pass_in)) as f64
             * self.sim.idma_pass_cycles
             * pass_w;
-        let seg = segs * (self.sim.idma_latency + self.seg_cycles) + idma_passes;
+        let seg = segs * (self.sim.idma_latency + self.seg_cycles) + idma_passes + load_oh;
         let buf_tie = 0.005 * w_dram / (bufs as f64);
-        pipe + seg + buf_tie
+        let ring_tie = if p.k_splits > 1 && p.out_ring < p.each.min(bufs) {
+            0.005 * comp / (p.out_ring as f64)
+        } else {
+            0.0005 * comp / (p.out_ring as f64)
+        };
+        pipe + seg + buf_tie + ring_tie
     }
 }

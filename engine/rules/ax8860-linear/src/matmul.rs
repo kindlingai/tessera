@@ -27,6 +27,8 @@ const FP8_MAX_PASS: usize = 768;
 const FP4_MAX_PASS: usize = 1536;
 /// Largest row count in the CONV batch field.
 const MAX_ROWS: usize = 1 << 10;
+/// Number of parallel CONV engines per core.
+const CONV_UNITS: usize = 4;
 
 tessera_lower::knob_table! {
     kernel "ax8860_matmul" as MatmulTune;
@@ -37,7 +39,7 @@ tessera_lower::knob_table! {
     // Weight buffers in OCM for BF16 kernels.
     bf16_buffers = 6, knob 2..=1024;
     // Prefetch distance in weight steps for BF16 kernels.
-    bf16_ahead = 2, knob 1..=1024;
+    bf16_ahead = 4, knob 1..=1024;
     // Weight buffers in OCM for planar FP4/FP8 kernels.
     buffers = 10, knob 2..=1024;
     // Prefetch distance in weight steps for planar FP4/FP8 kernels.
@@ -64,10 +66,12 @@ tessera_lower::knob_table! {
     pair_ratio_pct = 150, knob 0..=1000;
     // FP32 output-tile ring slots for nvfp4p tensor scaling.
     raw_ring = 6, knob 1..=1024;
+    // Output and partial-sum ring slots per core.
+    out_ring = 10, knob 1..=1024;
     // Core split: 0 auto, 1 outputs, 2 rows.
     split_rows = 0, knob 0..=2;
     // Percent score margin to simulate both split modes.
-    split_sim_pct = 110, knob 100..=200;
+    split_sim_pct = 140, knob 100..=300;
     // Split activation loads across both SDMA engines.
     dual_x = 1, knob 0..=1;
     // Maximum parallel K-pass splits for quantized kernels.
@@ -308,9 +312,33 @@ struct FitCfg<'a> {
     full_batch: usize,
     max_joined_knob: usize,
     max_k_splits: usize,
+    want_out_ring: usize,
 }
 
 type Cand = (f64, PlanCfg);
+
+struct Bound {
+    mp: bool,
+    pass_in: usize,
+    load_in: usize,
+    rows: usize,
+    bufs: usize,
+    k_splits: usize,
+    out_ring: usize,
+    limit: usize,
+}
+
+impl Bound {
+    fn covers(&self, mp: bool, load_in: usize, c: PlanCfg) -> bool {
+        self.mp == mp
+            && self.k_splits == c.k_splits
+            && c.pass_in >= self.pass_in
+            && load_in >= self.load_in
+            && c.rows >= self.rows
+            && c.bufs >= self.bufs
+            && c.out_ring >= self.out_ring
+    }
+}
 
 /// Smallest `each` with the same turn count.
 fn canon_each(products: usize, each: usize) -> usize {
@@ -357,6 +385,7 @@ fn push_tail(
         ("joined", p.joined),
         ("batch", batch),
         ("rows", p.rows),
+        ("out_ring", p.out_ring),
     ]);
     if cost.kind.quant_format().is_some() {
         params.push(("k_splits", p.k_splits));
@@ -372,13 +401,20 @@ fn fit_best(
 ) -> Option<(f64, &'static str, usize)> {
     let probe_cap = cost.products.min(64);
     let mut queue: Vec<Cand> = Vec::new();
+    let rings: &[usize] = if cfg.want_out_ring > CONV_UNITS {
+        &[cfg.want_out_ring, CONV_UNITS]
+    } else {
+        &[cfg.want_out_ring]
+    };
     let mut push_cand = |p: PlanCfg| {
-        let est = cost.est_max_each(p.pass_in, p.rows, p.joined, p.bufs, p.k_splits);
+        let est = cost.est_max_each(p.pass_in, p.rows, p.joined, p.bufs, p.k_splits, p.out_ring);
         if est == 0 {
             return;
         }
+        let each = canon_each(cost.products, est);
         let cand = PlanCfg {
-            each: canon_each(cost.products, est),
+            each,
+            out_ring: p.out_ring.min(each).max(1),
             ..p
         };
         queue.push((cost.score(cand), cand));
@@ -408,15 +444,18 @@ fn fit_best(
                         }
                         let mut rows = cfg.max_rows;
                         while rows > 0 {
-                            push_cand(PlanCfg {
-                                pass_in,
-                                rows,
-                                joined,
-                                each: 1,
-                                bufs: cur_bufs,
-                                ahead,
-                                k_splits,
-                            });
+                            for &out_ring in rings {
+                                push_cand(PlanCfg {
+                                    pass_in,
+                                    rows,
+                                    joined,
+                                    each: 1,
+                                    bufs: cur_bufs,
+                                    ahead,
+                                    k_splits,
+                                    out_ring,
+                                });
+                            }
                             rows /= 2;
                         }
                     }
@@ -435,10 +474,10 @@ fn fit_best(
         }
     }
     queue.sort_by(|a, b| a.0.total_cmp(&b.0));
+    queue.dedup_by(|a, b| a.1 == b.1);
 
     // Probe in score order with monotonic OCM pruning.
-    let mut failed_one: Vec<(bool, usize, usize, usize, usize, usize)> = Vec::new();
-    let mut upper_each: Vec<(bool, usize, usize, usize, usize, usize, usize)> = Vec::new();
+    let mut bounds: Vec<Bound> = Vec::new();
     let mut cands: Vec<Cand> = Vec::new();
     let mut best_cost = limit_cost;
     for (opt_score, cand) in queue {
@@ -447,26 +486,10 @@ fn fit_best(
         }
         let mp = cost.k.div_ceil(cand.pass_in) > 1;
         let load_in = (cand.pass_in * cand.joined).min(cost.k);
-        if failed_one.iter().any(|&(m, p, l, r, b, s)| {
-            m == mp
-                && s == cand.k_splits
-                && cand.pass_in >= p
-                && load_in >= l
-                && cand.rows >= r
-                && cand.bufs >= b
-        }) {
-            continue;
-        }
         let mut hi = cand.each.min(probe_cap);
-        for &(m, p, l, r, b, s, u) in &upper_each {
-            if m == mp
-                && s == cand.k_splits
-                && cand.pass_in >= p
-                && load_in >= l
-                && cand.rows >= r
-                && cand.bufs >= b
-            {
-                hi = hi.min(u);
+        for b in &bounds {
+            if b.covers(mp, load_in, cand) {
+                hi = hi.min(b.limit);
             }
         }
         let hi_cand = PlanCfg { each: hi, ..cand };
@@ -500,26 +523,29 @@ fn fit_best(
                 .map(|(_, e)| e);
         }
         let Some(each) = found else {
-            failed_one.push((
+            bounds.push(Bound {
                 mp,
-                cand.pass_in,
+                pass_in: cand.pass_in,
                 load_in,
-                cand.rows,
-                cand.bufs,
-                cand.k_splits,
-            ));
+                rows: cand.rows,
+                bufs: cand.bufs,
+                k_splits: cand.k_splits,
+                out_ring: cand.out_ring,
+                limit: 0,
+            });
             continue;
         };
         if each < hi {
-            upper_each.push((
+            bounds.push(Bound {
                 mp,
-                cand.pass_in,
+                pass_in: cand.pass_in,
                 load_in,
-                cand.rows,
-                cand.bufs,
-                cand.k_splits,
-                each,
-            ));
+                rows: cand.rows,
+                bufs: cand.bufs,
+                k_splits: cand.k_splits,
+                out_ring: cand.out_ring,
+                limit: each,
+            });
         }
         let fit = PlanCfg { each, ..cand };
         let c = cost.score(fit);
@@ -569,6 +595,7 @@ fn build_kernels(
         _ => vec![("scale_table", Const::Words(kind.scale_table()))],
     };
     let raw_ring = tune.raw_ring().max(1);
+    let out_ring = tune.out_ring().max(1);
     let dual_x = tune.dual_x() != 0;
     let margin = tune.split_sim_pct() as f64 / 100.0;
     let passes = kind.pass_candidates(site.k, kind.pass_inputs(tune));
@@ -630,6 +657,7 @@ fn build_kernels(
             full_batch: site.m,
             max_joined_knob: tune.joined().max(1),
             max_k_splits: tune.k_splits().clamp(1, 4),
+            want_out_ring: out_ring,
         };
         let cost = CostCtx {
             sim,

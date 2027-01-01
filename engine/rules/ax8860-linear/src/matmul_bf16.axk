@@ -22,6 +22,8 @@ param most = 256
 param joined = 4
 # Loads that start before the products of the weights before them.
 param ahead = 2
+# Output and accumulator ring slots in OCM.
+param out_ring = 4
 param split_rows = 0 in [0, 1]
 param dual_x = 1 in [0, 1]
 
@@ -102,8 +104,14 @@ for block in 0..div_ceil(row_own, rows) {
                 }
             }
             one = load unity
-            buffer sum[each] fp32[count, 128]
-            buffer rounded[each] bf16[count, 128]
+            let out_slots = min(each, out_ring)
+            let sum_rows = count * (fp32_results == 1 || parts > 1) + (fp32_results == 0 && parts == 1)
+            let rnd_rows = count * (fp32_results == 0) + (fp32_results == 1)
+            let part_rows = count * (parts > 1) + (parts == 1)
+            let part_slots = 4 * (parts > 1) + (parts == 1)
+            buffer sum[out_slots] fp32[sum_rows, 128]
+            buffer rounded[out_slots] bf16[rnd_rows, 128]
+            buffer part[part_slots] fp32[part_rows, 128]
             buffer weights[buffers] bf16[128, min(most * joined, inputs)]
             let from = i_from * loads
             let to = i_to * loads
@@ -121,6 +129,7 @@ for block in 0..div_ceil(row_own, rows) {
                 if step >= from + ahead {
                     let now = step - ahead
                     let i = now / loads
+                    let os = i % out_slots
                     let job = (i * cores + core) * (flat == 0) + (job_start + i) * (flat == 1)
                     let b = job / products
                     let row = 128 * (job % products)
@@ -134,26 +143,26 @@ for block in 0..div_ceil(row_own, rows) {
                         let keep = fp32_results == 1 || j < parts - 1
                         if j == 0 {
                             if keep {
-                                sum[i % each][:] = conv.bf16(xs, of, one) on conv[unit]
+                                sum[os][:] = conv.bf16(xs, of, one) on conv[unit]
                             } else {
-                                rounded[i % each][:] = conv.bf16(xs, of, one) on conv[unit]
+                                rounded[os][:] = conv.bf16(xs, of, one) on conv[unit]
                             }
                         } else {
-                            buffer part fp32[count, 128]
-                            part[:] = conv.bf16(xs, of, one) on conv[unit]
+                            let ps = unit % part_slots
+                            part[ps][:] = conv.bf16(xs, of, one) on conv[unit]
                             if keep {
-                                sum[i % each][:] = teng.add(sum[i % each], part) on teng[i % 4]
+                                sum[os][:] = teng.add(sum[os], part[ps]) on teng[i % 4]
                             } else {
-                                rounded[i % each][:] = teng.add(sum[i % each], part) on teng[i % 4]
+                                rounded[os][:] = teng.add(sum[os], part[ps]) on teng[i % 4]
                             }
                         }
                     }
                     if now % loads == loads - 1 {
                         let first = b * batch + row_off
                         if fp32_results == 1 {
-                            out[first..+count, row..+width] = store sum[i % each][:, ..width] on sdma[i % 2]
+                            out[first..+count, row..+width] = store sum[os][:, ..width] on sdma[i % 2]
                         } else {
-                            out[first..+count, row..+width] = store rounded[i % each][:, ..width] on sdma[i % 2]
+                            out[first..+count, row..+width] = store rounded[os][:, ..width] on sdma[i % 2]
                         }
                     }
                 }

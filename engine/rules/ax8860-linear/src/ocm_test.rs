@@ -80,6 +80,7 @@ fn ocm_budget_matches_compiler() {
             ("buffers", bufs),
             ("ahead", bufs - 1),
             ("joined", joined),
+            ("out_ring", 4),
             (kind.pass_key(), pass_in),
         ]
         .iter()
