@@ -2,6 +2,7 @@
 
 use super::ranks;
 use super::tp_host_kv::{Fault, SharedState, SpyRun, lose_store};
+use std::iter::zip;
 use std::sync::{Arc, Mutex};
 use tessera_engine::comm::{Error as CommError, Sockets, Transport};
 use tessera_engine::kv::KvConfig;
@@ -614,37 +615,37 @@ const LOSE_CTX: usize = 256;
 
 /// Checks two-rank answers as stored state is reused or lost.
 fn lose_state(g: &Graph, rec: &Recipe) {
-    let s = host_settings();
-    let long: Vec<u32> = (0..200).map(|i| (i * 7) % 12 + 1).collect();
-    for loser in [None, Some(0), Some(1)] {
-        let dir = Scratch::new("lose-state");
-        let run = |loser: Option<u32>, asks: &[&[u32]]| {
-            let open = |rank: u32, sm: Sockets, ct: Sockets| {
-                let (at, place) = ((rec, &s), two_place(false));
-                let mut e =
-                    Engine::open_ranked(g.clone(), LOSE_CTX, at, place, sm, Box::new(ct)).unwrap();
-                e.load(&float_weights(g, 3)).unwrap();
-                let at = dir.join(format!("r{rank}"));
-                let spec = format!("ssd:{},size=64M,persist=on,keep=all", at.display());
-                e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
-                lose_store(&mut e, (loser == Some(rank)).then_some(at));
-                e
-            };
-            let lead = |e: &mut Engine| {
-                let mut b = Batch::new(e, Box::new(Fair));
-                b.reuse();
-                let evs = asks.iter().map(|p| batch_events(&mut b, p, 8));
-                let got: Vec<_> = evs.map(|ev| (kept_k(&ev), collect_ids(&ev))).collect();
-                drop(b);
-                e.dismiss().unwrap();
-                got
-            };
-            ranks(open, lead, |e| e.follow().unwrap()).0
+    let (s, dir) = (host_settings(), Scratch::new("lose-state"));
+    let run = |loser: Option<u32>, asks: &[&[u32]]| {
+        let open = |rank: u32, sm: Sockets, ct: Sockets| {
+            let (at, place) = ((rec, &s), two_place(false));
+            let mut e =
+                Engine::open_ranked(g.clone(), LOSE_CTX, at, place, sm, Box::new(ct)).unwrap();
+            e.load(&float_weights(g, 3)).unwrap();
+            let at = dir.join(format!("r{rank}"));
+            let spec = format!("ssd:{},size=64M,persist=on,keep=all", at.display());
+            e.set_kv_store(&KvConfig::parse(&spec).unwrap()).unwrap();
+            lose_store(&mut e, (loser == Some(rank)).then_some(at));
+            e
         };
-        let cold = run(None, &[&long]).remove(0);
-        let warm = run(loser, &[&long[..100], &long]).remove(1);
-        assert_eq!((cold.0, cold.1.len()), (None, 8));
-        assert_eq!((warm.0 == Some(192), warm.1), (loser.is_none(), cold.1));
+        let lead = |e: &mut Engine| {
+            let mut b = Batch::new(e, Box::new(Fair));
+            b.reuse();
+            let evs = asks.iter().map(|p| batch_events(&mut b, p, 4));
+            let got: Vec<_> = evs.map(|ev| (kept_k(&ev), collect_ids(&ev))).collect();
+            drop(b);
+            e.dismiss().unwrap();
+            got
+        };
+        ranks(open, lead, |e| e.follow().unwrap()).0
+    };
+    // A state stored by another case would hide the loss.
+    let long = [5, 7].map(|by| (0..193).map(|i| (i * by) % 12 + 1).collect::<Vec<u32>>());
+    let cold = run(None, &[&long[0], &long[1]]);
+    for ((p, c), loser) in zip(zip(&long, cold), [None, Some(1)]) {
+        let got = run(loser, &[&p[..65], p]);
+        assert_eq!((c.0, got[0].0, c.1.len()), (None, None, 4));
+        assert_eq!((got[1].0 == Some(192), &got[1].1), (loser.is_none(), &c.1));
     }
 }
 

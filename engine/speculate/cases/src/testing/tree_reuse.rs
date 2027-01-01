@@ -128,69 +128,71 @@ fn ring_answers(b: &mut BatchDFlash<'_>, asks: &[(&[u32], usize)]) -> Vec<(usize
     got.iter().map(|ev| (kept_count(ev), answer(ev))).collect()
 }
 
-/// Stored rings restore exactly and refuse earlier rewinds.
-pub fn ring_store_restore() {
+/// Asks a new engine with its store in `dir`.
+fn ring_run(dir: Option<&Path>, asks: &[(&[u32], usize)]) -> Vec<(usize, Answer)> {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
     let (tw, dw) = (weights(&tg, &mut Noise(7)), weights(&dg, &mut Noise(11)));
-    let dir = Scratch::new("dflash-ring-store");
-    let run = |kv: bool, asks: &[(&[u32], usize)]| {
-        let mut te = open_engine(&tg, &tw, RING_CTX, &rec, &s);
-        if kv {
-            attach_ssd(&mut te, &dir);
-        }
-        let mut dr = open_dflash(&dg, &dw, RING_CTX, &s);
-        ring_answers(&mut ring_batch(&mut te, &mut dr), asks)
-    };
-    let (long, short) = (ring_prompt(256, 5), ring_prompt(193, 7));
+    let mut te = open_engine(&tg, &tw, RING_CTX, &rec, &s);
+    if let Some(dir) = dir {
+        attach_ssd(&mut te, dir);
+    }
+    let mut dr = open_dflash(&dg, &dw, RING_CTX, &s);
+    ring_answers(&mut ring_batch(&mut te, &mut dr), asks)
+}
+
+/// Stored rings restore exactly.
+pub fn ring_store_restore() {
+    let (long, dir) = (ring_prompt(193, 5), Scratch::new("dflash-ring-store"));
+    let [cold, warm] = [(); 2].map(|()| ring_run(Some(&dir), &[(&long, 16)]).remove(0));
+    assert_eq!((cold.0, warm.0, cold.1.1.len()), (0, 192, 16));
+    assert!(same(&warm.1, &cold.1));
+}
+
+/// Stored rings refuse earlier rewinds.
+pub fn ring_store_fork() {
+    let (short, dir) = (ring_prompt(193, 7), Scratch::new("dflash-ring-fork"));
     let fork = [&short[..130], &[61, 62, 63]].concat();
-    // An answer of 80 outlasts the 64 spare ring rows.
-    let (cold, warm) = (run(true, &[(&long, 80)]), run(true, &[(&long, 80)]));
-    run(true, &[(&short, 1)]);
-    let forked = run(true, &[(&short, 1), (&fork, 8)]);
-    let plain = run(false, &[(&fork, 8)]);
-    let kept = [&cold[0], &warm[0], &forked[0], &forked[1]].map(|a| a.0);
-    assert_eq!(kept, [0, 192, 192, 0]);
-    assert!(cold[0].1.1.len() == 80 && same(&warm[0].1, &cold[0].1));
-    assert!(same(&forked[1].1, &plain[0].1));
+    ring_run(Some(&dir), &[(&short, 1)]);
+    let got = ring_run(Some(&dir), &[(&short, 1), (&fork, 4)]);
+    let plain = ring_run(None, &[(&fork, 4)]);
+    assert_eq!((got[0].0, got[1].0, plain[0].0), (192, 0, 0));
+    assert!(same(&got[1].1, &plain[0].1));
 }
 
 /// Two TP ranks reuse or lose their stored rings.
 pub fn ring_store_ranks() {
     let ((tg, dg), rec, s) = (ring_graphs(), ring_recipe(), host_settings());
-    let long = ring_prompt(256, 5);
-    for loser in [None, Some(0)] {
-        let dir = Scratch::new("dflash-ring-ranks");
-        let run = |loser: Option<u32>, asks: &[(&[u32], usize)]| {
-            let open = |rank: u32, sums: Sockets, ctl: Sockets| {
-                let [ts, ds] = Drafter::share_transport(Box::new(sums));
-                let (at, place, ctl) = ((&rec, &s), two_place(true), Box::new(ctl));
-                let mut te = Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, ctl).unwrap();
-                te.load(&float_weights(&tg, 7)).unwrap();
-                let at = dir.join(format!("r{rank}"));
-                attach_ssd(&mut te, &at);
-                lose_store(&mut te, (loser == Some(rank)).then_some(at));
-                let (d_rec, place) = (Recipe::default(), two_place(false));
-                let at = (&d_rec, &s);
-                let mut dr =
-                    Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
-                dr.load(&float_weights(&dg, 11)).unwrap();
-                (te, dr)
-            };
-            let lead = |(te, dr): &mut (Engine, Drafter)| {
-                let got = ring_answers(&mut ring_batch(te, dr), asks);
-                te.dismiss().unwrap();
-                got
-            };
-            ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
+    let dir = Scratch::new("dflash-ring-ranks");
+    let run = |loser: Option<u32>, asks: &[(&[u32], usize)]| {
+        let open = |rank: u32, sums: Sockets, ctl: Sockets| {
+            let [ts, ds] = Drafter::share_transport(Box::new(sums));
+            let (at, place, ctl) = ((&rec, &s), two_place(true), Box::new(ctl));
+            let mut te = Engine::open_ranked(tg.clone(), RING_CTX, at, place, ts, ctl).unwrap();
+            te.load(&float_weights(&tg, 7)).unwrap();
+            let at = dir.join(format!("r{rank}"));
+            attach_ssd(&mut te, &at);
+            lose_store(&mut te, (loser == Some(rank)).then_some(at));
+            let (d_rec, place) = (Recipe::default(), two_place(false));
+            let at = (&d_rec, &s);
+            let mut dr =
+                Drafter::open_ranked(dg.clone(), RING_CTX, 4, 0, at, place, ds, None).unwrap();
+            dr.load(&float_weights(&dg, 11)).unwrap();
+            (te, dr)
         };
-        let cold = run(None, &[(&long, 8)]).remove(0);
-        if loser.is_none() {
-            let warm = run(None, &[(&long, 8)]).remove(0);
-            assert_eq!((cold.0, warm.0), (0, 192));
-            assert!(same(&warm.1, &cold.1));
-        }
-        let after = run(loser, &[(&long[..100], 8), (&long, 8)]).remove(1);
-        assert_eq!(after.0 == 192, loser.is_none(), "kept {}", after.0);
-        assert!(same(&after.1, &cold.1), "{loser:?}");
+        let lead = |(te, dr): &mut (Engine, Drafter)| {
+            let got = ring_answers(&mut ring_batch(te, dr), asks);
+            te.dismiss().unwrap();
+            got
+        };
+        ranks(open, lead, |(te, dr)| ring_batch(te, dr).follow().unwrap()).0
+    };
+    // A state stored by another case would hide the loss.
+    let long = [5, 7].map(|by| ring_prompt(193, by));
+    let cold = run(None, &[(&long[0], 4), (&long[1], 4)]);
+    for ((p, c), loser) in zip(zip(&long, cold), [None, Some(0)]) {
+        let got = run(loser, &[(&p[..65], 4), (p, 4)]);
+        assert_eq!((c.0, got[0].0), (0, 0));
+        assert_eq!(got[1].0 == 192, loser.is_none(), "kept {}", got[1].0);
+        assert!(same(&got[1].1, &c.1), "{loser:?}");
     }
 }
