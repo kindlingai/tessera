@@ -409,9 +409,9 @@ fn runs_sparse_index() {
     ] {
         let ((mut g, mut x, sz), mut r) = (build(&case), vec!["ax8860_sparse_index"]);
         if cores == 2 {
-            for (t, a, b) in [(0, 0, 896), (1, 0, 28), (2, 19_168, 38_368)] {
+            for (t, a, b, c) in [(0, 0, 896, 1), (1, 0, 28, 1), (2, 19_168, 38_368, 0)] {
                 let mut v = x[t].floats().unwrap().to_vec();
-                (v[a], v[b]) = (f32::NAN, f32::INFINITY);
+                (v[a], v[b], v[c]) = (f32::NAN, f32::INFINITY, 9e9);
                 x[t] = Tensor::f32(x[t].shape.clone(), v);
             }
             // A second search reads the blocks of the first.

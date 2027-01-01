@@ -13,8 +13,8 @@ tessera_lower::knob_table! {
     kernel "ax8860_sparse_index" as SparseIndexTune;
     // Key products scored per tile.
     products = 4, knob 1..=64;
-    // Binary search steps for threshold refinement.
-    bsearch_steps = 28, knob 16..=40;
+    // Mantissa bits of the top-k threshold. 23 is exact.
+    bsearch_steps = 23, knob 16..=23;
     // Parallel vector units per core.
     teng_units = 4, knob 1..=4;
     // Rows batched per vector reduction.
@@ -122,6 +122,15 @@ fn out_mask_words() -> Vec<i32> {
     words
 }
 
+/// Rows with the factors of the threshold search.
+fn power_words() -> Vec<i32> {
+    let mut words = vec![0i32; 64];
+    for (i, e) in [64, 64, 32, 16, 8, 4, 2, 1].into_iter().enumerate() {
+        words[i * 8] = 2f32.powi(e).to_bits() as i32;
+    }
+    words
+}
+
 fn slot_offsets(slots: usize, slot_bytes: usize) -> Option<Vec<i32>> {
     let mut words = vec![0i32; slots * 8];
     for s in 0..slots {
@@ -174,6 +183,7 @@ fn compile_best(
                         ("step_words", Const::Words(steps)),
                         ("k_slot_offs", Const::Words(k_offs.to_vec())),
                         ("out_mask_words", Const::Words(mask_tbl.clone())),
+                        ("power_words", Const::Words(power_words())),
                     ];
                     if let Some((text, _)) =
                         KERNEL.largest_with(tree, &params, &consts, "products", max_prods)

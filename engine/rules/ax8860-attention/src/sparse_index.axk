@@ -25,7 +25,7 @@ param teng_units = 1 in 1..=4
 param row_batch = 1 in 1..=8
 param groups_per_pass = 1 in 1..=8
 param max_passes = 1
-param bsearch_steps = 28 in 16..=40
+param bsearch_steps = 23 in 16..=23
 param prog_kb = 1536
 
 cores n_cores
@@ -93,6 +93,7 @@ include "constants"
 
 let steps = s32[n_cores * (max_passes + 1), 8] of step_words
 let k_tbl = s32[slots, 8] of k_slot_offs
+let power_tbl = fp32[8, 8] of power_words
 let out_mask_tbl = u8[1024] of out_mask_words
 
 const half32 = teng.fp32(0.5)
@@ -122,6 +123,10 @@ const k_m_half = teng.fp32(1.0 * topk - 0.5)
 const ck_f = teng.fp32(1.0 * cand_topk)
 const ck_m_half = teng.fp32(1.0 * cand_topk - 0.5)
 const max_cands_f = teng.fp32(1.0 * max_cols)
+const all_cols = teng.fp32(1.0 * cols_pad)
+const all_blks = teng.fp32(1.0 * blks_pad)
+# The smallest magnitude, 2^-92, that the search separates from zero.
+const least_mag = teng.fp32(1.0 / (4294967296.0 * 4294967296.0 * 268435456.0))
 const score_cap = teng.fp32(100000000000000000000000000000.0)
 const score_floor = teng.fp32(-100000000000000000000000000000.0)
 
@@ -139,60 +144,84 @@ def fold_sum_u(buf, n) {
     }
 }
 
-# Binary search top-k on v_rows rows per unit.
+# Ones in rows that have fewer than `limit` values below `at`.
+def few_below_u(few, values, at, limit, below, cnt, zero, huge, one32, u) {
+    below[:] = teng.sub(at, values) on teng[u]
+    below[:] = teng.max(below, zero) on teng[u]
+    below[:] = teng.mul_min(below, huge, one32) on teng[u]
+    cnt[:] = teng.sum(below) on teng[u]
+    few[:] = teng.sub(limit, cnt) on teng[u]
+    few[:] = teng.max(few, zero) on teng[u]
+    few[:] = teng.mul_min(few, huge, one32) on teng[u]
+}
+
+# Exact top-k on v_rows rows per unit.
 def topk_select(
     out_p, out_col, scores, vmask, key_ids, has_k_off,
-    n_cols, k_want, k_take, k_pad, kf, kmh, bound, use_cand_tie,
+    n_cols, n_all, k_want, k_take, k_pad, kf, kmh, bound, use_cand_tie,
     r0, one, one32, zero, half, nhalf, m_one, huge, ncap, shi, sums,
     base_w, center_w, down_w, up_w
 ) {
     buffer not_v[teng_units] fp32[v_rows, n_cols]
-    buffer sc_hi[teng_units] fp32[v_rows, n_cols]
-    buffer sc_lo[teng_units] fp32[v_rows, n_cols]
-    buffer hi[teng_units] fp32[v_rows, 1]
-    buffer lo[teng_units] fp32[v_rows, 1]
-    buffer neg_lo[teng_units] fp32[v_rows, 1]
-    buffer abs_lo[teng_units] fp32[v_rows, 1]
-    buffer pad_v[teng_units] fp32[v_rows, 1]
     buffer sc_bs[teng_units] fp32[v_rows, n_cols]
-    for u in 0..teng_units {
-        not_v[u][:] = teng.sub(one32, vmask[u]) on teng[u]
-        sc_hi[u][:] = teng.mul(scores[u], vmask[u]) on teng[u]
-        sc_hi[u][:] = teng.mul_add(ncap, not_v[u], sc_hi[u]) on teng[u]
-        hi[u][:] = teng.row_max(sc_hi[u]) on teng[u]
-        sc_lo[u][:] = teng.mul(scores[u], vmask[u]) on teng[u]
-        sc_lo[u][:] = teng.mul_add(hi[u], not_v[u], sc_lo[u]) on teng[u]
-        lo[u][:] = teng.row_min(sc_lo[u]) on teng[u]
-        neg_lo[u][:] = teng.sub(zero, lo[u]) on teng[u]
-        abs_lo[u][:] = teng.max(lo[u], neg_lo[u]) on teng[u]
-        abs_lo[u][:] = teng.max(abs_lo[u], one32) on teng[u]
-        pad_v[u][:] = teng.sub(lo[u], abs_lo[u]) on teng[u]
-        sc_bs[u][:] = teng.mul(scores[u], vmask[u]) on teng[u]
-        sc_bs[u][:] = teng.mul_add(pad_v[u], not_v[u], sc_bs[u]) on teng[u]
-    }
-
-    buffer mid[teng_units] fp32[v_rows, 1]
+    buffer mag[teng_units] fp32[v_rows, n_cols]
     buffer d[teng_units] fp32[v_rows, n_cols]
+    buffer sign[teng_units] fp32[v_rows, 1]
+    buffer limit[teng_units] fp32[v_rows, 1]
+    buffer thr[teng_units] fp32[v_rows, 1]
+    buffer part[teng_units] fp32[v_rows, 1]
+    buffer mid[teng_units] fp32[v_rows, 1]
     buffer cnt[teng_units] fp32[v_rows, 1]
     buffer ge[teng_units] fp32[v_rows, 1]
     buffer lt[teng_units] fp32[v_rows, 1]
+    least = load least_mag
+    for u in 0..teng_units {
+        not_v[u][:] = teng.sub(one32, vmask[u]) on teng[u]
+        sc_bs[u][:] = teng.mul(scores[u], vmask[u]) on teng[u]
+        sc_bs[u][:] = teng.mul_add(ncap, not_v[u], sc_bs[u]) on teng[u]
+        # The threshold is positive if k scores are positive.
+        d[u][:] = teng.max(sc_bs[u], zero) on teng[u]
+        d[u][:] = teng.mul_min(d[u], huge, one32) on teng[u]
+        cnt[u][:] = teng.sum(d[u]) on teng[u]
+        ge[u][:] = teng.sub(cnt[u], kmh) on teng[u]
+        ge[u][:] = teng.max(ge[u], zero) on teng[u]
+        ge[u][:] = teng.mul_min(ge[u], huge, one32) on teng[u]
+        lt[u][:] = teng.sub(one32, ge[u]) on teng[u]
+        sign[u][:] = teng.sub(ge[u], lt[u]) on teng[u]
+        mag[u][:] = teng.mul(sc_bs[u], sign[u]) on teng[u]
+        limit[u][:] = teng.sub(n_all, kmh) on teng[u]
+        limit[u][:] = teng.mul(limit[u], ge[u]) on teng[u]
+        limit[u][:] = teng.mul_add(kmh, lt[u], limit[u]) on teng[u]
+        clear_u(thr[u], least, u)
+    }
+
+    buffer powers fp32[8, 8]
+    powers[:] = load power_tbl[:] on sdma[0]
+    # Find the power of two, then the mantissa bits.
+    for i in 0..8 {
+        for u in 0..teng_units {
+            mid[u][:] = teng.mul(thr[u], powers[i..+1, ..1]) on teng[u]
+            few_below_u(ge[u], mag[u], mid[u], limit[u], d[u], cnt[u], zero, huge, one32, u)
+            thr[u][:] = teng.mul_max(mid[u], ge[u], thr[u]) on teng[u]
+        }
+    }
+    for u in 0..teng_units {
+        # No power fits a threshold of zero.
+        ge[u][:] = teng.sub(thr[u], least) on teng[u]
+        ge[u][:] = teng.mul_min(ge[u], huge, one32) on teng[u]
+        thr[u][:] = teng.mul(thr[u], ge[u]) on teng[u]
+        part[u][:] = teng.mul(thr[u], one32) on teng[u]
+    }
     for step in 0..bsearch_steps {
         for u in 0..teng_units {
-            mid[u][:] = teng.mul(lo[u], half) on teng[u]
-            mid[u][:] = teng.mul_add(hi[u], half, mid[u]) on teng[u]
-            d[u][:] = teng.sub(sc_bs[u], mid[u]) on teng[u]
-            d[u][:] = teng.max(d[u], zero) on teng[u]
-            d[u][:] = teng.mul_min(d[u], huge, one32) on teng[u]
-            cnt[u][:] = teng.sum(d[u]) on teng[u]
-            ge[u][:] = teng.sub(cnt[u], kmh) on teng[u]
-            ge[u][:] = teng.max(ge[u], zero) on teng[u]
-            ge[u][:] = teng.mul_min(ge[u], huge, one32) on teng[u]
-            lt[u][:] = teng.sub(one32, ge[u]) on teng[u]
-            lo[u][:] = teng.mul(lo[u], lt[u]) on teng[u]
-            lo[u][:] = teng.mul_add(mid[u], ge[u], lo[u]) on teng[u]
-            hi[u][:] = teng.mul(hi[u], ge[u]) on teng[u]
-            hi[u][:] = teng.mul_add(mid[u], lt[u], hi[u]) on teng[u]
+            part[u][:] = teng.mul(part[u], half) on teng[u]
+            mid[u][:] = teng.add(thr[u], part[u]) on teng[u]
+            few_below_u(ge[u], mag[u], mid[u], limit[u], d[u], cnt[u], zero, huge, one32, u)
+            thr[u][:] = teng.mul_max(mid[u], ge[u], thr[u]) on teng[u]
         }
+    }
+    for u in 0..teng_units {
+        thr[u][:] = teng.mul(thr[u], sign[u]) on teng[u]
     }
 
     buffer gt[teng_units] fp32[v_rows, n_cols]
@@ -202,13 +231,13 @@ def topk_select(
     buffer rem[teng_units] fp32[v_rows, 1]
     buffer over[teng_units] fp32[v_rows, n_cols]
     for u in 0..teng_units {
-        gt[u][:] = teng.sub(sc_bs[u], hi[u]) on teng[u]
+        gt[u][:] = teng.sub(sc_bs[u], thr[u]) on teng[u]
         gt[u][:] = teng.max(gt[u], zero) on teng[u]
         gt[u][:] = teng.mul_min(gt[u], huge, one32) on teng[u]
         gt[u][:] = teng.mul(gt[u], vmask[u]) on teng[u]
         n_gt[u][:] = teng.sum(gt[u]) on teng[u]
         rem[u][:] = teng.sub(kf, n_gt[u]) on teng[u]
-        ge_lo[u][:] = teng.sub(lo[u], sc_bs[u]) on teng[u]
+        ge_lo[u][:] = teng.sub(thr[u], sc_bs[u]) on teng[u]
         ge_lo[u][:] = teng.max(ge_lo[u], zero) on teng[u]
         ge_lo[u][:] = teng.mul_min(ge_lo[u], huge, one32) on teng[u]
         ge_lo[u][:] = teng.sub(one32, ge_lo[u]) on teng[u]
@@ -388,6 +417,7 @@ def run_pass(ramp, pass) {
     bound = load id_bound
     kf = load k_f
     kmh = load k_m_half
+    n_all = load all_cols
     sums = load running
     sf = load slots_f
     cf = load ctx_f
@@ -669,7 +699,7 @@ def run_pass(ramp, pass) {
 
             topk_select(
                 out_p, 0, scores, vmask, cand_j_m, has_k_off,
-                cols_pad, topk, take_k, topk_pad, kf, kmh, bound, 1,
+                cols_pad, n_all, topk, take_k, topk_pad, kf, kmh, bound, 1,
                 r0, one, one32, zero, half, nhalf, m_one, huge, ncap, shi, sums,
                 base_w, center_w, down_w, up_w
             )
@@ -822,7 +852,7 @@ def run_pass(ramp, pass) {
 
             topk_select(
                 out_p, 0, scores, vmask, ramp, has_k_off,
-                cols_pad, topk, take_k, topk_pad, kf, kmh, bound, 0,
+                cols_pad, n_all, topk, take_k, topk_pad, kf, kmh, bound, 0,
                 r0, one, one32, zero, half, nhalf, m_one, huge, ncap, shi, sums,
                 base_w, center_w, down_w, up_w
             )
@@ -830,6 +860,7 @@ def run_pass(ramp, pass) {
             if cand_topk > 0 {
                 ckf = load ck_f
                 ckmh = load ck_m_half
+                n_blks = load all_blks
                 bbound = load blk_bound
                 bsf = load bs_f
                 bsm1 = load bs_m1
@@ -942,7 +973,7 @@ def run_pass(ramp, pass) {
                 }
                 topk_select(
                     out_p, topk, blk_sc, blk_vm, ramp, has_k_off,
-                    blks_pad, cand_topk, take_ck, ctopk_pad, ckf, ckmh, bbound, 0,
+                    blks_pad, n_blks, cand_topk, take_ck, ctopk_pad, ckf, ckmh, bbound, 0,
                     r0, one, one32, zero, half, nhalf, m_one, huge, ncap, shi, sums,
                     base_w, center_w, down_w, up_w
                 )
