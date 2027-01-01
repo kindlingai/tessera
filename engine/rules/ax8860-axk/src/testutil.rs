@@ -339,6 +339,22 @@ pub fn check_ragged_kept(g: &Graph, port: usize, rule: &str, pins: Pins, tol: f6
         let sz = [(DimName::Seqs, 4), (DimName::Rows, sl.len() as u64)];
         assert!(p.step(&sz, &ins, &[rule]) < tol);
     }
+    // NaN in slot 3 stays there until position 0.
+    let mut p = make(pins.clone(), false);
+    for (bad, sl, ps) in [
+        (true, [3, 0, 3, 0], [0, 0, 1, 1]),
+        (false, [0, 3, 0, 3], [2, 0, 3, 1]),
+    ] {
+        let mut ins = id(&mut p, sl.to_vec(), ps.to_vec());
+        if bad {
+            let mut x = ins[0].floats().unwrap().to_vec();
+            let row = x.len() / 4;
+            x[..row].fill(f32::NAN);
+            ins[0] = Tensor::f32(ins[0].shape.clone(), x);
+        }
+        let sz = [(DimName::Seqs, 4), (DimName::Rows, 4)];
+        assert!(p.step(&sz, &ins, &[rule]) < tol);
+    }
     if !peek {
         return;
     }
@@ -386,7 +402,7 @@ fn rms_error(got: &[Vec<u8>], plan: &Plan, want: &[Tensor]) -> f64 {
         let (mut error, mut signal) = (0.0f64, 0.0f64);
         for (g, w) in out.slot.form.unpack_all(bytes).iter().zip(want) {
             // A masked value is -inf in both.
-            if w.is_infinite() && g == w {
+            if w.is_nan() || (w.is_infinite() && g == w) {
                 continue;
             }
             error += f64::from(g - w).powi(2);

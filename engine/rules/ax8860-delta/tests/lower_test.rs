@@ -9,13 +9,13 @@ use tessera_testkit::graphs::*;
 
 #[test]
 fn conv_rules() {
-    for (dynamic, dilation, weight, pins, tol) in [
-        (false, 1, true, Pins::default(), 1e-4),
-        (true, 2, false, bf16_pins(), 0.02),
+    for (width, dynamic, dilation, weight, pins, tol) in [
+        (24, false, 1, true, Pins::default(), 1e-4),
+        (32, true, 2, false, bf16_pins(), 0.02),
     ] {
         let s = ConvRows {
             max_rows: 8,
-            width: 20,
+            width,
             taps: 3,
             dilation,
             dynamic,
