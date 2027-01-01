@@ -52,9 +52,11 @@ on:
 permissions:
   contents: read
 
+# A push to main is not cancelled, so the full workspace tests finish and the
+# caches are saved. Newer pushes wait, and the newest replaces the others.
 concurrency:
   group: ${{ github.event_name == 'push' && 'macos-main' || format('macos-{0}-{1}', github.event_name, github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'pull_request' && github.run_attempt == 1) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 env:
   CARGO_TERM_COLOR: always
