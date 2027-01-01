@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -117,22 +118,8 @@ pub(super) struct SpanMeanReq {
     pub(super) stream: String,
 }
 
-#[derive(Deserialize)]
-pub(super) struct ExportReq {
-    pub(super) fit_id: u64,
-    pub(super) profile_name: String,
-    pub(super) base_manifest: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(super) struct PackReq {
-    pub(super) fit_id: u64,
-    pub(super) profile_name: String,
-    pub(super) out_path: String,
-    pub(super) base_manifest: Option<String>,
-}
-
 pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -153,7 +140,17 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
             content_len = v.trim().parse().unwrap_or(0);
         }
     }
-    let mut body = vec![0u8; content_len.min(16 << 20)];
+    if content_len > (16 << 20) {
+        let msg = br#"{"error":"payload exceeds 16 MiB"}"#;
+        let hdr = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            msg.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(msg);
+        return;
+    }
+    let mut body = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
         return;
     }
@@ -169,7 +166,7 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
                     .iter()
                     .find(|x| x.id == r.run_id)
                     .ok_or_else(|| format!("run_id {} not found", r.run_id))?;
-                let stream = Stream::parse(&r.stream);
+                let stream = Stream::parse(&r.stream)?;
                 let lo = r.span[0].min(run.tokens.len());
                 let hi = r.span[1].min(run.tokens.len()).max(lo);
                 if lo == hi {
@@ -221,15 +218,21 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
             if body.len() < 9 {
                 return Err("load_vector body too short".into());
             }
+            if body[0] > 2 {
+                return Err(format!("invalid mode code: {}", body[0]).into());
+            }
             let mode_code = body[0] as f32;
             let count = u32::from_le_bytes(body[1..5].try_into().unwrap()) as usize;
             let h = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
             if h != state.hidden {
                 return Err(format!("hidden mismatch: got {h}, want {}", state.hidden).into());
             }
+            if count > state.layers {
+                return Err(format!("layer count {count} exceeds {}", state.layers).into());
+            }
             let stride = 8 + h * 4;
-            if body.len() < 9 + count * stride {
-                return Err("truncated load_vector payload".into());
+            if body.len() != 9 + count * stride {
+                return Err("invalid load_vector payload length".into());
             }
             let mut layers = Vec::with_capacity(count);
             let mut alphas = Vec::with_capacity(count);
@@ -239,11 +242,32 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
                 let layer = u32::from_le_bytes(body[off..off + 4].try_into().unwrap());
                 let alpha = f32::from_le_bytes(body[off + 4..off + 8].try_into().unwrap());
                 off += 8;
+                if layer as usize >= state.layers {
+                    return Err(format!("layer {layer} out of range").into());
+                }
+                if let Some(&prev) = layers.last()
+                    && layer <= prev
+                {
+                    return Err("layers must be strictly ascending".into());
+                }
+                if !alpha.is_finite() || !(-4.0..=4.0).contains(&alpha) {
+                    return Err(format!("alpha {alpha} out of range").into());
+                }
                 let mut dir = Vec::with_capacity(h);
+                let mut norm2 = 0.0f64;
                 for &chunk in body[off..off + h * 4].as_chunks::<4>().0 {
-                    dir.push(f32::from_le_bytes(chunk));
+                    let v = f32::from_le_bytes(chunk);
+                    if !v.is_finite() {
+                        return Err("non-finite direction component".into());
+                    }
+                    norm2 += f64::from(v) * f64::from(v);
+                    dir.push(v);
                 }
                 off += h * 4;
+                let norm = norm2.sqrt();
+                if (norm - 1.0).abs() > 1e-2 {
+                    return Err(format!("direction norm {norm:.4} is not unit").into());
+                }
                 layers.push(layer);
                 alphas.push(alpha);
                 dirs.push(dir);
@@ -274,41 +298,6 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
         );
         let _ = stream.write_all(hdr.as_bytes());
         let _ = stream.write_all(&body_out);
-        return;
-    }
-    if matches!(
-        (method, path),
-        ("POST", "/export" | "/v1/steerprobe/export")
-    ) {
-        let out = serde_json::from_slice::<ExportReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| {
-                let (bytes, _, _, _) = state.build_safetensors(
-                    r.fit_id,
-                    &r.profile_name,
-                    r.base_manifest.as_deref(),
-                )?;
-                Ok((r.profile_name, bytes))
-            });
-        match out {
-            Ok((name, bytes)) => {
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}.safetensors\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    bytes.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&bytes);
-            }
-            Err(e) => {
-                let msg = serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default();
-                let hdr = format!(
-                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    msg.len()
-                );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(&msg);
-            }
-        }
         return;
     }
     let result: Result<Value, Error> = match (method, path) {
@@ -366,20 +355,25 @@ pub(super) fn handle_http(state: &mut State, mut stream: TcpStream) {
                 .map_err(Error::from)
                 .and_then(|r| state.run_algebra(r))
         }
-        ("POST", "/pack" | "/v1/steerprobe/pack") => serde_json::from_slice::<PackReq>(&body)
-            .map_err(Error::from)
-            .and_then(|r| state.pack(r)),
         _ => Err(format!("not found: {method} {path}").into()),
     };
-    let (code, payload) = match result {
-        Ok(v) => (200, serde_json::to_vec(&v).unwrap_or_default()),
-        Err(e) => (
-            400,
-            serde_json::to_vec(&json!({"error": e.to_string()})).unwrap_or_default(),
-        ),
+    let (status, payload) = match result {
+        Ok(v) => ("200 OK", serde_json::to_vec(&v).unwrap_or_default()),
+        Err(e) => {
+            let msg = e.to_string();
+            let code = if msg.contains("not found") {
+                "404 Not Found"
+            } else {
+                "400 Bad Request"
+            };
+            (
+                code,
+                serde_json::to_vec(&json!({"error": msg})).unwrap_or_default(),
+            )
+        }
     };
     let header = format!(
-        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
     );
     let _ = stream.write_all(header.as_bytes());

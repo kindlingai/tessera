@@ -12,12 +12,13 @@ pub(crate) enum Stream {
 }
 
 impl Stream {
-    pub(crate) fn parse(raw: &str) -> Self {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw {
-            "attn" => Self::Attn,
-            "ffn" => Self::Ffn,
-            "residual" => Self::Residual,
-            _ => Self::Combined,
+            "combined" => Ok(Self::Combined),
+            "attn" => Ok(Self::Attn),
+            "ffn" => Ok(Self::Ffn),
+            "residual" => Ok(Self::Residual),
+            other => Err(format!("unknown stream: {other}")),
         }
     }
 }

@@ -12,10 +12,7 @@ use crate::source::Source;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::time::Instant;
 use tessera_chat::{ChatSettings, Message, Template};
 use tessera_engine::comm::Transport;
@@ -77,7 +74,7 @@ struct State {
     fits: VecDeque<CachedFit>,
 }
 
-const MAX_RUNS: usize = 32;
+const MAX_RUN_BYTES: usize = 2 << 30;
 const MAX_FITS: usize = 16;
 const CMD_RUN: u8 = 1;
 const CMD_STEER: u8 = 2;
@@ -223,7 +220,11 @@ fn worker_loop(
                     &dirs,
                 )?;
             }
-            _ => return Ok(()),
+            other => {
+                return Err(
+                    format!("invalid control command {other:#x} (len={})", raw.len()).into(),
+                );
+            }
         }
     }
 }
@@ -256,8 +257,8 @@ impl State {
         if ids.is_empty() || ids.len() > self.max_len {
             return Err(format!("token count {} outside 1..={}", ids.len(), self.max_len).into());
         }
-        send_run(&mut self.control, ids, 0, 0.0, true)?;
         let feeds = inputs_at(self.runner.graph(), self.entry, ids, 0, 0.0, &mut self.ple)?;
+        send_run(&mut self.control, ids, 0, 0.0, true)?;
         let outputs =
             self.runner
                 .run_step(self.entry, &feeds, ids.len(), ids.len() - 1, 1, Wants::ALL)?;
@@ -314,7 +315,9 @@ impl State {
             attn,
             ffn,
         });
-        while self.runs.len() > MAX_RUNS {
+        let run_bytes = |r: &CachedRun| (r.attn.len() + r.ffn.len()) * 4;
+        while self.runs.len() > 2 && self.runs.iter().map(run_bytes).sum::<usize>() > MAX_RUN_BYTES
+        {
             self.runs.pop_front();
         }
         Ok(json!({
@@ -333,7 +336,6 @@ impl State {
             return Err("prompt exceeds max_len".into());
         }
         let budget = max_tokens.min(self.max_len - prompt_ids.len());
-        send_run(&mut self.control, prompt_ids, 0, scale, false)?;
         let feeds = inputs_at(
             self.runner.graph(),
             self.entry,
@@ -342,6 +344,7 @@ impl State {
             scale,
             &mut self.ple,
         )?;
+        send_run(&mut self.control, prompt_ids, 0, scale, false)?;
         let outs = self.runner.run_step(
             self.entry,
             &feeds,
@@ -358,7 +361,6 @@ impl State {
             }
             out_ids.push(next);
             let step_ids = [next];
-            send_run(&mut self.control, &step_ids, pos, scale, false)?;
             let f = inputs_at(
                 self.runner.graph(),
                 self.entry,
@@ -367,6 +369,7 @@ impl State {
                 scale,
                 &mut self.ple,
             )?;
+            send_run(&mut self.control, &step_ids, pos, scale, false)?;
             let o = self
                 .runner
                 .run_step(self.entry, &f, 1, pos as usize, 1, Wants::ALL)?;
@@ -439,7 +442,7 @@ impl State {
         let ra = self.get_run(req.run_a)?;
         let rb = self.get_run(req.run_b)?;
         let fit = req.fit_id.map(|id| self.get_fit(id)).transpose()?;
-        let stream = Stream::parse(&req.stream);
+        let stream = Stream::parse(&req.stream)?;
         let (ta, tb) = (ra.tokens.len(), rb.tokens.len());
         let len = ta.min(tb);
         let off_a = if req.align == "start" { 0 } else { ta - len };
@@ -496,7 +499,7 @@ impl State {
         {
             return Err("index out of bounds".into());
         }
-        let stream = Stream::parse(&req.stream);
+        let stream = Stream::parse(&req.stream)?;
         let va = ra.vec(req.tok_a, req.layer, stream);
         let vb = rb.vec(req.tok_b, req.layer, stream);
         let mut out = json!({
@@ -517,7 +520,7 @@ impl State {
 
     fn fit_set(&mut self, req: FitReq) -> Result<Value, Error> {
         let (h, l_cnt) = (self.hidden, self.layers);
-        let stream = Stream::parse(req.stream.as_deref().unwrap_or("combined"));
+        let stream = Stream::parse(req.stream.as_deref().unwrap_or("combined"))?;
         let svd_rank = req.svd_rank.unwrap_or(0);
         let mut sum_pos = vec![0.0f64; l_cnt * h];
         let mut sum_neg = vec![0.0f64; l_cnt * h];
@@ -723,90 +726,6 @@ impl State {
         }
         Ok(resp)
     }
-
-    fn build_safetensors(
-        &self,
-        fit_id: u64,
-        profile_name: &str,
-        base_manifest: Option<&str>,
-    ) -> Result<(Vec<u8>, String, usize, String), Error> {
-        let fit = self.get_fit(fit_id)?;
-        if fit.layers.is_empty() {
-            return Err("no selected layers to pack".into());
-        }
-        let mut payload = Vec::with_capacity(fit.layers.len() * self.hidden * 4);
-        for vec in &fit.dirs {
-            let n = norm_f64(vec);
-            let inv = if n > 0.0 { 1.0 / n } else { 1.0 };
-            for &x in vec {
-                payload.extend_from_slice(&((f64::from(x) * inv) as f32).to_le_bytes());
-            }
-        }
-        let payload_sha = sha256_hex(&payload);
-        let model_id = if let Some(base) = base_manifest {
-            read_base_model(PathBuf::from(base))?
-        } else {
-            let zero = "0".repeat(64);
-            json!({
-                "name": self.model_name, "revision": "local", "tokenizer_revision": "local",
-                "weight_set": self.weight_set.clone().unwrap_or_else(|| zero.clone()),
-                "chat_template_sha256": self.chat_sha.clone().unwrap_or(zero),
-                "hidden_size": self.hidden, "layer_count": self.layers,
-            })
-        };
-        let ds_sha = sha256_hex(profile_name.as_bytes());
-        let manifest = json!({
-            "schema_version": 1, "profile_name": profile_name, "model": model_id,
-            "scope": fit.scope, "mode": fit.mode, "layers": fit.layers, "alphas": fit.alphas,
-            "directions": {
-                "file": "directions.f32", "dtype": "float32-le",
-                "byte_count": payload.len(), "sha256": payload_sha,
-            },
-            "provenance": {
-                "extraction_tool": "tesserax steer-probe", "extraction_commit": "local",
-                "dataset_manifests": {"train": ds_sha, "validation": ds_sha, "final": ds_sha},
-                "family": "per-layer", "direction_layer": null,
-            }
-        });
-        let manifest_text = format!("{}\n", serde_json::to_string_pretty(&manifest)?);
-        let manifest_sha = sha256_hex(manifest_text.as_bytes());
-        let header = json!({
-            "__metadata__": {
-                "format": "tessera-steering-profile-v1",
-                "manifest_sha256": manifest_sha,
-                "tessera_manifest": manifest_text,
-            },
-            "directions": {
-                "dtype": "F32", "shape": [fit.layers.len(), self.hidden],
-                "data_offsets": [0, payload.len()],
-            }
-        });
-        let mut hdr = serde_json::to_vec(&header)?;
-        while !hdr.len().is_multiple_of(8) {
-            hdr.push(b' ');
-        }
-        let mut bytes = Vec::with_capacity(8 + hdr.len() + payload.len());
-        bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&hdr);
-        bytes.extend_from_slice(&payload);
-        Ok((bytes, manifest_sha, fit.layers.len(), fit.mode.clone()))
-    }
-
-    fn pack(&self, req: PackReq) -> Result<Value, Error> {
-        let (bytes, sha, count, mode) =
-            self.build_safetensors(req.fit_id, &req.profile_name, req.base_manifest.as_deref())?;
-        let out = PathBuf::from(&req.out_path);
-        if let Some(p) = out.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        let mut f = File::create(&out)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
-        Ok(json!({
-            "path": req.out_path, "bytes": bytes.len(),
-            "manifest_sha256": sha, "layers_count": count, "mode": mode,
-        }))
-    }
 }
 
 fn argmax_last(logits: &[f32], rows: usize) -> u32 {
@@ -821,23 +740,6 @@ fn argmax_last(logits: &[f32], rows: usize) -> u32 {
         }
     }
     best_i as u32
-}
-
-fn read_base_model(path: PathBuf) -> Result<Value, Error> {
-    let data = std::fs::read(&path)?;
-    if path.extension().and_then(|s| s.to_str()) == Some("safetensors") && data.len() > 8 {
-        let hlen = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
-        let hdr: Value = serde_json::from_slice(&data[8..8 + hlen])?;
-        let meta = &hdr["__metadata__"];
-        let raw = meta["tessera_manifest"]
-            .as_str()
-            .or_else(|| meta["gr8_manifest"].as_str())
-            .ok_or("missing manifest in safetensors")?;
-        let m: Value = serde_json::from_str(raw)?;
-        return Ok(m["model"].clone());
-    }
-    let m: Value = serde_json::from_slice(&data)?;
-    Ok(m["model"].clone())
 }
 
 impl Run<Source> for SteerProbe {
@@ -944,7 +846,7 @@ impl Run<Source> for SteerProbe {
             .unwrap_or("model")
             .to_string();
 
-        let host = self.host.unwrap_or_else(|| "0.0.0.0".into());
+        let host = self.host.unwrap_or_else(|| "127.0.0.1".into());
         let port = self.port.unwrap_or(8089) as u16;
         let listener = TcpListener::bind((host.as_str(), port))?;
         eprintln!(
