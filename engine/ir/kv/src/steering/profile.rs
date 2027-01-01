@@ -376,7 +376,7 @@ impl Profile {
         )
     }
 
-    /// Encodes this profile into a validated `tessera-steering-profile-v1` safetensors blob.
+    /// Encodes this profile as a safetensors blob.
     pub fn encode_safetensors(
         &self,
         model_name: &str,
