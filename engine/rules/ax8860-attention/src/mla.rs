@@ -1,9 +1,10 @@
 //! Extended attention lowering rule for the NPU.
 
 use crate::attention::places;
+use crate::dual_attend::byte_values;
 use crate::rope_util::exact_offset;
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, LACKS, fp32_flag, pick_cores};
+use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::{Mask, Op, View};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
 
@@ -12,6 +13,12 @@ static KERNEL: Axk = Axk::including(include_str!("mla.axk"), ATTEND_INCLUDES);
 const WIDTH_STEP: usize = 16;
 /// Limit for exact 24-bit ID decoding.
 const MAX_ID: usize = 1 << 23;
+/// OCM bytes of one core.
+const OCM_BYTES: usize = 7 << 20;
+/// Least program bytes of one job.
+const JOB_BYTES: usize = 64;
+/// Larger than each position. Its words are exact in fp32.
+const FAR: f32 = 33_554_432.0;
 /// Width of one dynamic relative-bias window load.
 const REL_DYN_W: usize = 144;
 /// Maximum static relative-bias window width for one conv pass.
@@ -19,16 +26,20 @@ const REL_STATIC_MAX: usize = 384;
 
 tessera_lower::knob_table! {
     kernel "ax8860_mla" as MlaTune;
-    // Products of one segment, if OCM has space.
-    products = 16, knob 1..=1024;
+    // Products of one run, if OCM has space.
+    products = 24, knob 1..=1024;
     // Most rows of one pass.
     rows = 64, knob 1..=u32::MAX as u64;
     // Most rows of one pass when relative bias is present.
     rel_rows = 4, knob 1..=u32::MAX as u64;
     // Minimum heads to split across cores.
     core_heads = 4, knob 1..=1024;
-    // Minimum rows to split across cores.
+    // Minimum rows of several slots to split across cores.
     core_rows = 4, knob 1..=1024;
+    // Minimum rows of one slot to split across cores.
+    slot_rows = 40, knob 1..=1024;
+    // Least score and value elements for each vector unit.
+    unit_work = 6144, knob 1..=u32::MAX as u64;
     // Split rows across cores instead of heads.
     by_row = 1, knob 0..=1;
     // Maximum cores for one launch.
@@ -187,6 +198,51 @@ fn parse_shapes(tree: &Tree, node_t: T, sliced_out: usize) -> Option<Shapes> {
             whole_step: Some(whole_step),
             from: vec![q, k, v],
         })
+    }
+}
+
+impl Shapes {
+    /// Bank offsets, keys, slot and stop flag of each tile.
+    fn tiles(&self, [key_bytes, value_bytes]: [usize; 2], sb_stride: usize) -> Option<Vec<i32>> {
+        let per_slot = self.keys.div_ceil(PRODUCT_KEYS);
+        let bits = |v: usize| i32::try_from((v as f32).to_bits()).ok();
+        let bytes = |rows: usize, row: usize| i32::try_from(rows.checked_mul(row)?).ok();
+        let mut words = Vec::new();
+        for slot in 0..self.seqs {
+            for tile in 0..per_slot {
+                let new = tile * PRODUCT_KEYS;
+                let first = new.min(self.keys.saturating_sub(PRODUCT_KEYS));
+                let row = slot * self.context + first;
+                words.extend([
+                    bytes(row, self.kv_heads * self.k_width * key_bytes)?,
+                    bytes(row, self.kv_heads * self.v_width * value_bytes)?,
+                    bytes(slot * sb_stride + first, self.kv_heads * 4)?,
+                    bits(first)?,
+                    bits(slot)?,
+                    bits(new)?,
+                    bits(PRODUCT_KEYS.min(self.keys - new))?,
+                    0,
+                ]);
+            }
+        }
+        // The keys of an end row are out of range.
+        let first = if self.ring_kv { -FAR } else { FAR };
+        let end = [
+            0,
+            0,
+            0,
+            first.to_bits() as i32,
+            0,
+            FAR.to_bits() as i32,
+            0,
+            1,
+        ];
+        let rows = (self.seqs * per_slot).next_multiple_of(8) + 1;
+        words.resize(rows * end.len(), 0);
+        for row in words.chunks_mut(end.len()).skip(self.seqs * per_slot) {
+            row.copy_from_slice(&end);
+        }
+        Some(words)
     }
 }
 
@@ -358,7 +414,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let listed = usize::from(a.ragged);
     let tune = MlaTune::at(&tree.knobs, plan_target(tree, sh.batch));
     let head_cores = pick_cores(sh.heads, tune.core_heads(), tune.max_cores());
-    let row_cores = pick_cores(sh.batch, tune.core_rows(), tune.max_cores());
+    // Rows of different slots read different keys.
+    let least_rows = if sh.seqs > 1 {
+        tune.core_rows()
+    } else {
+        tune.slot_rows()
+    };
+    let row_cores = pick_cores(sh.batch, least_rows, tune.max_cores());
     let want_row = a.ragged && tune.by_row() != 0 && row_cores > 1;
     // Each row reads only its window of the kept keys.
     let near = if sh.window == 0 || a.picked {
@@ -366,11 +428,17 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     } else {
         seen.min(sh.window + PRODUCT_KEYS)
     };
-    let max_prods = near.div_ceil(PRODUCT_KEYS).min(tune.products());
+    let near_tiles = near.div_ceil(PRODUCT_KEYS);
+    let least_runs = near_tiles.div_ceil(tune.products());
     let max_pass_rows = if a.rel_bias {
         tune.rows().min(tune.rel_rows())
     } else {
         tune.rows()
+    };
+    let tile_words = if a.picked {
+        None
+    } else {
+        Some(sh.tiles([2 + 2 * fk, 2 + 2 * fv], ex.sb_stride)?)
     };
     let compile_mode = |nc: usize, br: usize| {
         if a.picked
@@ -378,7 +446,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             && !(sh.kv_heads.is_multiple_of(8) && (br == 1 || sh.kv_heads.is_multiple_of(nc * 8)))
             && !exact_offset(sh.seqs.saturating_mul(sh.most), sh.kv_heads * 4)
         {
-            return None;
+            return Vec::new();
         }
         let params = [
             ("n_cores", nc),
@@ -410,6 +478,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("fp32_sinks", ex.fp32_sinks),
             ("fp32_rel", ex.fp32_rel),
             ("fp32_out", fo),
+            ("unit_work", tune.unit_work()),
         ];
         let own_r = if br == 1 {
             sh.batch.div_ceil(nc)
@@ -417,73 +486,103 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             sh.batch
         };
         let own_h = if br == 1 { sh.heads } else { sh.heads / nc };
-        let tiles = sh.keys.div_ceil(PRODUCT_KEYS);
-        let rel_tile = if !a.rel_bias {
+        let rel_posts = if !a.rel_bias {
             0
         } else if ex.rel_dyn == 1 {
             38 + 4 * ex.fp32_rel + own_h
         } else {
             8 + ex.fp32_rel + own_h
         };
-        let rel_posts = own_r
-            .saturating_mul(sh.seqs)
-            .saturating_mul(tiles)
-            .saturating_mul(rel_tile);
-        let min_blocks = sh.keys.div_ceil(max_prods * PRODUCT_KEYS);
-        let pass_posts = 9 + sh.seqs
-            * min_blocks
-            * (14 + usize::from(a.rel_bias || a.slot_bias) * (4 + 2 * own_h));
+        // Least writes of the busiest unit for each pass.
+        let pass_posts = 23 + usize::from(a.rel_bias || a.slot_bias) * (4 + 2 * own_h);
         let mut r = if a.picked {
             1
         } else {
             own_r.min(max_pass_rows)
         };
+        // Limits are the 16-bit sync counter and the OCM.
+        let most_posts = (OCM_BYTES / (JOB_BYTES * nc)).min(u16::MAX as usize);
+        let mut hits = Vec::new();
+        let mut best = usize::MAX;
         while r > 0 {
-            if !a.picked {
-                // The hardware sync counter is 16-bit (`u16::MAX` posts per unit).
-                let posts = own_r
-                    .div_ceil(r)
-                    .saturating_mul(pass_posts)
-                    .saturating_add(rel_posts);
-                if posts > u16::MAX as usize {
-                    break;
-                }
-            }
-            let mut consts = vec![("scale", Const::Value(a.scale))];
+            let mut consts = vec![
+                ("scale", Const::Value(a.scale)),
+                ("byte_values", Const::Words(byte_values())),
+            ];
             if let Some(step) = sh.whole_step {
                 let words = places(sh.batch, sh.queries, step, r);
                 consts.push(("places", Const::Words(words)));
             }
+            if let Some(words) = &tile_words {
+                consts.push(("tile_tbl", Const::Words(words.clone())));
+            }
             let mut p = params.to_vec();
             p.push(("rows", r));
-            if let Some(hit) = KERNEL.largest_with(tree, &p, &consts, "products", max_prods) {
-                return Some(hit);
+            p.push(("products", 0));
+            let mut runs = least_runs;
+            // Half the rows must need half the runs.
+            while runs <= best / 2 {
+                let products = near_tiles.div_ceil(runs);
+                p.last_mut().expect("has products").1 = products;
+                let passes = own_r.div_ceil(r).saturating_mul(pass_posts);
+                let posts = passes.saturating_add((own_r * products).saturating_mul(rel_posts));
+                let fits = a.picked || posts <= most_posts;
+                let text = fits.then(|| KERNEL.exact_with(tree, &p, &consts));
+                if let Some(text) = text.flatten() {
+                    best = runs;
+                    // The rows of a pass are in `banks` slots.
+                    let banks = (r * sh.seqs.min(sh.batch)).div_ceil(sh.batch);
+                    hits.push((text, (banks * near_tiles).div_ceil(products)));
+                } else if products == 1 {
+                    break;
+                } else {
+                    runs = near_tiles.div_ceil(products - 1);
+                }
+            }
+            if best == least_runs {
+                break;
             }
             r /= 2;
         }
-        None
+        hits
     };
-    let by_row = want_row.then(|| compile_mode(row_cores, 1)).flatten();
-    let (text, _) = by_row.or_else(|| compile_mode(head_cores, 0))?;
+    let mut hits = if want_row {
+        compile_mode(row_cores, 1)
+    } else {
+        Vec::new()
+    };
+    if hits.is_empty() {
+        hits = compile_mode(head_cores, 0);
+    }
 
     let reads: Vec<_> = sh.from.iter().map(|&t| tree.node(t).form).collect();
     let len = sh.batch * sh.heads * sh.out_width;
-    let kernel = AxKernel {
-        name: "ax8860_mla",
-        text,
-        sizes: vec![
-            sh.batch,
-            sh.heads,
-            sh.kv_heads,
-            sh.k_width,
-            sh.out_width,
-            seen,
-        ],
-        work: sh.batch * sh.heads * seen * (sh.k_width + sh.out_width),
-        reads,
-        writes: vec![outer.form],
-    };
-    Some(vec![Draft::new(kernel, sh.from, len)])
+    let mut drafts = Vec::new();
+    for (choice, (text, passes)) in (0..).zip(hits) {
+        let kernel = KeptKernel {
+            base: AxKernel {
+                name: "ax8860_mla",
+                text,
+                sizes: vec![
+                    sh.batch,
+                    sh.heads,
+                    sh.kv_heads,
+                    sh.k_width,
+                    sh.out_width,
+                    seen,
+                ],
+                work: sh.batch * sh.heads * seen * (sh.k_width + sh.out_width),
+                reads: reads.clone(),
+                writes: vec![outer.form],
+            },
+            kept_out: KeptOut::None,
+            skip_tail: 0,
+            passes,
+            commit_text: None,
+        };
+        drafts.push(Draft::new(kernel, sh.from.clone(), len).choice(choice));
+    }
+    Some(drafts)
 }
 
 tessera_lower::rule!("ax8860_mla", propose, lacks = LACKS);

@@ -23,6 +23,7 @@ pub(crate) const BEAT_BYTES: usize = 32;
 /// Common `.axk` includes shared by attention kernels.
 pub(crate) const ATTEND_INCLUDES: &[(&str, &str)] = &[
     ("ids.axk", IDS_AXK),
+    ("byte_ids.axk", include_str!("byte_ids.axk")),
     ("attend_common.axk", include_str!("attend_common.axk")),
     ("int_math.axk", INT_MATH_AXK),
 ];

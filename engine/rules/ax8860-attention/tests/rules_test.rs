@@ -226,10 +226,10 @@ fn attends_mla_rows() {
         let w = rk(&g, &[], &mut Store::default(), 0, &x).unwrap();
         assert!(diff(&y, w[0].floats().unwrap()) < 0.005);
     }
-    let (g5, s5) = (fwd(8, 512, 160, Causal), [(Rows, 512), (Context, 512)]);
+    let (g5, s5) = (fwd(8, 2048, 160, Causal), [(Rows, 2048), (Context, 2048)]);
     assert!(up(&gs, &sb(2, 16), &[Context], &d1).is_err() && up(&g5, &s5, &[], &d1).is_err());
     let many = slot_bias_step([16, 1, 512], 512, 0.125, true);
-    assert!(up(&many, &[(Seqs, 1), s5[0], s5[1]], &[], &d1).is_ok());
+    assert!(up(&many, &[(Seqs, 1), (Rows, 512), (Context, 512)], &[], &d1).is_ok());
 }
 
 fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {

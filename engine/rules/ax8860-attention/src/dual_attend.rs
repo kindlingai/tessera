@@ -77,7 +77,7 @@ fn load(k: &DualKernel, len: usize) -> Option<Load> {
 }
 
 /// Two bf16 numbers in each word, from 0 to 255.
-fn byte_values() -> Vec<i32> {
+pub(crate) fn byte_values() -> Vec<i32> {
     let high = |n: u16| f32::from(n).to_bits() >> 16;
     let word = |n: u16| high(2 * n) | high(2 * n + 1) << 16;
     (0..128).map(|n| word(n).cast_signed()).collect()
