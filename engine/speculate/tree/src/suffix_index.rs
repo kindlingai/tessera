@@ -151,6 +151,7 @@ struct SuffixSam {
     small: Vec<Vec<(u32, u32)>>,
     maps: Vec<HashMap<u32, u32>>,
     last: u32,
+    last_len: u32,
 }
 
 impl Default for SuffixSam {
@@ -166,6 +167,7 @@ impl SuffixSam {
             small: Vec::new(),
             maps: Vec::new(),
             last: 0,
+            last_len: 0,
         }
     }
 
@@ -182,7 +184,7 @@ impl SuffixSam {
         }
         self.small.clear();
         self.maps.clear();
-        self.last = 0;
+        (self.last, self.last_len) = (0, 0);
     }
 
     fn memory_bytes(&self) -> usize {
@@ -300,6 +302,8 @@ impl SuffixSam {
 
     fn extend_capped(&mut self, tok: u32, pos: u32, max_states: usize) {
         if self.nodes.len() + 2 > max_states {
+            let (v, len) = self.walk_from(self.last, self.last_len as usize, &[tok]);
+            (self.last, self.last_len) = (v, len as u32);
             return;
         }
         let cur = self.nodes.len() as u32;
@@ -331,11 +335,10 @@ impl SuffixSam {
                 self.record_pos(parent, pos);
             }
         }
-        self.last = cur;
+        (self.last, self.last_len) = (cur, len);
     }
 
-    fn walk(&self, mut v: u32, seq: &[u32]) -> (u32, usize) {
-        let mut cur_len = self.nodes[v as usize].len as usize;
+    fn walk_from(&self, mut v: u32, mut cur_len: usize, seq: &[u32]) -> (u32, usize) {
         for &tok in seq {
             while v != 0 && self.edge_get(v, tok).is_none() {
                 v = self.nodes[v as usize].link;
@@ -366,7 +369,7 @@ impl SuffixSam {
         if nh == 0 || nt <= min_len || self.nodes.len() <= 1 {
             return None;
         }
-        let (mut v, mut cur_len) = self.walk(self.last, extra);
+        let (mut v, mut cur_len) = self.walk_from(self.last, self.last_len as usize, extra);
         let max_pos = if extra.is_empty() { nh - 1 } else { nh };
         let (mut best, mut tie_hops): (Option<SamMatch>, u32) = (None, 0);
         while v != 0 && v != NONE && cur_len >= min_len {
@@ -439,7 +442,7 @@ impl SuffixSam {
         if self.nodes.len() <= 1 || seq.len() < min_len {
             return None;
         }
-        let (mut v, mut cur_len) = self.walk(0, seq);
+        let (mut v, mut cur_len) = self.walk_from(0, 0, seq);
         let mut best: Option<(usize, usize)> = None;
         while v != 0 && v != NONE && cur_len >= min_len {
             let n = &self.nodes[v as usize];
@@ -791,3 +794,6 @@ impl SuffixIndex {
         out
     }
 }
+
+#[cfg(test)]
+mod sam_test;
