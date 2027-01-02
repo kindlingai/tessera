@@ -275,7 +275,7 @@ fn pick_launch(
 
 /// Matched wide-residual stream norm geometry for activation-prep folds.
 #[derive(Clone, Copy, Debug)]
-enum WideNormKind {
+pub enum WideNormKind {
     ReadNorm(f32),
     WriteReadNorm {
         w_scale: f32,
@@ -296,7 +296,7 @@ enum WideNormKind {
 }
 
 impl WideNormKind {
-    fn tag(self) -> (u8, bool) {
+    pub fn tag(self) -> (u8, bool) {
         match self {
             Self::ReadNorm(_) => (0, false),
             Self::WriteReadNorm { emit, .. } => (1, emit),
@@ -304,7 +304,7 @@ impl WideNormKind {
         }
     }
 
-    fn input_count(self) -> usize {
+    pub fn input_count(self) -> usize {
         match self {
             Self::ReadNorm(_) => 3,
             Self::WriteReadNorm { .. } => 6,
@@ -312,7 +312,7 @@ impl WideNormKind {
         }
     }
 
-    fn norm_bit(self) -> u8 {
+    pub fn norm_bit(self) -> u8 {
         match self {
             Self::ReadNorm(_) => 3,
             Self::WriteReadNorm { .. } => 6,
@@ -320,7 +320,7 @@ impl WideNormKind {
         }
     }
 
-    fn emit_bit(self) -> Option<u8> {
+    pub fn emit_bit(self) -> Option<u8> {
         match self {
             Self::WriteReadNorm { emit: true, .. } => Some(7),
             Self::WriteReadNorm2 { emit: true, .. } => Some(10),
@@ -328,11 +328,15 @@ impl WideNormKind {
         }
     }
 
-    fn is_dual(self) -> bool {
+    pub fn has_write(self) -> bool {
+        !matches!(self, Self::ReadNorm(_))
+    }
+
+    pub fn is_dual(self) -> bool {
         matches!(self, Self::WriteReadNorm2 { .. })
     }
 
-    fn extra_nodes(self) -> (Option<T>, Option<T>) {
+    pub fn extra_nodes(self) -> (Option<T>, Option<T>) {
         match self {
             Self::ReadNorm(_) => (None, None),
             Self::WriteReadNorm { write_id, emit, .. } => (None, emit.then_some(write_id)),
@@ -345,7 +349,7 @@ impl WideNormKind {
         }
     }
 
-    fn params(self) -> (bool, f32, f32, f32, f32) {
+    pub fn params(self) -> (bool, f32, f32, f32, f32) {
         match self {
             Self::ReadNorm(eps) => (false, 0.0, 0.0, eps, 0.0),
             Self::WriteReadNorm {
@@ -366,7 +370,7 @@ impl WideNormKind {
         }
     }
 
-    fn output_bf16(self, output: usize, keep_norm: bool, bf16: u16) -> Option<bool> {
+    pub fn output_bf16(self, output: usize, keep_norm: bool, bf16: u16) -> Option<bool> {
         let mut slot = 1usize;
         if keep_norm {
             if output == slot {
@@ -388,13 +392,13 @@ impl WideNormKind {
 
 /// Shared graph match for wide-residual RMSNorm fused into activation prep.
 #[derive(Clone, Debug)]
-struct WideNormMatch {
-    kind: WideNormKind,
-    rows: usize,
-    streams: usize,
-    dim: usize,
-    reads: Vec<T>,
-    bf16: u16,
+pub struct WideNormMatch {
+    pub kind: WideNormKind,
+    pub rows: usize,
+    pub streams: usize,
+    pub dim: usize,
+    pub reads: Vec<T>,
+    pub bf16: u16,
 }
 
 /// Finds a sibling wide-read norm with no early users.
@@ -438,7 +442,13 @@ fn sibling_norm_read(
 }
 
 /// Matches a wide-residual RMSNorm eligible for `outer_at`.
-fn match_wide_norm(tree: &Tree, at: T, outer_at: T, m: usize, k: usize) -> Option<WideNormMatch> {
+pub fn match_wide_norm(
+    tree: &Tree,
+    at: T,
+    outer_at: T,
+    m: usize,
+    k: usize,
+) -> Option<WideNormMatch> {
     let end = tree.node(at);
     let Term::Stage(Stage::RmsNorm { eps }) = end.term else {
         return None;

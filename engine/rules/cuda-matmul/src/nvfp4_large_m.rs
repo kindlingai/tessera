@@ -1,7 +1,7 @@
 //! Persistent warp-specialized NVFP4 large-M prefill GEMM for Blackwell.
 
-use crate::nvfp4::{PackMode, nv4_tune, pack_draft};
-use crate::nvfp4_fuse::try_fused_pack;
+use crate::nvfp4::PackMode;
+use crate::nvfp4_fuse::{tiled_pack_cfg, try_fused_pack_covered};
 use tessera_cuda_linear::check_grid;
 use tessera_device::{Backend, cuda_rule, match_matmul, needs};
 use tessera_graph::Order;
@@ -22,23 +22,16 @@ tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m_glu.cuh");
 tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m_conv.cuh");
 tessera_lower::kernel_header!("cuda-matmul", "nvfp4_large_m.cu");
 
-/// Minimum token rows to engage large-M or small-tail kernels.
-pub(crate) const MIN_ROWS: usize = 65;
-/// Upper row bound for the 2-CTA/SM 128x64x128 small-tail specialization.
-pub(crate) const TAIL_MAX_ROWS: usize = 256;
-/// Minimum output columns to amortize persistent warp-specialization.
-pub(crate) const MIN_N: usize = 512;
-/// Minimum output tiles so persistent warp-specialization amortizes launch overhead.
-pub(crate) const MIN_TILES: usize = 16;
-pub(crate) const MIN_TAIL_TILES: usize = 32;
-/// Dynamic SMEM sizes matching `static_assert(sizeof(...))` in `nvfp4_large_m.cu`.
-pub(crate) const SMEM_STD: usize = 90_752;
-pub(crate) const SMEM_STREAM: usize = 94_336;
+#[cfg(test)]
+pub(crate) use tessera_device::nvfp4_shadow::use_tiled_align;
+pub(crate) use tessera_device::nvfp4_shadow::{
+    LM_MIN_N as MIN_N, LM_MIN_ROWS as MIN_ROWS, LM_MIN_TILES as MIN_TILES,
+    LM_TAIL_THREADS as TAIL_THREADS, LM_THREADS as THREADS, LargeMCfg, is_blackwell,
+    stream_weights, tile_count,
+};
+/// Dynamic SMEM sizes matching `nvfp4_large_m.cu`.
 pub(crate) const SMEM_CONV: usize = 92_800;
-pub(crate) const SMEM_TAIL: usize = 47_232;
 pub(crate) const SMEM_GLU_PACK: usize = 99_456;
-pub(crate) const THREADS: usize = 384;
-pub(crate) const TAIL_THREADS: usize = 256;
 const LOCAL: &[(&str, &str)] = &[
     ("nvfp4_common.cuh", super::nvfp4::NVFP4_COMMON_CUH),
     ("nvfp4_large_m_glu.cuh", GLU_SRC),
@@ -46,196 +39,16 @@ const LOCAL: &[(&str, &str)] = &[
 ];
 
 tessera_device::device_module!(
-    nv4_lm_cuda,
+    pub(crate) nv4_lm_cuda,
     pub(crate) nv4_lm_source_with = Cuda("nvfp4_large_m.kernel", SRC, LOCAL)
 );
-
-pub(crate) fn is_blackwell(chip: &str) -> bool {
-    matches!(chip, "sm_120" | "sm_120a" | "sm_121" | "sm_121a")
-}
-
-pub(crate) fn tile_count(m: usize, n: usize) -> usize {
-    m.div_ceil(256).saturating_mul(n.div_ceil(128))
-}
-
-pub(crate) fn tail_tile_count(m: usize, n: usize) -> usize {
-    m.div_ceil(128).saturating_mul(n.div_ceil(64))
-}
-
-pub(crate) fn use_tail_128x64(m: usize) -> bool {
-    (MIN_ROWS..=TAIL_MAX_ROWS).contains(&m)
-}
 
 pub(crate) fn glu_pack_tile_count(m: usize, n: usize) -> usize {
     m.div_ceil(256).saturating_mul(n.div_ceil(64))
 }
 
-pub(crate) fn use_tiled_align(
-    chip: &str,
-    m: usize,
-    k: usize,
-    scale: Option<f32>,
-    n: usize,
-) -> bool {
-    let (tiles, min_tiles) = if use_tail_128x64(m) {
-        (tail_tile_count(m, n), MIN_TAIL_TILES)
-    } else {
-        (tile_count(m, n), MIN_TILES)
-    };
-    is_blackwell(chip)
-        && scale.is_some()
-        && m >= MIN_ROWS
-        && n >= MIN_N
-        && k.is_multiple_of(64)
-        && tiles >= min_tiles
-}
-
-pub(crate) fn stream_weights(m: usize, k: usize, units: usize) -> bool {
-    // Stream weights on small-L2 parts so activations stay L2-resident.
-    k >= 12_288 && m <= 2048 && units <= 64
-}
-
 pub(crate) fn pack_dyn_smem(mode: PackMode, k: usize, bf: bool) -> usize {
-    if mode != PackMode::DynTiled {
-        return 0;
-    }
-    if bf {
-        if (4097..=8192).contains(&k) {
-            k.div_ceil(8) * 16
-        } else {
-            0
-        }
-    } else if (2049..=8192).contains(&k) {
-        k.div_ceil(4) * 16
-    } else {
-        0
-    }
-}
-
-/// Launch parameters for persistent NVFP4 large-M GEMM.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LargeMCfg {
-    pub stream_w: bool,
-    pub tail: bool,
-    pub ctas: usize,
-}
-
-impl LargeMCfg {
-    /// Plans a persistent large-M or small-tail launch when eligible.
-    pub fn plan(
-        chip: &str,
-        units: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-        scale: Option<f32>,
-    ) -> Option<Self> {
-        if !use_tiled_align(chip, m, k, scale, n) {
-            return None;
-        }
-        let tail = use_tail_128x64(m);
-        let tiles = if tail {
-            tail_tile_count(m, n)
-        } else {
-            tile_count(m, n)
-        };
-        u32::try_from(tiles).ok()?;
-        let sms = units.max(1);
-        let ctas = if tail {
-            tiles.min(sms.saturating_mul(2))
-        } else {
-            tiles.min(sms)
-        };
-        let cfg = Self {
-            stream_w: tail || stream_weights(m, k, sms),
-            tail,
-            ctas,
-        };
-        check_grid(cfg.grid())?;
-        Some(cfg)
-    }
-
-    /// CUDA kernel entry symbol for this configuration.
-    pub fn entry(self) -> &'static str {
-        if self.tail {
-            "tessera_nvfp4_tail_128x64"
-        } else {
-            "tessera_nvfp4_large_m"
-        }
-    }
-
-    /// Threads per CTA for this configuration.
-    pub fn threads(self) -> usize {
-        if self.tail { TAIL_THREADS } else { THREADS }
-    }
-
-    /// Dynamic shared memory bytes for this configuration.
-    pub fn dyn_smem(self) -> usize {
-        if self.tail {
-            SMEM_TAIL
-        } else if self.stream_w {
-            SMEM_STREAM
-        } else {
-            SMEM_STD
-        }
-    }
-
-    /// Persistent 1D launch grid for this configuration.
-    pub fn grid(self) -> Shape {
-        Shape::grid((self.ctas, 1), self.threads())
-    }
-
-    /// Hardware capabilities and dynamic shared memory requirements.
-    pub fn needs(self) -> Needs {
-        Needs {
-            bf16_tile: true,
-            mxfp8_tile: true,
-            dynamic_shared: self.dyn_smem(),
-            ..needs(Backend::Cuda, 0, self.threads())
-        }
-    }
-
-    /// Compiled CUDA source with `NV4LM_*` specialization defines.
-    pub fn source(self, multi: bool) -> Source {
-        let mut defs = vec![
-            ("NV4LM_MULTI", usize::from(multi)),
-            ("NV4LM_STREAM_W", usize::from(self.stream_w)),
-        ];
-        if self.tail {
-            defs.push(("NV4LM_TAIL", 1));
-        }
-        nv4_lm_source_with(self.entry(), defs)
-    }
-
-    /// Estimated memory and compute traffic for one launch.
-    pub fn traffic(self, m: usize, n: usize, k: usize, y_bf16: bool, weight_bytes: usize) -> Load {
-        let y = if y_bf16 { 2 } else { 4 };
-        let tiles = if self.tail {
-            tail_tile_count(m, n)
-        } else {
-            tile_count(m, n)
-        };
-        let stages = k.div_ceil(128);
-        let trip = Ops {
-            int: if self.tail { 12.0 } else { 24.0 },
-            loads: if self.tail { 8.0 } else { 14.0 },
-            fresh: 1.0,
-            width: 16.0,
-            bf16_flops: if self.tail { 8_192.0 } else { 16_384.0 },
-            ..Ops::default()
-        };
-        let bytes_x = m * k / 16 * 9;
-        Load {
-            group: self.threads(),
-            threads: self.ctas * self.threads(),
-            group_bytes: self.dyn_smem() as f64,
-            trips: (tiles.div_ceil(self.ctas) * stages) as f64,
-            trip,
-            reads: vec![weight_bytes as f64, bytes_x as f64],
-            written: (y * m * n) as f64,
-            flight: if self.tail { 128.0 } else { 224.0 },
-        }
-    }
+    tessera_device::nvfp4_shadow::pack_dyn_smem(k, bf, mode == PackMode::DynTiled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -279,7 +92,7 @@ pub(crate) fn try_draft(
     accepts = weight_x_accepts(input.min(1), false, self.form, form),
     emits = x_accepts(self.flags & 2 != 0, form),
     emits_at = x_accepts(self.flags & 2 != 0, form),
-    source = self.cfg.source(self.multi),
+    source = self.cfg.source_from(nv4_lm_cuda(), self.multi),
     launches = self.make_launches(step),
     shape = self.cfg.grid(),
     load = Some(self.cfg.traffic(self.m, self.n, self.k, self.flags & 2 != 0, self.weight_bytes)),
@@ -756,8 +569,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         return None;
     }
     let fast_math = conv_fuse_fast_math(tree, mm.m)?;
-    let tune = nv4_tune(tree, mm.m);
-    let a4 = tune.a4();
+    let a4 = crate::nvfp4::tune_a4(tree, mm.m);
     let static_scale = (a4 != 0)
         .then(|| tree.input_scale(mm.w_t))
         .flatten()
@@ -765,9 +577,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let dyn_a4 = static_scale.is_none() && a4 == 2 && mm.m >= 65;
     let scale = if dyn_a4 { Some(0.0f32) } else { static_scale }?;
     let (cfg, scratch) = plan_conv_cfg(&raw, tree, mm.m, mm.n, mm.k, scale, fast_math)?;
-    let layout = tiled_pack_layout(mm.m, mm.k, dyn_a4, Some(scale))?;
-    let (pack_mode, words, pack_scale) = layout;
-    let pack_d = pack_draft(mm.x_t, mm.x_bf16, (mm.m, mm.k), layout, tune)?;
+    let pack_cfg = tiled_pack_cfg(mm.m, mm.k, dyn_a4, Some(scale))?;
+    let pack_d = crate::nvfp4::pack_draft_for(tree, mm.x_t, mm.x_bf16, pack_cfg)?;
     let conv_k = Nv4LargeMConv {
         params: LargeMConvParams {
             m: mm.m,
@@ -795,8 +606,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     ];
     let conv_d = Draft::new(conv_k, reads, mm.m * mm.n).scratch(scratch);
     let mut drafts = vec![pack_d.choice(0), conv_d.choice(0)];
-    if let Some(fused) = try_fused_pack(tree, at, mm.x_t, mm.m, mm.k, pack_mode, words, pack_scale)
-    {
+    if let Some(fused) = try_fused_pack_covered(tree, at, mm.x_t, &[raw.raw_x], pack_cfg) {
         let conv_d1 = Draft::new(conv_k, reads, mm.m * mm.n).scratch(scratch);
         drafts.push(fused.choice(1));
         drafts.push(conv_d1.choice(1));
@@ -805,23 +615,3 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
 }
 
 cuda_rule!("cuda_nvfp4_conv_fuse", propose);
-
-/// Computes tiled or dynamic-tiled NVFP4 pack layout.
-pub(crate) fn tiled_pack_layout(
-    m: usize,
-    k: usize,
-    dyn_a4: bool,
-    scale: Option<f32>,
-) -> Option<(PackMode, usize, Option<f32>)> {
-    let ns = k.div_ceil(128);
-    let m_blk = m.div_ceil(256).checked_mul(2)?;
-    let base = m_blk.checked_mul(ns)?.checked_mul(2304)?;
-    if dyn_a4 {
-        let w = base.checked_add(m_blk.checked_mul(128)?)?;
-        w.checked_mul(4)?;
-        Some((PackMode::DynTiled, w, None))
-    } else {
-        base.checked_mul(4)?;
-        Some((PackMode::Tiled, base, Some(scale?)))
-    }
-}

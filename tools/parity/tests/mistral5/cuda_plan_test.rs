@@ -190,3 +190,75 @@ fn indexer_bf16_scores() {
     let ow = own_rows(&sh).unwrap();
     tessera_parity::check_indexer_bf16(&sh, &ow);
 }
+
+#[test]
+fn nano_shadow_plan() {
+    use tessera_lower::form::{PrefillShadow, named};
+    let g = stepper::<Moe>(&Config::nano(1, 8192));
+    let k4 = named("trellis_k4_pmcgx").unwrap();
+    let mx8 = named("mxfp8").unwrap();
+    let mx4 = named("mxfp4").unwrap();
+    let overlay = "*.gdp.wq *.gdp.wk *.gdp.wv *.gdp.wo *.gdp.wo_gate *.dense.w* *shared.w*";
+    let mxfp8_ws = "*.mqa.wq *.mqa.wk *.mqa.wv *.mqa.wo *.indexer.wq *.indexer.wk *.down_proj *.up_proj *.router";
+    let mut pins = mxfp8_ws
+        .split_whitespace()
+        .fold(Pins::all(BF16_FORM), |p, k| p.pin(k, mx8));
+    pins = overlay
+        .split_whitespace()
+        .fold(pins, |p, k| p.pin(k, k4))
+        .pin("*experts.up", mx4)
+        .pin("*experts.down", mx4)
+        .pin("head", named("int4_g32").unwrap())
+        .with_prefill_shadow(PrefillShadow::All);
+    (pins.activations, pins.outputs) = (BF16_FORM, BF16_FORM);
+
+    let dev = sm_121(pins.clone());
+    let plan = lower(&g, 0, &[(Seqs, 1), (Rows, 8192), (Context, 8192)], &dev).unwrap();
+    let by_name =
+        |p: &tessera_lower::Plan, n: &str| p.steps.iter().filter(|s| s.kernel.name() == n).count();
+
+    assert_eq!(by_name(&plan, "conv_span_cuda_bf16"), 0);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_conv_rms"), 64);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_conv_silu"), 32);
+    assert_eq!(by_name(&plan, "cuda_ssm_gate_norm"), 32);
+    assert_eq!(by_name(&plan, "cuda_wide_wr2_norm"), 0);
+    assert_eq!(by_name(&plan, "cuda_wide_read_norm"), 0);
+    assert_eq!(by_name(&plan, "cuda_wide_write_read_norm"), 1);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_pack_relu2_dyn"), 32);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_pack_wide_rn_dyn"), 1);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_pack_wide_wr2_dyn"), 20);
+    assert_eq!(by_name(&plan, "trellis_nvfp4_shadow_pack_wide_wr_dyn"), 43);
+    assert_eq!(
+        plan.steps
+            .iter()
+            .filter(|s| {
+                s.kernel.name() == "map"
+                    && s.site
+                        .as_deref()
+                        .is_some_and(|st| st.contains("shared") || st.contains("dense"))
+            })
+            .count(),
+        0
+    );
+
+    // Barring shadow conv isolates wide/relu2 pack fusion from conv fusion.
+    let no_conv = dev.without("trellis_nvfp4_shadow_conv");
+    let p_nc = lower(&g, 0, &[(Seqs, 1), (Rows, 2048), (Context, 8192)], &no_conv).unwrap();
+    assert_eq!(by_name(&p_nc, "conv_span_cuda_bf16"), 96);
+    assert_eq!(by_name(&p_nc, "cuda_wide_wr2_norm"), 0);
+    assert_eq!(by_name(&p_nc, "trellis_nvfp4_shadow_pack_relu2_dyn"), 32);
+
+    // Verify all-trellis MQA sibling and up_proj RMS pack fusions.
+    let extra_k4 = "*.mqa.wq *.mqa.wk *.mqa.wv *.mqa.wo *.indexer.wk *.up_proj";
+    let pins_all = extra_k4.split_whitespace().fold(pins, |p, k| p.pin(k, k4));
+    let dev_all = sm_121(pins_all);
+    let plan_all = lower(&g, 0, &[(Seqs, 1), (Rows, 2048), (Context, 8192)], &dev_all).unwrap();
+    assert_eq!(by_name(&plan_all, "conv_span_cuda_bf16"), 0);
+    assert_eq!(by_name(&plan_all, "cuda_wide_wr2_norm"), 0);
+    assert_eq!(by_name(&plan_all, "cuda_wide_write_read_norm"), 1);
+    assert_eq!(
+        by_name(&plan_all, "trellis_nvfp4_shadow_pack_relu2_dyn"),
+        32
+    );
+    assert_eq!(by_name(&plan_all, "trellis_nvfp4_shadow_pack_rms_dyn"), 28);
+}

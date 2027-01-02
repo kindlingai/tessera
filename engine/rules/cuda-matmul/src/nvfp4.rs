@@ -1,5 +1,6 @@
 //! Dense NVFP4 weights with a shared FP32 scale.
 
+use crate::nvfp4_fuse::{PackCfg, tiled_pack_cfg, try_fused_pack_covered};
 use tessera_cuda_linear::check_grid;
 use tessera_device::{Backend, MatmulSite, flag, match_matmul, needs};
 use tessera_graph::{Act, Order, Stage};
@@ -232,26 +233,36 @@ mod base {
         };
         check_grid(kernel.grid())?;
         if packed {
-            let (pack_mode, words, pack_scale) = if mode == FastMode::MmaPfTiled {
+            let groups = m * k / 16;
+            u32::try_from(groups).ok()?;
+            let pack_cfg = if mode == FastMode::MmaPfTiled {
                 let words = m.div_ceil(128).checked_mul(k / 64)?.checked_mul(4096)?;
                 words.checked_mul(4)?;
-                (PackMode::Bf16Tiled, words, None)
-            } else if dyn_a4 {
-                crate::nvfp4_large_m::tiled_pack_layout(m, k, true, None)?
+                PackCfg {
+                    m,
+                    k,
+                    mode: PackMode::Bf16Tiled,
+                    words,
+                    scale: None,
+                    shadow: false,
+                }
+            } else if dyn_a4 || mode == FastMode::A4Pf {
+                tiled_pack_cfg(m, k, dyn_a4, scale)?
             } else {
-                let s = scale?;
-                match mode {
-                    FastMode::A4M16 | FastMode::A4M32 | FastMode::A4M64 => {
-                        (PackMode::Planar, m * k / 64 * 9, Some(s))
-                    }
-                    FastMode::A4Pf => {
-                        crate::nvfp4_large_m::tiled_pack_layout(m, k, false, Some(s))?
-                    }
-                    _ => (PackMode::Legacy, m * k / 64 * 9, Some(s)),
+                let mode = match mode {
+                    FastMode::A4M16 | FastMode::A4M32 | FastMode::A4M64 => PackMode::Planar,
+                    _ => PackMode::Legacy,
+                };
+                PackCfg {
+                    m,
+                    k,
+                    mode,
+                    words: groups / 4 * 9,
+                    scale: Some(scale?),
+                    shadow: false,
                 }
             };
-            let layout = (pack_mode, words, pack_scale);
-            let pack_d = pack_draft(site.x_t, site.x_bf16, (m, k), layout, tune)?;
+            let pack_d = pack_draft_with(site.x_t, site.x_bf16, pack_cfg, tune)?;
             let make_mm = |src: Read| {
                 scale
                     .filter(|_| mode == FastMode::A4Pf)
@@ -273,23 +284,21 @@ mod base {
                     .unwrap_or_else(|| group.draft(kernel, src, m))
             };
             let mut drafts = vec![pack_d.choice(0), make_mm(Read::Draft(0)).choice(0)];
-            if let Some(fused) = crate::nvfp4_fuse::try_fused_pack(
-                tree, at, site.x_t, m, k, pack_mode, words, pack_scale,
-            ) {
+            if let Some(fused) = try_fused_pack_covered(tree, at, site.x_t, &[at], pack_cfg) {
                 drafts.push(fused.choice(1));
                 drafts.push(make_mm(Read::Draft(0)).choice(1));
             }
-            if pack_mode == PackMode::Tiled
+            if pack_cfg.mode == PackMode::Tiled
                 && widths[1] == 0
                 && mode == FastMode::A4Pf
-                && let Some(out_scale) = pack_scale
+                && let Some(out_scale) = pack_cfg.scale
                 && let Some(extra) = try_glu_pack_choices(
                     tree,
                     at,
                     site.x_t,
                     m,
                     k,
-                    words,
+                    pack_cfg.words,
                     out_scale,
                     target.chip,
                     tune,
@@ -304,9 +313,24 @@ mod base {
     }
 }
 
-pub(crate) use base::Tune as Nv4Tune;
+fn pack_draft_with(x_t: T, bf: bool, c: PackCfg, tune: base::Tune) -> Option<Draft> {
+    let groups = c.m.checked_mul(c.k)? / 16;
+    u32::try_from(groups).ok()?;
+    let pack = Pack {
+        groups,
+        m: c.m,
+        k: c.k,
+        words: c.words,
+        scale: c.scale,
+        bf,
+        mode: c.mode,
+        tune,
+    };
+    check_grid(pack.grid())?;
+    Some(Draft::new(pack, [x_t], c.words))
+}
 
-pub(crate) fn nv4_tune(tree: &Tree, m: usize) -> Nv4Tune {
+fn nv4_tune(tree: &Tree, m: usize) -> base::Tune {
     PORT.tune(
         &tree.knobs,
         &Target {
@@ -316,27 +340,12 @@ pub(crate) fn nv4_tune(tree: &Tree, m: usize) -> Nv4Tune {
     )
 }
 
-pub(crate) fn pack_draft(
-    x_t: T,
-    bf: bool,
-    (m, k): (usize, usize),
-    (mode, words, scale): (PackMode, usize, Option<f32>),
-    tune: Nv4Tune,
-) -> Option<Draft> {
-    let groups = m * k / 16;
-    u32::try_from(groups).ok()?;
-    let pack = Pack {
-        groups,
-        m,
-        k,
-        words,
-        scale,
-        bf,
-        mode,
-        tune,
-    };
-    check_grid(pack.grid())?;
-    Some(Draft::new(pack, [x_t], words))
+pub(crate) fn tune_a4(tree: &Tree, m: usize) -> usize {
+    nv4_tune(tree, m).a4()
+}
+
+pub(crate) fn pack_draft_for(tree: &Tree, x_t: T, bf: bool, c: PackCfg) -> Option<Draft> {
+    pack_draft_with(x_t, bf, c, nv4_tune(tree, c.m))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,42 +419,21 @@ fn try_glu_pack_choices(
         let s_u = tree
             .input_scale(u_site.w_t)
             .filter(|v| v.is_finite() && *v > 0.0);
-        let m_blk = m.div_ceil(256).checked_mul(2)?;
-        let ns_h = k_in.div_ceil(128);
-        let (h_mode, h_words, h_scale, in_scale) = if let Some(s) = s_g
+        let (h_cfg, in_scale) = if let Some(s) = s_g
             && s_u == Some(s)
         {
-            let w = m_blk.checked_mul(ns_h)?.checked_mul(2304)?;
-            w.checked_mul(4)?;
-            (PackMode::Tiled, w, Some(s), s)
+            (tiled_pack_cfg(m, k_in, false, Some(s))?, s)
         } else if s_g.is_none()
             && s_u.is_none()
             && crate::nvfp4_large_m::is_blackwell(chip)
             && tune.a4() == 2
             && m >= 65
         {
-            let w = m_blk
-                .checked_mul(ns_h)?
-                .checked_mul(2304)?
-                .checked_add(m_blk.checked_mul(128)?)?;
-            w.checked_mul(4)?;
-            (PackMode::DynTiled, w, None, 0.0f32)
+            (tiled_pack_cfg(m, k_in, true, None)?, 0.0f32)
         } else {
             continue;
         };
-        let groups_h = m.checked_mul(k_in)? / 16;
-        u32::try_from(groups_h).ok()?;
-        let h_pack = Pack {
-            groups: groups_h,
-            m,
-            k: k_in,
-            words: h_words,
-            scale: h_scale,
-            bf: g_site.x_bf16,
-            mode: h_mode,
-            tune,
-        };
-        check_grid(h_pack.grid())?;
+        let h_pack = pack_draft_with(h_t, g_site.x_bf16, h_cfg, tune)?;
         let make_glu = || {
             crate::nvfp4_large_m::try_glu_pack_draft(
                 chip,
@@ -465,7 +453,7 @@ fn try_glu_pack_choices(
         };
         let glu2 = make_glu()?;
         let mut out = vec![
-            Draft::new(h_pack, [h_t], h_words).choice(2),
+            h_pack.choice(2),
             glu2.choice(2),
             make_mm(Read::Draft(1)).choice(2),
         ];
@@ -474,8 +462,7 @@ fn try_glu_pack_choices(
                 .readers_of(h_t)
                 .iter()
                 .all(|&u| u == gate_t || u == val_t)
-            && let Some(fused_h) =
-                crate::nvfp4_fuse::try_fused_pack(tree, at, h_t, m, k_in, h_mode, h_words, h_scale)
+            && let Some(fused_h) = try_fused_pack_covered(tree, at, h_t, &[gate_t, val_t], h_cfg)
             && let Some(glu3) = make_glu()
         {
             out.push(fused_h.choice(3));
@@ -881,7 +868,16 @@ impl SkRed {
     launches = self.make_launches(step),
     shape = self.grid(),
     load = Some(self.traffic()),
-    load_key = load_key((self.m, self.k, self.words, self.bf, self.mode, self.tune)),
+    load_key = load_key((
+        self.m,
+        self.k,
+        self.words,
+        self.bf,
+        self.mode,
+        self.scale.map(f32::to_bits),
+        self.tune,
+    )),
+    shared,
 )]
 struct Pack {
     groups: usize,

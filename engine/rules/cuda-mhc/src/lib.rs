@@ -10,7 +10,7 @@ mod norm_gate;
 mod wide_mx8;
 mod wide_residual;
 
-pub use wide_mx8::wide_norm_fold;
+pub use wide_mx8::{WideNormKind, match_wide_norm, wide_norm_fold};
 
 tessera_lower::kernel_header!("cuda-mhc", "mhc_common.cuh");
 tessera_lower::kernel_header!("cuda-mhc", "wide_common.cuh");

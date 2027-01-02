@@ -122,9 +122,9 @@ fn qwen4_dense_graph() -> Graph {
 }
 
 /// Builds a 3-linear shared-input, clamped-ReLU^2, residual-add parity graph.
-fn parity_graph(dim: u64) -> Graph {
+fn parity_graph(max_m: u64, dim: u64) -> Graph {
     let m = Model::new(vec![
-        Dim::bounded(Rows, 256),
+        Dim::bounded(Rows, max_m),
         Dim::fixed(Hidden, dim),
         Dim::fixed(Ffn, dim),
     ]);
@@ -214,8 +214,9 @@ fn check_qwen4_dense() {
 /// Checks dense NVFP4 shadow coverage, shared packing, and guard overrides.
 pub fn check_shadow_coverage() {
     let g = cover_graph();
-    let (mm, pk, tf) = (
+    let (mm, lm, pk, tf) = (
         "trellis_nvfp4_shadow_mm",
+        "trellis_nvfp4_shadow_mm_lm",
         "trellis_nvfp4_shadow_pack",
         "trellis_turned_pf",
     );
@@ -223,23 +224,95 @@ pub fn check_shadow_coverage() {
         for plat in [gb10(), sm120("NVIDIA RTX PRO 6000", 188, 1792e9)] {
             let all = bf16_dev(&plat, form, PrefillShadow::All);
             assert_eq!(shadows(&low(&g, 64, &all)), 0);
-            for m in [256u64, 4096] {
-                let pf = low(&g, m, &all);
-                assert_eq!(
-                    (hits(&pf, mm), hits(&pf, pk), hits(&pf, tf)),
-                    (7, 4, 0),
-                    "{form} m={m}"
-                );
-                assert!(pf.steps.iter().all(|s| s.rule != "trellis_shared_relu2"));
-                assert_eq!(shadows(&pf), 7);
+            let pf256 = low(&g, 256, &all);
+            assert_eq!(
+                (
+                    hits(&pf256, mm),
+                    hits(&pf256, lm),
+                    hits(&pf256, pk),
+                    hits(&pf256, tf)
+                ),
+                (7, 0, 4, 0),
+                "{form} m=256"
+            );
+            assert_eq!(shadows(&pf256), 7);
+            assert!(entries(&pf256, |_| true).contains(&"tessera_nvfp4_a4"));
+            let pf = low(&g, 4096, &all);
+            assert_eq!(
+                (hits(&pf, mm), hits(&pf, lm), hits(&pf, pk), hits(&pf, tf)),
+                (7, 7, 4, 0),
+                "{form} m=4096"
+            );
+            assert!(pf.steps.iter().all(|s| s.rule != "trellis_shared_relu2"));
+            assert_eq!(shadows(&pf), 7);
+            let ents = entries(&pf, |_| true);
+            assert!(
+                ents.contains(&"tessera_nvfp4_large_m")
+                    && ents.contains(&"tessera_nvfp4_tail_128x64")
+                    && !ents.contains(&"tessera_nvfp4_a4"),
+                "{form} m=4096: {ents:?}"
+            );
+            let (mut n_lm, mut n_tail) = (0usize, 0usize);
+            for s in pf.steps.iter().filter(|s| s.kernel.name() == lm) {
+                let (want_smem, want_t) = match s.kernel.source().entry() {
+                    "tessera_nvfp4_large_m" => {
+                        n_lm += 1;
+                        (90_752usize, 384usize)
+                    }
+                    "tessera_nvfp4_tail_128x64" => {
+                        n_tail += 1;
+                        (47_232usize, 256usize)
+                    }
+                    other => panic!("unexpected entry {other}"),
+                };
+                assert_eq!(s.kernel.needs().dynamic_shared, want_smem);
+                assert_eq!(s.kernel.needs().group_threads, want_t);
+                let ls = s.launches();
+                assert_eq!(ls.len(), 1);
+                assert_eq!(ls[0].args.len(), 8);
+                assert_eq!(ls[0].args.last().and_then(Arg::f32), Some(0.0));
             }
+            assert_eq!((n_lm, n_tail), (5, 2), "{form} m=4096");
         }
     }
     let all = bf16_dev(&gb10(), "trellis_k4_pmcgx", PrefillShadow::All);
+    // Small-L2 K>=12288 streams at M<=2048 only.
+    let g_k12 = linear(&[Dim::bounded(Rows, 4096)], 12_288, 3072);
+    for (m, want_smem) in [(2048u64, 94_336usize), (4096, 90_752)] {
+        let p = low(&g_k12, m, &all);
+        let s = p.steps.iter().find(|s| s.kernel.name() == lm).unwrap();
+        assert_eq!(s.kernel.source().entry(), "tessera_nvfp4_large_m");
+        assert_eq!(s.kernel.needs().dynamic_shared, want_smem);
+    }
+    let mut no_lm = all.clone();
+    set_knobs(&mut no_lm, "trellis_nvfp4_shadow", ["large_m=0"]);
+    for dev in [no_lm, all.clone().without(lm)] {
+        let p_a4 = low(&g, 4096, &dev);
+        assert_eq!(
+            (
+                hits(&p_a4, mm),
+                hits(&p_a4, lm),
+                hits(&p_a4, pk),
+                hits(&p_a4, tf)
+            ),
+            (7, 0, 4, 0)
+        );
+        let e_a4 = entries(&p_a4, |_| true);
+        assert!(e_a4.contains(&"tessera_nvfp4_a4"));
+        assert!(!e_a4.contains(&"tessera_nvfp4_large_m"));
+    }
     let mut a16 = all.clone();
     set_knobs(&mut a16, "trellis_nvfp4_shadow", ["a4=0"]);
     let p16 = low(&g, 4096, &a16);
-    assert_eq!((hits(&p16, mm), hits(&p16, pk), hits(&p16, tf)), (7, 4, 0));
+    assert_eq!(
+        (
+            hits(&p16, mm),
+            hits(&p16, lm),
+            hits(&p16, pk),
+            hits(&p16, tf)
+        ),
+        (7, 0, 4, 0)
+    );
     assert!(entries(&p16, |_| true).contains(&"tessera_nvfp4_pack_bf16"));
     check_overrides(&g, &all);
     check_qwen4_dense();
@@ -247,8 +320,8 @@ pub fn check_shadow_coverage() {
 
 /// Checks live Blackwell parity for shared dense NVFP4 shadows.
 pub fn check_shadow_parity() {
-    let (dim, fname) = (256usize, "trellis_k4_pmcgx");
-    let g = parity_graph(dim as u64);
+    let fname = "trellis_k4_pmcgx";
+    let g = parity_graph(256, 256);
     for i in 0..3 {
         assert!(PathSeg::dotted(&g.weights[i * 3].path).ends_with(".w"));
         assert!(PathSeg::dotted(&g.weights[i * 3 + 1].path).ends_with(".suh"));
@@ -258,33 +331,55 @@ pub fn check_shadow_parity() {
     assert_eq!(
         (
             hits(&mock, "trellis_nvfp4_shadow_mm"),
+            hits(&mock, "trellis_nvfp4_shadow_mm_lm"),
             hits(&mock, "trellis_nvfp4_shadow_pack"),
             hits(&mock, "trellis_turned_pf")
         ),
-        (3, 2, 0)
+        (3, 0, 2, 0)
     );
+    let g_lm = parity_graph(1024, 1024);
+    let dev_gb10 = bf16_dev(&gb10(), fname, PrefillShadow::All);
+    for (rows, want_ent) in [
+        (512u64, "tessera_nvfp4_tail_128x64"),
+        (1024, "tessera_nvfp4_large_m"),
+    ] {
+        let mock_lm = low(&g_lm, rows, &dev_gb10);
+        assert_eq!(
+            (
+                hits(&mock_lm, "trellis_nvfp4_shadow_mm_lm"),
+                hits(&mock_lm, "trellis_nvfp4_shadow_pack"),
+                hits(&mock_lm, "trellis_turned_pf")
+            ),
+            (3, 2, 0)
+        );
+        assert!(entries(&mock_lm, |_| true).contains(&want_ent));
+    }
     let Some((target, live)) = live_cuda().filter(|(_, p)| is_blackwell(&p.arch)) else {
         return;
     };
     let (load, mut rng) = (named(fname).unwrap(), Noise(0x5A0D_0001));
-    let ws: Vec<_> = (0..3)
-        .map(|_| {
-            [
-                Weight::Packed(
-                    load,
-                    pack_form([1, dim, dim], fname, None, INPUT_SIDE, &mut rng),
-                ),
-                Weight::Floats(fill_f32(vec![dim], 0.8, &mut rng)),
-                Weight::Floats(fill_f32(vec![dim], 0.8, &mut rng)),
-            ]
-        })
-        .collect();
-    let run_it = |rows: usize, x: &tessera_mem::Tensor, mode: PrefillShadow, a4: Option<&str>| {
+    let make_ws = |dim: usize, rng: &mut Noise| -> Vec<[Weight; 3]> {
+        (0..3)
+            .map(|_| {
+                [
+                    Weight::Packed(load, pack_form([1, dim, dim], fname, None, INPUT_SIDE, rng)),
+                    Weight::Floats(fill_f32(vec![dim], 0.8, rng)),
+                    Weight::Floats(fill_f32(vec![dim], 0.8, rng)),
+                ]
+            })
+            .collect()
+    };
+    let run_it = |graph: &Graph,
+                  ws: &[[Weight; 3]],
+                  rows: usize,
+                  x: &tessera_mem::Tensor,
+                  mode: PrefillShadow,
+                  kvs: &[&str]| {
         let mut dev = bf16_dev(&live, fname, mode);
-        if let Some(kv) = a4 {
-            set_knobs(&mut dev, "trellis_nvfp4_shadow", [kv]);
+        if !kvs.is_empty() {
+            set_knobs(&mut dev, "trellis_nvfp4_shadow", kvs.iter().copied());
         }
-        let plan = low(&g, rows as u64, &dev);
+        let plan = low(graph, rows as u64, &dev);
         if mode == PrefillShadow::All && rows >= 256 {
             assert_eq!(
                 (
@@ -294,6 +389,9 @@ pub fn check_shadow_parity() {
                 ),
                 (3, 2, 0)
             );
+            if kvs.contains(&"large_m=1") {
+                assert_eq!(hits(&plan, "trellis_nvfp4_shadow_mm_lm"), 3);
+            }
         } else {
             assert_eq!(shadows(&plan), 0);
         }
@@ -305,25 +403,52 @@ pub fn check_shadow_parity() {
         }
         first_out(&mut *run, std::slice::from_ref(x))
     };
+    let ws = make_ws(256, &mut rng);
     let (x64, x256) = (
-        fill_f32(vec![64, dim], 0.7, &mut rng),
-        fill_f32(vec![256, dim], 0.7, &mut rng),
+        fill_f32(vec![64, 256], 0.7, &mut rng),
+        fill_f32(vec![256, 256], 0.7, &mut rng),
     );
     assert_eq!(
-        run_it(64, &x64, PrefillShadow::All, Some("a4=2")),
-        run_it(64, &x64, PrefillShadow::Off, None)
+        run_it(&g, &ws, 64, &x64, PrefillShadow::All, &["a4=2"]),
+        run_it(&g, &ws, 64, &x64, PrefillShadow::Off, &[])
     );
-    let (ref_lin, ref_mlp) = split_halves(&run_it(256, &x256, PrefillShadow::Off, None), dim);
+    let (ref_lin, ref_mlp) =
+        split_halves(&run_it(&g, &ws, 256, &x256, PrefillShadow::Off, &[]), 256);
     // Check single-layer linear and 2-layer MLP floors separately.
     for (kv, lin_min, mlp_min) in [("a4=2", 0.988f32, 0.978f32), ("a4=0", 0.993f32, 0.987f32)] {
-        let got = run_it(256, &x256, PrefillShadow::All, Some(kv));
+        let got = run_it(&g, &ws, 256, &x256, PrefillShadow::All, &[kv]);
         assert!(got.iter().all(|v| v.is_finite()), "{kv}: non-finite output");
-        let (got_lin, got_mlp) = split_halves(&got, dim);
+        let (got_lin, got_mlp) = split_halves(&got, 256);
         let (c_lin, c_mlp) = (
             cosine_f32(&got_lin, &ref_lin),
             cosine_f32(&got_mlp, &ref_mlp),
         );
         assert!(c_lin >= lin_min, "{kv} linear: cos={c_lin:.5} < {lin_min}");
         assert!(c_mlp >= mlp_min, "{kv} mlp: cos={c_mlp:.5} < {mlp_min}");
+    }
+    // Check large-M persistent and wave-tail parity at dim=1024.
+    let ws_lm = make_ws(1024, &mut rng);
+    for rows in [512usize, 1024] {
+        let x = fill_f32(vec![rows, 1024], 0.7, &mut rng);
+        let (r_lin, r_mlp) = split_halves(
+            &run_it(&g_lm, &ws_lm, rows, &x, PrefillShadow::Off, &[]),
+            1024,
+        );
+        let got = run_it(
+            &g_lm,
+            &ws_lm,
+            rows,
+            &x,
+            PrefillShadow::All,
+            &["a4=2", "large_m=1"],
+        );
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "lm rows={rows}: non-finite"
+        );
+        let (g_lin, g_mlp) = split_halves(&got, 1024);
+        let (c_lin, c_mlp) = (cosine_f32(&g_lin, &r_lin), cosine_f32(&g_mlp, &r_mlp));
+        assert!(c_lin >= 0.988, "lm rows={rows} linear: cos={c_lin:.5}");
+        assert!(c_mlp >= 0.978, "lm rows={rows} mlp: cos={c_mlp:.5}");
     }
 }
