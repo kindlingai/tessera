@@ -219,3 +219,43 @@ fn routers_match() {
         }
     }
 }
+
+#[test]
+fn router_fast_paths() {
+    // Verify row-fold, column-split, looped, and chunked paths.
+    let ck = [
+        "ax8860_route:chunk_min_rows=128",
+        "ax8860_route:chunk_rows=32",
+    ];
+    for (w, top_k, bias, gates, knobs, ms) in [
+        (128, 6, Bias::Input, Gates::Sum, &[][..], &[1, 5][..]),
+        (128, 8, Bias::None, Gates::Softmax, &[], &[1, 5]),
+        (64, 4, Bias::Input, Gates::Sum, &[], &[130]),
+        (128, 6, Bias::Input, Gates::Sum, &ck, &[128, 130]),
+        (128, 4, Bias::None, Gates::Softmax, &ck, &[128]),
+    ] {
+        let [wide, narrow] = [false, true].map(|bf16| {
+            route(&Route {
+                width: w,
+                top_k,
+                max_rows: 256,
+                bf16,
+                bias,
+                gates,
+                scale: 1.5,
+            })
+        });
+        for &m in ms {
+            let mut p = Parity::new(&wide, Pins::all(BF16_FORM));
+            (p.planned, p.device.compute) = (&narrow, Compute::Bf16);
+            for k in knobs {
+                p.device.knobs.parse(k).unwrap();
+            }
+            let x = p.inputs(&[(Rows, m)]);
+            assert!(
+                p.step(&[(Rows, m)], &x, &["ax8860_route"]) < 1e-2,
+                "{w} {m}"
+            );
+        }
+    }
+}
