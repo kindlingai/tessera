@@ -31,9 +31,10 @@ tessera_lower::knob_table! {
     wy_heads = 4, knob 1..=4;
     core_heads = 4, knob 1..=1024;
     max_cores = 4, knob 1..=4;
-    fast_seq_max = 5, knob 1..=16;
+    fast_seq_max = 15, knob 1..=16;
     dist_batch_max = 128, knob 1..=u32::MAX as u64;
     unroll_fallback = 1, knob 0..=1;
+    unroll_max = 16, knob 0..=4096;
 }
 
 struct DeltaBuild {
@@ -51,6 +52,7 @@ struct DeltaBuild {
     fast_seq: bool,
     dist_one: bool,
     unroll_fallback: bool,
+    unroll_max: usize,
 }
 
 impl DeltaBuild {
@@ -118,13 +120,8 @@ impl DeltaBuild {
             && !site.vector_decay
             && batch >= 2
             && batch <= tune.fast_seq_max();
-        let dist_one = setup.ragged
-            && conv_shape
-            && full_dv
-            && site.seqs >= 2
-            && batch >= 2
-            && batch <= site.seqs
-            && batch <= tune.dist_batch_max();
+        let dist_one =
+            setup.ragged && conv_shape && full_dv && batch >= 2 && batch <= tune.dist_batch_max();
         let build = Self {
             ragged: setup.ragged,
             seqs: site.seqs,
@@ -140,6 +137,7 @@ impl DeltaBuild {
             fast_seq,
             dist_one,
             unroll_fallback: tune.unroll_fallback() != 0,
+            unroll_max: tune.unroll_max(),
         };
         Some((build, setup))
     }
@@ -280,28 +278,48 @@ fn compile_seq(
             rings.push(r);
         }
     }
+    let try_one = |rh: usize, dv: usize, sh: usize, allow_fs: bool| {
+        let full_dv = dv >= b.dv;
+        let mut p = params.to_vec();
+        p.extend([
+            ("wy", 0),
+            ("wy_ragged", 0),
+            ("fast_seq", usize::from(allow_fs && b.fast_seq && full_dv)),
+            ("dist_one", usize::from(b.dist_one && full_dv)),
+            ("loop_gen", usize::from(gen_loop)),
+            ("tile_dv", dv),
+            ("seg_heads", sh),
+            ("ring_heads", rh),
+            ("chunk_t", 16),
+            ("wy_heads", 1),
+        ]);
+        fit_row_tile(b.rows, b.batch, |rt| {
+            let consts = delta_consts(b, rt, None, gen_loop)?;
+            let (text, got) = KERNEL.largest_with(tree, &p, &consts, "row_tile", rt)?;
+            (got == rt).then_some((text, b.batch.div_ceil(rt)))
+        })
+    };
+    if b.fast_seq || b.dist_one {
+        for allow_fs in [true, false] {
+            if !allow_fs && !b.fast_seq {
+                break;
+            }
+            for &rh in &rings {
+                let mut sh = b.seg_heads.max(1);
+                loop {
+                    if let Some(hit) = try_one(rh, b.dv, sh, allow_fs) {
+                        return Some(hit);
+                    }
+                    if sh == 1 {
+                        break;
+                    }
+                    sh /= 2;
+                }
+            }
+        }
+    }
     for rh in rings {
-        if let Some(hit) = shrink_fit(b.dv, b.seg_heads, |dv, sh| {
-            let full_dv = dv >= b.dv;
-            let mut p = params.to_vec();
-            p.extend([
-                ("wy", 0),
-                ("wy_ragged", 0),
-                ("fast_seq", usize::from(b.fast_seq && full_dv)),
-                ("dist_one", usize::from(b.dist_one && full_dv)),
-                ("loop_gen", usize::from(gen_loop)),
-                ("tile_dv", dv),
-                ("seg_heads", sh),
-                ("ring_heads", rh),
-                ("chunk_t", 16),
-                ("wy_heads", 1),
-            ]);
-            fit_row_tile(b.rows, b.batch, |rt| {
-                let consts = delta_consts(b, rt, None, gen_loop)?;
-                let (text, got) = KERNEL.largest_with(tree, &p, &consts, "row_tile", rt)?;
-                (got == rt).then_some((text, b.batch.div_ceil(rt)))
-            })
-        }) {
+        if let Some(hit) = shrink_fit(b.dv, b.seg_heads, |dv, sh| try_one(rh, dv, sh, false)) {
             return Some(hit);
         }
     }
@@ -315,7 +333,8 @@ fn compile_delta(
     wy_chunk: Option<usize>,
     force_loop: bool,
 ) -> Option<(&'static str, usize, bool)> {
-    let try_unroll = !force_loop && b.unroll_fallback;
+    let try_unroll =
+        !force_loop && b.unroll_fallback && b.seqs.saturating_mul(b.batch) <= b.unroll_max;
     if let Some(c) = wy_chunk {
         if !b.ragged {
             if let Some((text, passes)) = compile_wy_fwd(tree, params, b, c) {

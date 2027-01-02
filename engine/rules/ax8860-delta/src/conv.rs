@@ -30,9 +30,10 @@ tessera_lower::knob_table! {
     teng_work = 4096, knob 16..=65536;
     core_groups = 4, knob 1..=1024;
     core_work = 1, knob 1..=1048576;
-    dist_batch_max = 16, knob 1..=u32::MAX as u64;
+    dist_batch_max = 128, knob 1..=u32::MAX as u64;
     max_cores = 4, knob 1..=4;
     unroll_fallback = 1, knob 0..=1;
+    unroll_max = 32, knob 0..=4096;
 }
 
 struct ConvRagged {
@@ -41,8 +42,8 @@ struct ConvRagged {
     dynamic: bool,
     beat_ok: bool,
     dist_one: bool,
-    c_own: usize,
     unroll_fallback: bool,
+    unroll_max: usize,
     slot_stride: usize,
     strides: [usize; 7],
     tile_c: usize,
@@ -86,7 +87,7 @@ fn compile_ragged_mode(
     gen_loop: bool,
 ) -> Option<(&'static str, usize)> {
     shrink_fit(cfg.tile_c, 1, |c, _| {
-        let dist = cfg.dist_one && c >= cfg.c_own;
+        let dist = cfg.dist_one;
         let mut p = params.to_vec();
         p.extend([
             ("tile_c", c),
@@ -124,11 +125,11 @@ fn compile_ragged(
     params: &[(&'static str, usize)],
     cfg: &ConvRagged,
 ) -> Option<(&'static str, usize)> {
-    if cfg.batch > 1
+    let try_unroll = cfg.batch > 1
         && cfg.beat_ok
         && cfg.unroll_fallback
-        && let Some(hit) = compile_ragged_mode(tree, params, cfg, false)
-    {
+        && cfg.seqs.saturating_mul(cfg.batch) <= cfg.unroll_max;
+    if try_unroll && let Some(hit) = compile_ragged_mode(tree, params, cfg, false) {
         return Some(hit);
     }
     compile_ragged_mode(tree, params, cfg, true)
@@ -232,8 +233,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         };
         let beat_ok = (width * if fx * fo == 1 { 4 } else { 2 }).is_multiple_of(BEAT_BYTES);
         let c_own = groups.div_ceil(cores) * WIDTH_STEP;
-        let dist_one =
-            !dynamic && seqs >= 2 && batch >= 2 && batch <= seqs && batch <= tune.dist_batch_max();
+        let dist_one = !dynamic && batch >= 2 && batch <= tune.dist_batch_max();
         let tu = batch
             .saturating_mul(c_own.min(tile_c))
             .div_ceil(tune.teng_work())
@@ -244,8 +244,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             dynamic,
             beat_ok,
             dist_one,
-            c_own,
             unroll_fallback: tune.unroll_fallback() != 0,
+            unroll_max: tune.unroll_max(),
             slot_stride: width.checked_mul(hist)?.checked_mul(4)?,
             strides: [
                 width.checked_mul(elem(fx))?,
