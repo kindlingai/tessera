@@ -243,7 +243,7 @@ impl Engine {
     }
 
     /// Sets the minimum row count for split-batch overlap.
-    pub fn set_split_rows(&mut self, rows: usize) {
+    pub(crate) fn set_split_rows(&mut self, rows: usize) {
         if let Some(v) = &mut self.split {
             v.min = rows;
         }
@@ -253,7 +253,7 @@ impl Engine {
     }
 
     /// Sets the minimum row count for row ownership across ranks.
-    pub fn set_own_rows(&mut self, rows: usize) {
+    pub(crate) fn set_own_rows(&mut self, rows: usize) {
         if let Some(v) = &mut self.owned {
             v.min = rows;
         }
