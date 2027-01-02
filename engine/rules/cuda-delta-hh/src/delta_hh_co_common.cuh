@@ -330,6 +330,7 @@ TESSERA_FN void co_run_slot(
                 for (u32 u = 0u; u < I_PER; u++) st[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
             if (!seen || pos != prev) {
+                if constexpr (COMMIT) if (seen) __syncthreads();
                 u64 q_base = (u64(r) * u64(kv_heads) + u64(kh)) * 128ull;
                 u64 k_base = (u64(r) * u64(kv_heads) + u64(kh)) * u64(hh);
                 u64 rh = u64(r) * u64(heads) + u64(head), h_base = rh * u64(hh);
