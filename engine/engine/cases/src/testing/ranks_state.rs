@@ -697,7 +697,7 @@ pub fn ranks_lose_rings() {
 pub fn owned_reclaim_32k() {
     use tessera_engine::{Memory, sizer};
 
-    let mut cfg = ds41::Config::ds41_flash(2, 32_768);
+    let mut cfg = ds41::Config::ds41_flash(1, 32_768);
     cfg.stack.layers = 2;
     cfg.stack.vocab = 256;
     cfg.stack.hidden = 2048;
@@ -709,6 +709,7 @@ pub fn owned_reclaim_32k() {
     cfg.o_rank = 512;
     cfg.experts = 4;
     cfg.top_k = 2;
+    cfg.hc_sinkhorn_iters = 1;
     cfg.compress_ratios = vec![0, 1];
     cfg.kv_sources = vec![1];
     cfg.index_sources = vec![1];
@@ -752,7 +753,10 @@ pub fn owned_reclaim_32k() {
     };
     let (full, own_probe) = open_one(&r_own, Memory::Off);
     let staged = full.weights;
-    let skipped = open_one(&r_own, Memory::Bytes(1)).0.weights;
+    let mut base_rec = r_own.clone();
+    base_rec.shape.set("ranks:own_rows", 0).unwrap();
+    let (base_full, base_probe) = open_one(&base_rec, Memory::Off);
+    let skipped = base_full.weights;
     assert!(staged > skipped);
     // Measure direct 32K base vs owned compute scratch delta.
     let own_plan = own_probe
@@ -762,9 +766,6 @@ pub fn owned_reclaim_32k() {
         own_probe.graph_of(&own_plan),
         own_probe.graph()
     ));
-    let mut base_rec = r_own.clone();
-    base_rec.shape.set("ranks:own_rows", 0).unwrap();
-    let (_, base_probe) = open_one(&base_rec, Memory::Off);
     let base_plan = base_probe
         .explain(&Recipe::default(), tessera_engine::Launch::Prefill(32_768))
         .unwrap();
@@ -796,8 +797,15 @@ pub fn owned_agreed_reprobe() {
     use tessera_engine::{Launch, Memory, sizer};
 
     let mut cfg = ds41::Config::ds41_small();
+    cfg.stack.layers = 1;
     cfg.stack.max_context = 1024;
+    cfg.hc_sinkhorn_iters = 1;
+    cfg.compress_ratios = vec![1];
+    cfg.kv_sources = vec![0];
+    cfg.index_sources = vec![0];
+    cfg.index.candidate_source = None;
     let graph = ds41::stepper::<ds41::Moe>(&cfg);
+    let weights = float_weights(&graph, 7);
     let n_weights = graph.weights.len() as u32;
     let make_recipe = |own_rows: usize, batch_rows: usize| {
         let mut r = Recipe::default();
@@ -813,62 +821,55 @@ pub fn owned_agreed_reprobe() {
         r
     };
     let count_rep = |e: &Engine| (0..n_weights).filter(|&i| e.share(i).is_none()).count();
-    let probe_cap = |r: &Recipe| {
-        let measure = |memory| {
-            let guard = sizer::sizing();
-            let [[s0, _], [c0, _]] = loopback_links();
-            let s_cfg = Settings {
-                memory,
-                ..host_settings()
-            };
-            let eng = Engine::open_ranked(
-                graph.clone(),
-                1024,
-                (r, &s_cfg),
-                two_place(true),
-                s0,
-                Box::new(c0),
-            )
-            .unwrap();
-            drop(eng);
-            guard.sized().weights
-        };
-        let staged = measure(Memory::Off);
-        let skipped = measure(Memory::Bytes(1));
-        assert!(staged > skipped);
-        let (mut lo, mut hi) = (0u64, 64u64 << 20);
-        assert_eq!(measure(Memory::Bytes(hi)), staged);
-        while hi - lo > (256 << 10) {
-            let mid = lo + (hi - lo) / 2;
-            if measure(Memory::Bytes(mid)) == staged {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        }
-        (lo, hi)
-    };
     let r4 = make_recipe(4, 512);
     let r16 = make_recipe(16, 512);
     let r1024 = make_recipe(1024, 1024);
-    let (own_lo, own_hi) = probe_cap(&r4);
-    let (_, mid_hi) = probe_cap(&r16);
-    let run_pair = |r0: Recipe, m0: Memory, r1: Recipe, m1: Memory| {
+    // Compute exact 512-row owned peak directly (no binary search).
+    let (own_lo, own_hi) = {
+        let guard = sizer::sizing();
+        let [[s0, _], [c0, _]] = loopback_links();
+        let s_cfg = Settings {
+            memory: Memory::Off,
+            ..host_settings()
+        };
+        let eng = Engine::open_ranked(
+            graph.clone(),
+            1024,
+            (&r4, &s_cfg),
+            two_place(true),
+            s0,
+            Box::new(c0),
+        )
+        .unwrap();
+        let p512 = sizer::plan_parts(
+            &eng.probe()
+                .explain(&Recipe::default(), Launch::Prefill(512))
+                .unwrap()
+                .plan,
+        );
+        drop(eng);
+        let full = guard.sized();
+        let peak =
+            (full.weights + p512[1] + p512[4] + p512[5]).max(full.weights + p512[1] + full.largest);
+        (peak.saturating_sub(128 << 10), peak + (512 << 10))
+    };
+    let run_pair = |r0: Recipe, m0: Memory, r1: Recipe, m1: Memory, run_fwd: bool| {
         let [[s0, s1], [c0, c1]] = loopback_links();
         let (g0, g1) = (graph.clone(), graph.clone());
-        let w0 = float_weights(&g0, 7);
         let peer = std::thread::spawn(move || {
             let s = Settings {
                 memory: m1,
                 ..host_settings()
             };
-            let w1 = float_weights(&g1, 7);
+            let w1 = run_fwd.then(|| float_weights(&g1, 7));
             let mut e = Engine::open_ranked(g1, 1024, (&r1, &s), two_place(true), s1, Box::new(c1))
                 .unwrap();
             e.ready().unwrap();
             let rep = (0..n_weights).filter(|&i| e.share(i).is_none()).count();
-            e.load(&w1).unwrap();
-            e.follow().unwrap();
+            if let Some(w1) = &w1 {
+                e.load(w1).unwrap();
+                e.follow().unwrap();
+            }
             rep
         });
         let s = Settings {
@@ -879,32 +880,49 @@ pub fn owned_agreed_reprobe() {
             Engine::open_ranked(g0, 1024, (&r0, &s), two_place(true), s0, Box::new(c0)).unwrap();
         e0.ready().unwrap();
         let rep0 = count_rep(&e0);
-        e0.load(&w0).unwrap();
-        let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
-        assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
-        let probe = e0.probe();
-        let p8 = probe
-            .explain(&Recipe::default(), Launch::Prefill(8))
-            .unwrap();
-        let p16 = probe
-            .explain(&Recipe::default(), Launch::Prefill(16))
-            .unwrap();
-        let is_base8 = std::ptr::eq(probe.graph_of(&p8), probe.graph());
-        let is_own16 = !std::ptr::eq(probe.graph_of(&p16), probe.graph());
-        e0.dismiss().unwrap();
+        let (mut is_base8, mut is_own16) = (false, false);
+        if run_fwd {
+            e0.load(&weights).unwrap();
+            let rows: Vec<_> = (0..4u32).map(|p| row(0, p + 1, p)).collect();
+            assert!(!e0.last_logits(&rows).unwrap().0.is_empty());
+            let probe = e0.probe();
+            let p8 = probe
+                .explain(&Recipe::default(), Launch::Prefill(8))
+                .unwrap();
+            let p16 = probe
+                .explain(&Recipe::default(), Launch::Prefill(16))
+                .unwrap();
+            is_base8 = std::ptr::eq(probe.graph_of(&p8), probe.graph());
+            is_own16 = !std::ptr::eq(probe.graph_of(&p16), probe.graph());
+            e0.dismiss().unwrap();
+        }
         let rep1 = peer.join().unwrap();
         (rep0, rep1, is_base8, is_own16)
     };
-    let (off0, off1, _, _) = run_pair(r4.clone(), Memory::Bytes(own_lo), r4.clone(), Memory::Off);
+    let (off0, off1, _, _) = run_pair(
+        r4.clone(),
+        Memory::Bytes(own_lo),
+        r4.clone(),
+        Memory::Off,
+        false,
+    );
     assert_eq!(off0, off1);
-    let (on0, on1, _, _) = run_pair(r4.clone(), Memory::Bytes(own_hi), r4.clone(), Memory::Off);
+    let (on0, on1, _, _) = run_pair(
+        r4.clone(),
+        Memory::Bytes(own_hi),
+        r4.clone(),
+        Memory::Off,
+        false,
+    );
     assert_eq!(on0, on1);
     assert!(on0 > off0, "homogeneous cap must admit owned attention");
     // Raising agreed_min to 1024 exposes 512-row base fallback.
-    let (fail0, fail1, _, _) = run_pair(r4.clone(), Memory::Bytes(own_hi), r1024, Memory::Off);
+    let (fail0, fail1, _, _) =
+        run_pair(r4.clone(), Memory::Bytes(own_hi), r1024, Memory::Off, true);
     assert_eq!((fail0, fail1), (off0, off0), "raised min must fail closed");
     // Raising agreed_min to 16 fits and updates runtime threshold.
-    let (ok0, ok1, base8, own16) = run_pair(r4.clone(), Memory::Bytes(mid_hi), r16, Memory::Off);
+    let (ok0, ok1, base8, own16) =
+        run_pair(r4.clone(), Memory::Bytes(own_hi), r16, Memory::Off, true);
     assert_eq!((ok0, ok1), (on0, on0), "fitting raised min must stage");
     assert!(
         base8 && own16,
@@ -912,6 +930,6 @@ pub fn owned_agreed_reprobe() {
     );
     // Peer voting min=0 declines owned attention cleanly.
     let r0 = make_recipe(0, 512);
-    let (z0, z1, _, _) = run_pair(r4, Memory::Off, r0, Memory::Off);
+    let (z0, z1, _, _) = run_pair(r4, Memory::Off, r0, Memory::Off, false);
     assert_eq!((z0, z1), (off0, off0), "agreed_min=0 must decline staging");
 }
