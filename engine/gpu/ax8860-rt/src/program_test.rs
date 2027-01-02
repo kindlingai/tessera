@@ -72,7 +72,9 @@ fn shot_chains_replay() {
     // Captures that cannot fit in one resident block split cleanly.
     let body = "cores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
                 segment {\na = load x[core, :]\ny[core, :] = store teng.add(a, a)\n}\n";
-    let mul_body = body.replace("teng.add", "teng.mul");
+    let mul_body = body
+        .replace("teng.add", "teng.mul")
+        .replace("segment {", "segment {\nbuffer most u8[7000000]");
     let k = driver.compile(&format!("kernel plain\n{body}")).unwrap();
     let q = driver.compile(&format!("kernel plain2\n{body}")).unwrap();
     let p = driver
@@ -107,8 +109,8 @@ fn shot_chains_replay() {
         .unwrap();
     assert!(g.resident_chunks() == 2 && g.split_reason().is_some());
     run_chk(&g, b, 1.5, 144.0);
-    let sep = driver.graph(vec![step(&p, a, b), step(&p, b, a)]).unwrap();
+    let sep = driver.graph(vec![step(&p, a, b), step(&k, b, a)]).unwrap();
     assert!(!sep.is_resident() && sep.separate_reason().is_some());
-    run_chk(&sep, a, 2.0, 16.0);
+    run_chk(&sep, a, 2.0, 8.0);
     let _ = [a, b, c].map(|p| driver.free_cmm(p));
 }
