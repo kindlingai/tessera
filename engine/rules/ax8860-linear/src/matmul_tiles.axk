@@ -35,6 +35,10 @@ param pieces = 4
 param x_units = 2 in [1, 2]
 # 1: each core starts at other inputs.
 param turned_cores = 0 in [0, 1]
+# Products between the first products of two cores.
+param product_shift = 0
+# 1: all cores start together.
+param together = 0 in [0, 1]
 # Tiles of one core.
 param passes = 1
 
@@ -124,11 +128,12 @@ def load_inputs(a_at, x, wide, one32, p, q) {
 
 # Stores the results of product `i`.
 def store_results(to, result, raw, scale, i) {
-    let width = min(128, tile_outputs - 128 * i)
+    let row = 128 * ((i + core * product_shift) % products)
+    let width = min(128, tile_outputs - row)
     if format == 3 {
         result[:] = teng.mul(raw, scale[:, ..1]) on teng[i % 4]
     }
-    to[:, 128 * i..+width] = store result[:, ..width] on sdma[i % 2]
+    to[:, row..+width] = store result[:, ..width] on sdma[i % 2]
 }
 
 # One pass of a product with BF16 weights.
@@ -191,7 +196,7 @@ def run_tile(a_at, codes_at, scales_at, out_at) {
         if step < groups {
             let of = load_in * ((step / products + first_load) % loads)
             let line = min(load_in, inputs - of)
-            let row = 128 * (step % products)
+            let row = 128 * ((step + core * product_shift) % products)
             let width = min(128, tile_outputs - row)
             let to = weights[step % buffers]
             to[..width, ..line / 16 * code_16] = load codes_at[row..+width, of / 16 * code_16..+line / 16 * code_16] on sdma[step % 2]
@@ -279,6 +284,11 @@ def run_one() {
     }
 }
 
+if together == 1 {
+    segment {
+        exchange
+    }
+}
 if passes == 1 {
     segment {
         run_one()

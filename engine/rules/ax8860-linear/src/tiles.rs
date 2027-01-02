@@ -1,6 +1,6 @@
 //! Matmul kernels that keep tiles of rows in OCM.
 
-use crate::cost::{BEAT_BYTES, OCM_MAIN, SIM_COST, channel_factor, line_bytes};
+use crate::cost::{BEAT_BYTES, DRAM_PERIOD, OCM_MAIN, SIM_COST, channel_factor, line_bytes};
 use crate::matmul::{JOB_OUTPUTS, Kind, MAX_ROWS, QUANT_PARTS, Site};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel};
 use tessera_lower::form::Load as Stored;
@@ -15,6 +15,8 @@ const OUT_STEP: usize = 16;
 const CORES: usize = 4;
 /// CONV and TENG units of a core.
 const UNITS: usize = 4;
+/// Cycles of a segment that starts all cores together.
+const EXCHANGE: f64 = 800.0;
 /// Words of one line of the tile table.
 const STEP_WORDS: usize = 8;
 /// OCM bytes for the microcode of one segment.
@@ -42,6 +44,10 @@ tessera_lower::knob_table! {
     x_units, knob 1..=2, unset;
     // 1 if each core starts at other inputs.
     turned_cores, knob 0..=1, unset;
+    // Products between the first products of two cores.
+    product_shift, knob 0..=1048575, unset;
+    // Fewest cycles of kernels whose cores start together.
+    least_together = 40000, knob 0..=1048576;
     // Most weight loads in OCM.
     buffers = 8, knob 2..=1024;
     // Most weight loads that start before their products.
@@ -76,6 +82,8 @@ struct Plan {
     pieces: usize,
     x_units: usize,
     turned: bool,
+    product_shift: usize,
+    together: bool,
 }
 
 impl Plan {
@@ -239,16 +247,18 @@ impl Tiled<'_> {
         let rate = sim.core_rate(CORES);
         let width = JOB_OUTPUTS.min(p.outputs);
         let x_stride = self.site.k * self.in_bytes();
-        let x_line = (p.pass_in * p.joined).min(self.site.k) * self.in_bytes();
-        let mut busy = self.conflict(p, x_stride, x_line, 3 - p.x_units);
-        if p.x_units == 1 {
-            // Units with different passes drift apart.
-            busy = 1.0 + (busy - 1.0) / 4.0;
-        }
+        let busy = self.conflict(
+            p,
+            x_stride,
+            p.pass_in * self.in_bytes(),
+            p.joined,
+            3 - p.x_units,
+        );
         let x_bytes = line_bytes(&sim, p.rows, x_stride / parts) * busy;
         let x_pass = x_bytes / rate.min(sim.sdma_port_bytes * p.x_units as f64);
         let w_line = code * (p.pass_in * p.joined).min(self.site.k) / self.site.k;
-        let mut w_load = line_bytes(&sim, width, code / loads) * self.conflict(p, code, w_line, 1);
+        let mut w_load =
+            line_bytes(&sim, width, code / loads) * self.conflict(p, code, w_line, 1, 1);
         if scale > 0 {
             w_load += line_bytes(&sim, width, scale / loads);
         }
@@ -257,7 +267,7 @@ impl Tiled<'_> {
         let groups = (products * loads) as f64;
         let dram = x_bytes / rate * parts as f64 + w_load * groups + store * products as f64;
         // Each output slot waits for its job and its store.
-        let store = store * self.store_conflict(p);
+        let store = store * self.store_conflict(p.rows, p.outputs, p.product_shift);
         let turns = products as f64 / slots as f64;
         let ring = turns * (job * p.row_parts.div_ceil(UNITS) as f64 + sum + store)
             - products as f64 * p.row_parts as f64 * job / lanes;
@@ -267,7 +277,9 @@ impl Tiled<'_> {
         let start = x_pass + w_load + sim.conv_latency;
         let tail = store * products.min(2) as f64 + ring.max(0.0);
         let passes = self.tiles(p).div_ceil(CORES) as f64;
-        passes * (compute.max(dram) + start + tail + wait) + self.code(p) as f64 / sim.idma_bytes
+        // Close rates of both units delay each other.
+        let both = (compute.powi(4) + dram.powi(4)).powf(0.25);
+        passes * (both + start + tail + wait) + self.code(p) as f64 / sim.idma_bytes
     }
 
     /// Least `estimate` of plans with such tiles.
@@ -286,29 +298,50 @@ impl Tiled<'_> {
     }
 
     /// Time factor of the lines that all cores load.
-    fn conflict(&self, p: &Plan, stride: usize, line: usize, each: usize) -> f64 {
+    fn conflict(&self, p: &Plan, stride: usize, line: usize, step: usize, each: usize) -> f64 {
         let (_, loads) = self.loads(p);
+        let lines_in = stride.div_ceil(line);
         let mut lines = Vec::with_capacity(CORES * each);
         for core in 0..CORES {
             let turn = if p.turned { core * loads / CORES } else { 0 };
             for next in 0..each {
-                lines.push(((turn + next) % loads * line, line));
+                let first = (turn * step + next) % lines_in * line;
+                lines.push((first, line.min(stride - first)));
             }
         }
         channel_factor(stride, &lines)
     }
 
     /// Time factor of the results that all cores store.
-    fn store_conflict(&self, p: &Plan) -> f64 {
-        let across = self.site.n.div_ceil(p.outputs);
-        let line = JOB_OUTPUTS.min(p.outputs) * self.out_bytes();
+    fn store_conflict(&self, rows: usize, outputs: usize, shift: usize) -> f64 {
+        let across = self.site.n.div_ceil(outputs);
+        let tiles = self.site.batches * self.site.m.div_ceil(rows) * across;
+        let products = outputs.div_ceil(JOB_OUTPUTS);
+        let line = JOB_OUTPUTS.min(outputs) * self.out_bytes();
         let mut lines = Vec::with_capacity(2 * CORES);
         for core in 0..CORES {
-            let tile = core * self.tiles(p) / CORES % across;
-            let first = (tile * p.outputs).min(self.site.n - p.outputs) * self.out_bytes();
-            lines.extend([(first, line), (first + line, line)]);
+            let tile = core * tiles / CORES % across;
+            let first = (tile * outputs).min(self.site.n - outputs) * self.out_bytes();
+            for next in 0..2 {
+                lines.push((first + (core * shift + next) % products * line, line));
+            }
         }
         channel_factor(self.site.n * self.out_bytes(), &lines)
+    }
+
+    /// The shift of products with the least store conflict.
+    fn product_shift(&self, rows: usize, outputs: usize) -> usize {
+        let line = JOB_OUTPUTS * self.out_bytes();
+        // Further shifts use the same channels again.
+        let period = (DRAM_PERIOD / line).min(outputs.div_ceil(JOB_OUTPUTS));
+        let mut best = (f64::INFINITY, 0);
+        for shift in 0..period {
+            let factor = self.store_conflict(rows, outputs, shift);
+            if factor < best.0 {
+                best = (factor, shift);
+            }
+        }
+        best.1
     }
 
     /// Plans that fit, in order of their estimated time.
@@ -365,6 +398,8 @@ impl Tiled<'_> {
         let products = outputs.div_ceil(JOB_OUTPUTS);
         // Different pass orders must not store the same results.
         let apart = !self.shares_results(rows, outputs);
+        let shift = tune.product_shift();
+        let product_shift = shift.unwrap_or_else(|| self.product_shift(rows, outputs));
         let mut joins = vec![1, 2, 3, parts];
         joins.retain(|&j| j <= parts);
         joins.dedup();
@@ -395,10 +430,16 @@ impl Tiled<'_> {
                         pieces: tune.pieces(),
                         x_units,
                         turned: apart && loads > 1 && tune.turned_cores() != Some(0),
+                        product_shift,
+                        together: false,
                     };
                     if let Some(mut plan) = self.shrink(want) {
                         plan.ahead = tune.ahead().min(plan.buffers - 1);
-                        out.push((self.estimate(&plan), plan));
+                        let cycles = self.estimate(&plan);
+                        // Cores use different channels only while in step.
+                        let differ = plan.turned || plan.product_shift > 0;
+                        plan.together = differ && cycles >= tune.least_together() as f64;
+                        out.push((cycles, plan));
                     }
                 }
             }
@@ -505,6 +546,8 @@ impl Tiled<'_> {
             ("pieces", p.pieces),
             ("x_units", p.x_units),
             ("turned_cores", usize::from(p.turned)),
+            ("product_shift", p.product_shift),
+            ("together", usize::from(p.together)),
             ("passes", passes),
         ];
         let text = KERNEL.exact_with(tree, &params, &consts)?;
@@ -525,11 +568,17 @@ impl Tiled<'_> {
             reads: reads.to_vec(),
             writes: vec![write],
         };
-        let mut kernel = base.repeats(1);
+        let mut kernel = base.repeats(1.into());
         let pass = kernel.load(batches * m)?.trip.float;
-        // The microcode loads only before the first pass.
-        let code = self.code(p) as f64 / SIM_COST.idma_bytes;
-        kernel.passes = passes;
+        // These occur only before the first pass.
+        let mut code = self.code(p) as f64 / SIM_COST.idma_bytes;
+        if p.together {
+            code += EXCHANGE;
+        }
+        let tiles = self.tiles(p);
+        let first = |core: usize| core * tiles / CORES;
+        let cores: Vec<usize> = (0..CORES).map(|c| first(c + 1) - first(c)).collect();
+        kernel.passes = cores.into();
         Some((passes as f64 * (pass - code) + code, kernel))
     }
 }
