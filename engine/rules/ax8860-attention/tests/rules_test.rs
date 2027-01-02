@@ -228,6 +228,8 @@ fn attends_mla_rows() {
     }
     let (g5, s5) = (fwd(8, 512, 160, Causal), [(Rows, 512), (Context, 512)]);
     assert!(up(&gs, &sb(2, 16), &[Context], &d1).is_err() && up(&g5, &s5, &[], &d1).is_err());
+    let many = slot_bias_step([16, 1, 512], 512, 0.125, true);
+    assert!(up(&many, &[(Seqs, 1), s5[0], s5[1]], &[], &d1).is_ok());
 }
 
 fn run_rows(g: &Graph, pins: Pins, knob: &str, at: usize, steps: Steps) {
@@ -357,9 +359,7 @@ fn runs_dual_pool_comp() {
             let sz = [(Rows, sl.len() as u64), (Context, ctx)];
             let mut x = p.inputs(&sz);
             (x[6], x[7]) = (u32t(sl.to_vec()), u32t(ps.to_vec()));
-            if mode != 4 {
-                x[4] = u32t(pk.to_vec()).reshaped(vec![sl.len(), 2]);
-            }
+            let _ = (mode != 4).then(|| x[4] = u32t(pk.to_vec()).reshaped(vec![sl.len(), 2]));
             assert!(p.step(&sz, &x, [&r4[..], &r5][usize::from(mode == 4)]) < 0.005);
         }
     }
