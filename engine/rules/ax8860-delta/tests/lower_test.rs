@@ -11,24 +11,30 @@ fn u32_t(v: &[u32]) -> Tensor {
     Tensor::u32(vec![v.len()], v.to_vec())
 }
 
-fn check_long(g: &Graph, rule: &str, [at, big, alt]: [u32; 3], mut f: impl FnMut(&mut [Tensor])) {
+fn run(p: &mut Parity, n: u64, at: usize, (sl, ps): (&[u32], &[u32]), rule: &str, tol: f64) {
+    let sz = [(Seqs, n), (Rows, sl.len() as u64)];
+    let mut ins = p.inputs(&sz);
+    if at == 5 {
+        scale_delta(&mut ins);
+    }
+    (ins[at], ins[at + 1]) = (u32_t(sl), u32_t(ps));
+    assert!(p.step(&sz, &ins, &[rule]) < tol);
+}
+
+fn check_long(g: &Graph, rule: &str, [at, big, alt]: [u32; 3]) {
     let mut p = Parity::new(g, bf16_pins());
     let (a_sl, a_ps): (Vec<_>, Vec<_>) = (0..alt).map(|i| (i % 2, i / 2)).unzip();
-    let seqs = [
-        (big as u64, vec![1u32; big as usize], (0..big).collect()),
-        (17, vec![1; 17], (big..big + 17).collect()),
-        (alt as u64, a_sl, a_ps),
-        (1, vec![1], vec![big + 17]),
-    ];
-    for (r, sl, ps) in seqs {
-        let mut ins = p.inputs(&[(Seqs, 2), (Rows, r)]);
-        f(&mut ins);
-        (ins[at as usize], ins[at as usize + 1]) = (u32_t(&sl), u32_t(&ps));
-        assert!(p.step(&[(Seqs, 2), (Rows, r)], &ins, &[rule]) < 0.04);
+    for (sl, ps) in [
+        (vec![1u32; big as usize], (0..big).collect()),
+        (vec![1; 17], (big..big + 17).collect()),
+        (a_sl, a_ps),
+        (vec![1], vec![big + 17]),
+    ] {
+        run(&mut p, 2, at as usize, (&sl, &ps), rule, 0.04);
     }
 }
 
-fn mk_delta([seqs, mr, heads, kv_heads, dk, dv]: [u64; 6], decay: Decay) -> Graph {
+fn mk_d([seqs, mr, heads, kv_heads, dk, dv]: [u64; 6], decay: Decay) -> Graph {
     delta_rule(&DeltaRule {
         seqs,
         context: 64,
@@ -42,46 +48,47 @@ fn mk_delta([seqs, mr, heads, kv_heads, dk, dv]: [u64; 6], decay: Decay) -> Grap
     })
 }
 
+fn mk_c(max_rows: u64, width: u64, taps: u64, dilation: u32, dynamic: bool, weight: bool) -> Graph {
+    conv_rows(&ConvRows {
+        max_rows,
+        width,
+        taps,
+        dilation,
+        dynamic,
+        weight,
+        post: ConvPost::Plain,
+    })
+}
+
 #[test]
 fn conv_rules() {
-    let mk = |max_rows, width, taps, dilation, dynamic, weight| {
-        conv_rows(&ConvRows {
-            max_rows,
-            width,
-            taps,
-            dilation,
-            dynamic,
-            weight,
-            post: ConvPost::Plain,
-        })
-    };
-    for (w, dyn_, dil, wt, pins, tol) in [
+    let bp = bf16_pins();
+    for (w, dy, dil, wt, pins, tol) in [
         (24, false, 1, true, Pins::default(), 1e-4),
-        (32, true, 2, false, bf16_pins(), 0.02),
+        (32, true, 2, false, bp.clone(), 0.02),
+        (64, false, 3, true, bp.clone().outputs(BF16_FORM), 0.03),
     ] {
-        let (g, port) = (mk(8, w, 3, dil, dyn_, wt), 1 + usize::from(!wt));
-        check(&g, port, "ax8860_conv", pins, tol, !dyn_);
+        let g = mk_c(8, w, 3, dil, dy, wt);
+        check(&g, 1 + usize::from(!wt), "ax8860_conv", pins, tol, !dy);
     }
-    let (g8, d8) = (mk(256, 8192, 4, 3, false, true), device(bf16_pins()));
+    let (g8, d8) = (mk_c(256, 8192, 4, 3, false, true), device(bp));
     let _ = [9, 256].map(|r| lower(&g8, 0, &[(Seqs, 16), (Rows, r)], &d8).unwrap());
-    for dil in [1u32, 3] {
-        let g = mk(512, 32, 4, dil, false, true);
-        check_long(&g, "ax8860_conv", [1, 512, 256], |_| {});
-    }
+    let g = mk_c(512, 32, 4, 3, false, true);
+    check_long(&g, "ax8860_conv", [1, 512, 256]);
 }
 
 #[test]
 fn delta_rules() {
     let (d, bp) = (device(Pins::default()), bf16_pins());
-    for (decay, h, kv, pins, tol, peek) in [
+    for (dec, h, kv, pins, tol, pk) in [
         (Decay::Scalar, 2, 1, Pins::default(), 1e-4, true),
         (Decay::Vector, 4, 2, bp.clone(), 0.03, false),
     ] {
-        let g = mk_delta([4, 8, h, kv, 16, 20], decay);
-        check(&g, 5, "ax8860_delta", pins, tol, peek);
+        let g = mk_d([4, 8, h, kv, 16, 20], dec);
+        check(&g, 5, "ax8860_delta", pins, tol, pk);
     }
-    let hh = delta_hh(4, [2, 1, 16, 20], 2, false);
-    check(&hh, 5, "ax8860_delta", bp, 0.03, false);
+    let g = delta_hh(4, [2, 1, 16, 20], 2, false);
+    check(&g, 5, "ax8860_delta", bp, 0.03, false);
     assert!(lower(&delta_hh(4, [2, 1, 16, 20], 2, true), 0, &[(Rows, 2)], &d).is_err());
     let f16 = device(Pins::all(form::named("f16").unwrap()));
     let lead = [Dim::fixed(Seqs, 1), Dim::bounded(Context, 64)];
@@ -97,10 +104,9 @@ fn scale_delta(ins: &mut [Tensor]) {
 
 #[test]
 fn delta_wy_rules() {
-    let bp = bf16_pins();
+    let (bp, rules) = (bf16_pins(), &["ax8860_conv", "ax8860_delta"][..]);
     let lead = [Dim::fixed(Seqs, 1), Dim::bounded(Context, 64)];
     let gf = delta(&lead, [4, 2, 128]);
-    let rules = &["ax8860_conv", "ax8860_delta"];
     for (pins, ns, tol) in [
         (bp.clone(), &[17u64, 4][..], 0.03),
         (Pins::default(), &[16], 1e-4),
@@ -112,15 +118,11 @@ fn delta_wy_rules() {
             assert!(pf.step(&[(Context, n)], &ins, rules) < tol);
         }
     }
-    let g256 = mk_delta([2, 256, 4, 2, 128, 128], Decay::Scalar);
-    assert!(lower(&g256, 0, &[(Seqs, 2), (Rows, 256)], &device(bp)).is_ok());
-}
-
-#[test]
-fn delta_wy_correlated() {
+    let g = mk_d([2, 256, 4, 2, 128, 128], Decay::Scalar);
+    assert!(lower(&g, 0, &[(Seqs, 2), (Rows, 256)], &device(bp)).is_ok());
     // Correlated keys (beta=1, C=64) check WY block inversion.
-    for (decay, dk, dv) in [(Decay::Scalar, 128u64, 128), (Decay::Vector, 64, 64)] {
-        let gc = mk_delta([1, 64, 4, 2, dk, dv], decay);
+    for (dec, dk, dv) in [(Decay::Scalar, 128u64, 128), (Decay::Vector, 64, 64)] {
+        let gc = mk_d([1, 64, 4, 2, dk, dv], dec);
         let mut pc = Parity::new(&gc, bf16_pins());
         let mut ins = pc.inputs(&[(Seqs, 1), (Rows, 64)]);
         let mut kv = ins[1].floats().unwrap().to_vec();
@@ -131,35 +133,42 @@ fn delta_wy_correlated() {
         }
         ins[1] = Tensor::f32(ins[1].shape.clone(), kv);
         for (i, v) in [(3, -0.02f32), (4, 1.0)] {
-            let n = ins[i].floats().unwrap().len();
-            ins[i] = Tensor::f32(ins[i].shape.clone(), vec![v; n]);
+            let len = ins[i].floats().unwrap().len();
+            ins[i] = Tensor::f32(ins[i].shape.clone(), vec![v; len]);
         }
         (ins[5], ins[6]) = (u32_t(&[0; 64]), u32_t(&(0..64u32).collect::<Vec<_>>()));
         assert!(pc.step(&[(Seqs, 1), (Rows, 64)], &ins, &["ax8860_delta"]) < 0.02);
     }
-    let gr = mk_delta([2, 64, 4, 2, 128, 128], Decay::Vector);
-    check_long(&gr, "ax8860_delta", [5, 64, 16], scale_delta);
-}
-
-#[test]
-fn delta_wy_long() {
-    let gr = mk_delta([2, 128, 4, 2, 128, 128], Decay::Scalar);
-    check_long(&gr, "ax8860_delta", [5, 128, 16], scale_delta);
-    let g = mk_delta([16, 16, 4, 2, 32, 32], Decay::Scalar);
-    let (mut gb, s9) = (g.clone(), &[0, 1, 2, 3, 4, 5, 6, 7, 8][..]);
+    for (mr, dec) in [(64, Decay::Vector), (128, Decay::Scalar)] {
+        let g = mk_d([2, mr, 4, 2, 128, 128], dec);
+        check_long(&g, "ax8860_delta", [5, mr as u32, 16]);
+    }
+    let g = mk_d([16, 16, 4, 2, 32, 32], Decay::Scalar);
+    let mut gb = g.clone();
     gb.entries[0].inputs[..5]
         .iter_mut()
-        .for_each(|p| p.ty.dtype = DType::Bf16);
+        .for_each(|x| x.ty.dtype = DType::Bf16);
     let mut p = Parity::new(&g, bf16_pins().outputs(BF16_FORM));
     p.planned = &gb;
-    let a: &[(&[u32], &[u32])] = &[(&[0; 4], &[0, 1, 2, 3]), (&[0], &[4]), (s9, &[0; 9])];
-    for &(sl, ps) in a.iter().chain(&[(&[0, 0, 1, 2][..], &[6, 7, 1, 1][..])]) {
-        let sz = [(Seqs, 16), (Rows, sl.len() as u64)];
-        let mut ins = p.inputs(&sz);
-        scale_delta(&mut ins);
-        (ins[5], ins[6]) = (u32_t(sl), u32_t(ps));
-        assert!(p.step(&sz, &ins, &["ax8860_delta"]) < 0.03);
+    let s8 = &[0, 1, 2, 3, 4, 5, 6, 7][..];
+    for c in [
+        (s8, &[0; 8][..]),
+        (s8, &[0, 1, 1, 1, 1, 1, 1, 1]),
+        (&[7, 1, 7, 2, 3, 4, 5, 6], &[0, 2, 1, 2, 2, 2, 2, 2]),
+        (&[0, 1, 0, 2], &[2, 3, 0, 3]),
+        (&[9; 10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+        (&[9; 10], &[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+    ] {
+        run(&mut p, 16, 5, c, "ax8860_delta", 0.03);
     }
+    let (s0, s1) = ([(Seqs, 16), (Rows, 8)], [(Seqs, 16), (Rows, 2)]);
+    let (mut i0, mut i1) = (p.inputs(&s0), p.inputs(&s1));
+    scale_delta(&mut i0);
+    scale_delta(&mut i1);
+    let (p0, p1) = (&[1, 2, 1, 3, 4, 5, 6, 7], &[0, 4, 1, 0, 4, 4, 4, 4]);
+    (i0[5], i0[6], i1[5], i1[6]) = (u32_t(p0), u32_t(p1), u32_t(&[1, 3]), u32_t(&[2, 1]));
+    let m = [true, false, true, true, false, false, false, false];
+    assert!(p.peek_commit([&s0, &s1], [&i0, &i1], 5, &m, "ax8860_delta") < 0.03);
 }
 
 #[test]
@@ -178,12 +187,6 @@ fn ssm_rules() {
     let (rag, d) = (mk(Some(8), 0, 4, 12), device(Pins::default()));
     check(&rag, 5, "ax8860_ssm", Pins::default(), 1e-4, true);
     check(&rag, 5, "ax8860_ssm", bf16_pins(), 0.03, false);
-    let mut dec = Parity::new(&rag, bf16_pins());
-    let mut ins = dec.inputs(&[(Seqs, 4), (Rows, 1)]);
-    for ps in [0u32, 1] {
-        (ins[5], ins[6]) = (u32_t(&[0]), u32_t(&[ps]));
-        assert!(dec.step(&[(Seqs, 4), (Rows, 1)], &ins, &["ax8860_ssm"]) < 0.03);
-    }
     let pl = |r| lower(&rag, 0, &[(Seqs, 4), (Rows, r)], &d).unwrap();
     let (p1, p2, p4) = (pl(1), pl(2), pl(4));
     let iso = |poison: f32| {

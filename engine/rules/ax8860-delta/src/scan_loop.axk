@@ -126,3 +126,114 @@ def step_row_ctl(
     to_s32(raw_pr, pr_b, 8)
     prev_off[:] = load out_tbl[raw_pr, :] on sdma[1]
 }
+
+# Checks mixed-batch fast-path eligibility and whether any row has pos == 0.
+def mixed_check(dist_f, any_zero, not_fast_f, rs, rp, in_b, idx, idx_r, n, lim_s, lim_p, one, zero) {
+    buffer rs_ok fp32[n, 1]
+    buffer rp_hi fp32[n, 1]
+    rs_ok[:] = teng.sub(lim_s, rs) on teng[0]
+    rs_ok[:] = teng.max(rs_ok, zero) on teng[0]
+    rs_ok[:] = teng.min(rs_ok, one) on teng[0]
+    rp_hi[:] = teng.sub(lim_p, rp) on teng[0]
+    rp_hi[:] = teng.max(rp_hi, zero) on teng[0]
+    rp_hi[:] = teng.min(rp_hi, one) on teng[0]
+    rs_ok[:] = teng.mul(rs_ok, rp_hi) on teng[0]
+    buffer r_bad fp32[n, 1]
+    r_bad[:] = teng.sub(one, rs_ok) on teng[0]
+    r_bad[:] = teng.mul(r_bad, in_b) on teng[0]
+    buffer is_z fp32[n, 1]
+    is_z[:] = teng.sub(one, rp) on teng[1]
+    is_z[:] = teng.max(is_z, zero) on teng[1]
+    is_z[:] = teng.mul(is_z, in_b) on teng[1]
+    buffer pair_bad fp32[n, 1]
+    let rs_row = fp32[1, n] of rs
+    let rp_row = fp32[1, n] of rp
+    let in_row = fp32[1, n] of in_b
+    for g in 0..n / 8 {
+        let u = g % 4
+        let at = 8 * g
+        buffer eq_s fp32[8, n]
+        buffer eq_p fp32[8, n]
+        buffer prev_m fp32[8, n]
+        eq_s[:] = teng.sub(rs[at..+8, :], rs_row) on teng[u]
+        eq_s[:] = teng.mul(eq_s, eq_s) on teng[u]
+        eq_s[:] = teng.sub(one, eq_s) on teng[u]
+        eq_s[:] = teng.max(eq_s, zero) on teng[u]
+        prev_m[:] = teng.sub(idx[at..+8, :], idx_r) on teng[u]
+        prev_m[:] = teng.max(prev_m, zero) on teng[u]
+        prev_m[:] = teng.min(prev_m, one) on teng[u]
+        eq_s[:] = teng.mul(eq_s, prev_m) on teng[u]
+        eq_s[:] = teng.mul(eq_s, in_b[at..+8, :]) on teng[u]
+        eq_s[:] = teng.mul(eq_s, in_row) on teng[u]
+        eq_p[:] = teng.sub(rp[at..+8, :], rp_row) on teng[u]
+        eq_p[:] = teng.mul(eq_p, eq_p) on teng[u]
+        eq_p[:] = teng.sub(one, eq_p) on teng[u]
+        eq_p[:] = teng.max(eq_p, zero) on teng[u]
+        eq_p[:] = teng.max(eq_p, is_z[at..+8, :]) on teng[u]
+        eq_s[:] = teng.mul(eq_s, eq_p) on teng[u]
+        pair_bad[at..+8, :] = teng.row_max(eq_s) on teng[u]
+    }
+    buffer dbad fp32[2, n]
+    dbad[0..+1, :] = teng.max(fp32[1, n] of r_bad, fp32[1, n] of pair_bad) on teng[0]
+    dbad[1..+1, :] = teng.mul(dbad[0..+1, :], one) on teng[0]
+    buffer any_db fp32[2, 1]
+    any_db[:] = teng.row_max(dbad) on teng[0]
+    dist_f[:] = teng.sub(one, any_db[..1, :]) on teng[0]
+    dist_f[:] = teng.add(dist_f, zero) on teng[0]
+    not_fast_f[:] = teng.mul(any_db[..1, :], one) on teng[0]
+    not_fast_f[:] = teng.add(not_fast_f, zero) on teng[0]
+    buffer iz_two fp32[2, n]
+    iz_two[0..+1, :] = teng.mul(fp32[1, n] of is_z, one) on teng[1]
+    iz_two[1..+1, :] = teng.mul(iz_two[0..+1, :], one) on teng[1]
+    buffer any_z fp32[2, 1]
+    any_z[:] = teng.row_max(iz_two) on teng[1]
+    any_zero[:] = teng.mul(any_z[..1, :], dist_f) on teng[1]
+    any_zero[:] = teng.add(any_zero, zero) on teng[1]
+}
+
+# Compacts slots of rows with pos == 0 into `z_slots` and sentinel `z_done`.
+def mixed_compact_zero(z_slots, z_done, rs, rp, in_b, idx, idx_r, n, one, zero) {
+    buffer is_z fp32[n, 1]
+    is_z[:] = teng.sub(one, rp) on teng[0]
+    is_z[:] = teng.max(is_z, zero) on teng[0]
+    is_z[:] = teng.mul(is_z, in_b) on teng[0]
+    buffer z_rank fp32[n, 1]
+    let iz_row = fp32[1, n] of is_z
+    let rs_row = fp32[1, n] of rs
+    for g in 0..n / 8 {
+        let u = g % 4
+        let at = 8 * g
+        buffer le_m fp32[8, n]
+        le_m[:] = teng.sub(idx[at..+8, :], idx_r) on teng[u]
+        le_m[:] = teng.add(le_m, one) on teng[u]
+        le_m[:] = teng.max(le_m, zero) on teng[u]
+        le_m[:] = teng.min(le_m, one) on teng[u]
+        le_m[:] = teng.mul(le_m, iz_row) on teng[u]
+        z_rank[at..+8, :] = teng.sum(le_m) on teng[u]
+    }
+    buffer zr_two fp32[2, n]
+    zr_two[0..+1, :] = teng.mul(fp32[1, n] of z_rank, one) on teng[0]
+    zr_two[1..+1, :] = teng.mul(zr_two[0..+1, :], one) on teng[0]
+    buffer z_cnt fp32[2, 1]
+    z_cnt[:] = teng.row_max(zr_two) on teng[0]
+    let zr_row = fp32[1, n] of z_rank
+    buffer idx1 fp32[n, 1]
+    idx1[:] = teng.add(idx, one) on teng[1]
+    for g in 0..n / 8 {
+        let u = g % 4
+        let at = 8 * g
+        buffer hit fp32[8, n]
+        hit[:] = teng.sub(idx1[at..+8, :], zr_row) on teng[u]
+        hit[:] = teng.mul(hit, hit) on teng[u]
+        hit[:] = teng.sub(one, hit) on teng[u]
+        hit[:] = teng.max(hit, zero) on teng[u]
+        hit[:] = teng.mul(hit, iz_row) on teng[u]
+        hit[:] = teng.mul(hit, rs_row) on teng[u]
+        z_slots[at..+8, :] = teng.sum(hit) on teng[u]
+    }
+    z_done[:] = teng.min(one, one) on teng[2]
+    buffer zd_t fp32[n, 1]
+    zd_t[:] = teng.sub(idx1, z_cnt[..1, :]) on teng[2]
+    zd_t[:] = teng.max(zd_t, zero) on teng[2]
+    z_done[..n, :] = teng.min(zd_t, one) on teng[2]
+}

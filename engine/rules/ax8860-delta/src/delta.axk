@@ -459,6 +459,138 @@ def run_tail_direct(st, from_t, count, hi0, seg_h, j0, j_len, dv_pad) {
     }
 }
 
+def run_delta_gen_fallback() {
+    if loop_gen == 0 {
+        delta_multi_body()
+    } else {
+        let steps_g = s32[batch + 1, 16] of gen_steps
+        let snum_tbl = fp32[slots, 8] of slot_nums
+        let out_tbl = s32[batch, 8] of out_offs
+        let boff_tbl = u8[512] of bit_off_tbl
+        for hseg in 0..div_ceil(h_own, seg_heads) {
+            let hi0 = hseg * seg_heads
+            let seg_h = min(seg_heads, h_own - hi0)
+            for j_blk in 0..div_ceil(dv, tile_dv) {
+                let j0 = j_blk * tile_dv
+                let j_len = min(tile_dv, dv - j0)
+                let dv_pad = div_ceil(j_len, 16) * 16
+                segment {
+                    zero = load zero32
+                    low = load minus_one
+                    keep buffer prev_pos fp32[slots, 8]
+                    keep buffer prev_row fp32[slots, 8]
+                    keep buffer slot_num fp32[slots, 8]
+                    keep buffer pass s32[16]
+                    clear_u(prev_pos, low, 0)
+                    clear_u(prev_row, zero, 1)
+                    slot_num[:] = load snum_tbl on sdma[0]
+                    pass[:] = load steps_g[0, :] on sdma[1]
+                }
+                segment until pass[15] {
+                    exp2 = load exp2_table
+                    to_exp2 = load log2e
+                    q_scale = load scale
+                    one32 = load unity32
+                    zero = load zero32
+                    lim_s = load slots_f
+                    buffer b_off u8[512]
+                    b_off[:] = load boff_tbl on sdma[1]
+                    buffer tbl_keep u8[512]
+                    buffer tbl_adv u8[512]
+                    buffer tbl_nadv u8[512]
+                    buffer tbl_prev u8[512]
+                    buffer begins s32[8, 8]
+                    buffer prev_off s32[8, 8]
+                    let sl_p = s32[1] at slot + pass[6]
+                    let ps_p = s32[1] at position + pass[6]
+                    let cur_r = fp32[1, 1] of pass[8..9]
+                    step_row_ctl(
+                        tbl_keep, tbl_adv, tbl_nadv, tbl_prev, begins, prev_off,
+                        prev_pos, prev_row, slot_num, st_tbl, out_tbl,
+                        sl_p, ps_p, cur_r, b_off, lim_s, one32, zero
+                    )
+                    let st_src = fp32[heads, dk, dv] at state_out + begins[0, ..1]
+                    let st_dst = fp32[heads, dk, dv] at state_out + begins[0, ..1]
+                    buffer st_old[seg_h] fp32[dk, dv_pad]
+                    buffer st_eff[seg_h] fp32[dk, dv_pad]
+                    buffer st_adv[seg_h] fp32[dk, dv_pad]
+                    buffer st_keep[seg_h] fp32[dk, dv_pad]
+                    buffer prod[seg_h] fp32[dk, dv_pad]
+                    buffer diff[seg_h] fp32[1, dv_pad]
+                    buffer q_raw[seg_h] fp32[dk_pad]
+                    buffer q_buf[seg_h] fp32[dk_pad]
+                    buffer k_raw[seg_h] fp32[dk_pad]
+                    buffer k_buf[seg_h] fp32[dk_pad]
+                    buffer v_raw[seg_h] fp32[dv_pad]
+                    buffer v_buf[seg_h] fp32[dv_pad]
+                    buffer prev_o[seg_h] fp32[1, dv_pad]
+                    buffer cur_o[seg_h] fp32[1, dv_pad]
+                    buffer out_a[seg_h] fp32[1, dv_pad]
+                    buffer out_p[seg_h] fp32[1, dv_pad]
+                    for lh in 0..seg_h {
+                        let h = h_start + hi0 + lh
+                        st_old[lh][:, ..j_len] = load st_src[h, :, j0..+j_len] on sdma[0]
+                        load_out_at(prev_o[lh], prev_off[0, ..1], h, j0, j_len, dv_pad, one32, lh % 4)
+                    }
+                    for lh in 0..seg_h {
+                        let h = h_start + hi0 + lh
+                        let u = lh % 4
+                        bit_mask(st_eff[lh], st_old[lh], tbl_keep, dk, dv_pad, u)
+                        step_head_masked(
+                            st_eff[lh], cur_o[lh], prod[lh], diff[lh],
+                            q_raw[lh], q_buf[lh], k_raw[lh], k_buf[lh], v_raw[lh], v_buf[lh],
+                            pass, h, j0, j_len, dv_pad, tbl_adv,
+                            exp2, to_exp2, q_scale, one32, u
+                        )
+                        bit_mask(st_adv[lh], st_eff[lh], tbl_adv, dk, dv_pad, u)
+                        bit_mask(st_keep[lh], st_old[lh], tbl_nadv, dk, dv_pad, u)
+                        st_adv[lh][:] = teng.add(st_adv[lh], st_keep[lh]) on teng[u]
+                        bit_mask(out_a[lh], cur_o[lh], tbl_adv, 1, dv_pad, u)
+                        bit_mask(out_p[lh], prev_o[lh], tbl_prev, 1, dv_pad, u)
+                        out_a[lh][:] = teng.add(out_a[lh], out_p[lh]) on teng[u]
+                    }
+                    for lh in 0..seg_h {
+                        let h = h_start + hi0 + lh
+                        st_dst[h, :, j0..+j_len] = store st_adv[lh][:, ..j_len] on sdma[0]
+                        store_out_at(out_a[lh], pass[5], 1, h, j0, j_len, dv_pad, one32, lh % 4)
+                    }
+                    let next = s32[16] at steps_g + pass[7]
+                    pass[:] = load next on sdma[0]
+                }
+            }
+        }
+    }
+}
+
+def run_mixed_dispatch(dist_f, any_zero, not_fast_f, d_pass, k_rs, k_rp, k_inb, k_idx, seq_off, rows_all) {
+    when s32[1] of any_zero[0, ..1] {
+        segment {
+            one32 = load unity32
+            zero = load zero32
+            keep buffer z_slots fp32[rows_all, 1]
+            keep buffer z_done fp32[rows_all + 8, 1]
+            mixed_compact_zero(
+                z_slots, z_done, k_rs, k_rp, k_inb, k_idx,
+                fp32[1, rows_all] of k_idx, rows_all, one32, zero
+            )
+        }
+        let z_done_s = s32[rows_all + 8] of z_done
+        segment until z_done_s[0] {
+            run_zero_slot_pass(z_slots, z_done, rows_all)
+        }
+    }
+    when s32[1] of dist_f[0, ..1] {
+        let steps_d = s32[batch + 1, 16] of gen_steps
+        let ring = min(ring_heads, h_own)
+        segment until d_pass[15] {
+            run_dist_one_pass(seq_off, k_rs, d_pass, steps_d, ring, rows_all)
+        }
+    }
+    when s32[1] of not_fast_f[0, ..1] {
+        run_delta_gen_fallback()
+    }
+}
+
 if wy == 1 {
     let C = chunk_t
     let n_chunks = batch / C
@@ -620,12 +752,14 @@ if wy == 1 {
                 lim_b = load batch_f
                 lim_p = load max_pos_f
                 keep buffer fast_f fp32[1, 8]
-                keep buffer dist_f fp32[1, 8]
-                keep buffer not_fast_f fp32[1, 8]
+                keep buffer nf_f fp32[1, 8]
                 keep buffer f_load_f fp32[1, 8]
                 keep buffer f_zero_f fp32[1, 8]
                 keep buffer seq_off s32[8, 8]
-                keep buffer d_pass s32[16]
+                keep buffer k_rs fp32[rows_all * dist_one + 1 * (dist_one == 0), 1]
+                keep buffer k_rp fp32[rows_all * dist_one + 1 * (dist_one == 0), 1]
+                keep buffer k_inb fp32[rows_all * dist_one + 1 * (dist_one == 0), 1]
+                keep buffer k_idx fp32[rows_all * dist_one + 1 * (dist_one == 0), 1]
                 buffer byte_t s32[128]
                 byte_t[:] = load byte_bf16 on sdma[0]
                 let byte_128 = bf16[1, 128] of byte_t[..64]
@@ -657,6 +791,12 @@ if wy == 1 {
                 in_b[:] = teng.sub(lim_b, idx) on teng[1]
                 in_b[:] = teng.max(in_b, zero) on teng[1]
                 in_b[:] = teng.min(in_b, one32) on teng[1]
+                if dist_one == 1 {
+                    k_rs[:] = teng.mul(row_slots, one32) on teng[0]
+                    k_rp[:] = teng.mul(row_pos, one32) on teng[2]
+                    k_inb[:] = teng.mul(in_b, one32) on teng[3]
+                    k_idx[:] = teng.mul(idx, one32) on teng[0]
+                }
                 in_t[:] = teng.min(idx, one32) on teng[1]
                 in_t[:] = teng.mul(in_t, in_b) on teng[1]
                 s_bad[:] = teng.sub(row_slots, row_slots[..1, :]) on teng[1]
@@ -683,61 +823,8 @@ if wy == 1 {
                 fast_f[:] = teng.mul(fast_f, s0_ok) on teng[1]
                 fast_f[:] = teng.mul(fast_f, p0_ok) on teng[1]
                 fast_f[:] = teng.add(fast_f, zero) on teng[1]
-                if dist_one == 1 {
-                    buffer rs_ok fp32[rows_all, 1]
-                    buffer rp_hi fp32[rows_all, 1]
-                    buffer rp_nz fp32[rows_all, 1]
-                    rs_ok[:] = teng.sub(lim_s, row_slots) on teng[2]
-                    rs_ok[:] = teng.max(rs_ok, zero) on teng[2]
-                    rs_ok[:] = teng.min(rs_ok, one32) on teng[2]
-                    rp_hi[:] = teng.sub(lim_p, row_pos) on teng[2]
-                    rp_hi[:] = teng.max(rp_hi, zero) on teng[2]
-                    rp_hi[:] = teng.min(rp_hi, one32) on teng[2]
-                    rp_nz[:] = teng.max(row_pos, zero) on teng[2]
-                    rp_nz[:] = teng.min(rp_nz, one32) on teng[2]
-                    rs_ok[:] = teng.mul(rs_ok, rp_hi) on teng[2]
-                    rs_ok[:] = teng.mul(rs_ok, rp_nz) on teng[2]
-                    buffer r_bad fp32[rows_all, 1]
-                    r_bad[:] = teng.sub(one32, rs_ok) on teng[2]
-                    r_bad[:] = teng.mul(r_bad, in_b) on teng[2]
-                    buffer eq_s fp32[rows_all, rows_all]
-                    let rs_row = fp32[1, rows_all] of row_slots
-                    let in_row = fp32[1, rows_all] of in_b
-                    eq_s[:] = teng.sub(row_slots, rs_row) on teng[3]
-                    eq_s[:] = teng.mul(eq_s, eq_s) on teng[3]
-                    eq_s[:] = teng.sub(one32, eq_s) on teng[3]
-                    eq_s[:] = teng.max(eq_s, zero) on teng[3]
-                    eq_s[:] = teng.mul(eq_s, in_b) on teng[3]
-                    eq_s[:] = teng.mul(eq_s, in_row) on teng[3]
-                    buffer cnt_s fp32[rows_all, 1]
-                    for g in 0..rows_all / 8 {
-                        cnt_s[g * 8..+8, :] = teng.sum(eq_s[g * 8..+8, :]) on teng[3]
-                    }
-                    buffer dup_bad fp32[rows_all, 1]
-                    dup_bad[:] = teng.sub(cnt_s, one32) on teng[3]
-                    dup_bad[:] = teng.max(dup_bad, zero) on teng[3]
-                    dup_bad[:] = teng.min(dup_bad, one32) on teng[3]
-                    buffer dbad fp32[2, rows_all]
-                    dbad[0..+1, :] = teng.max(fp32[1, rows_all] of r_bad, fp32[1, rows_all] of dup_bad) on teng[2]
-                    dbad[1..+1, :] = teng.mul(dbad[0..+1, :], one32) on teng[2]
-                    buffer any_db fp32[2, 1]
-                    any_db[:] = teng.row_max(dbad) on teng[2]
-                    dist_f[:] = teng.sub(one32, any_db[..1, :]) on teng[2]
-                    buffer nf_tmp fp32[1, 8]
-                    nf_tmp[:] = teng.sub(one32, fast_f) on teng[2]
-                    dist_f[:] = teng.mul(dist_f, nf_tmp) on teng[2]
-                    dist_f[:] = teng.add(dist_f, zero) on teng[2]
-                    buffer nd_tmp fp32[1, 8]
-                    nd_tmp[:] = teng.sub(one32, dist_f) on teng[2]
-                    not_fast_f[:] = teng.mul(nf_tmp, nd_tmp) on teng[2]
-                    not_fast_f[:] = teng.add(not_fast_f, zero) on teng[2]
-                    let steps_d = s32[batch + 1, 16] of gen_steps
-                    d_pass[:] = load steps_d[0, :] on sdma[1]
-                } else {
-                    clear_u(dist_f, zero, 2)
-                    not_fast_f[:] = teng.sub(one32, fast_f) on teng[1]
-                    not_fast_f[:] = teng.add(not_fast_f, zero) on teng[1]
-                }
+                nf_f[:] = teng.sub(one32, fast_f) on teng[1]
+                nf_f[:] = teng.add(nf_f, zero) on teng[1]
                 buffer p0_nz fp32[1, 8]
                 p0_nz[:] = teng.max(row_pos[..1, :], zero) on teng[1]
                 p0_nz[:] = teng.min(p0_nz, one32) on teng[1]
@@ -893,115 +980,27 @@ if wy == 1 {
                 }
                 }
             }
-            if dist_one == 1 {
-                when s32[1] of dist_f[0, ..1] {
-                    let steps_d = s32[batch + 1, 16] of gen_steps
-                    let ring = min(ring_heads, h_own)
-                    segment until d_pass[15] {
-                        run_dist_one_pass(seq_off, d_pass, steps_d, ring)
+            when s32[1] of nf_f[0, ..1] {
+                if dist_one == 1 {
+                    segment {
+                        one32 = load unity32
+                        zero = load zero32
+                        lim_s = load slots_f
+                        lim_p = load max_pos_f
+                        keep buffer dist_f fp32[1, 8]
+                        keep buffer any_zero fp32[1, 8]
+                        keep buffer not_fast_f fp32[1, 8]
+                        keep buffer d_pass s32[16]
+                        mixed_check(
+                            dist_f, any_zero, not_fast_f, k_rs, k_rp, k_inb, k_idx,
+                            fp32[1, rows_all] of k_idx, rows_all, lim_s, lim_p, one32, zero
+                        )
+                        let steps_d = s32[batch + 1, 16] of gen_steps
+                        d_pass[:] = load steps_d[0, :] on sdma[1]
                     }
-                }
-            }
-            when s32[1] of not_fast_f[0, ..1] {
-                if loop_gen == 0 {
-                    delta_multi_body()
+                    run_mixed_dispatch(dist_f, any_zero, not_fast_f, d_pass, k_rs, k_rp, k_inb, k_idx, seq_off, rows_all)
                 } else {
-                    let steps_g = s32[batch + 1, 16] of gen_steps
-                    let snum_tbl = fp32[slots, 8] of slot_nums
-                    let out_tbl = s32[batch, 8] of out_offs
-                    let boff_tbl = u8[512] of bit_off_tbl
-                    for hseg in 0..div_ceil(h_own, seg_heads) {
-                        let hi0 = hseg * seg_heads
-                        let seg_h = min(seg_heads, h_own - hi0)
-                        for j_blk in 0..div_ceil(dv, tile_dv) {
-                            let j0 = j_blk * tile_dv
-                            let j_len = min(tile_dv, dv - j0)
-                            let dv_pad = div_ceil(j_len, 16) * 16
-                            segment {
-                                zero = load zero32
-                                low = load minus_one
-                                keep buffer prev_pos fp32[slots, 8]
-                                keep buffer prev_row fp32[slots, 8]
-                                keep buffer slot_num fp32[slots, 8]
-                                keep buffer pass s32[16]
-                                clear_u(prev_pos, low, 0)
-                                clear_u(prev_row, zero, 1)
-                                slot_num[:] = load snum_tbl on sdma[0]
-                                pass[:] = load steps_g[0, :] on sdma[1]
-                            }
-                            segment until pass[15] {
-                                exp2 = load exp2_table
-                                to_exp2 = load log2e
-                                q_scale = load scale
-                                one32 = load unity32
-                                zero = load zero32
-                                lim_s = load slots_f
-                                buffer b_off u8[512]
-                                b_off[:] = load boff_tbl on sdma[1]
-                                buffer tbl_keep u8[512]
-                                buffer tbl_adv u8[512]
-                                buffer tbl_nadv u8[512]
-                                buffer tbl_prev u8[512]
-                                buffer begins s32[8, 8]
-                                buffer prev_off s32[8, 8]
-                                let sl_p = s32[1] at slot + pass[6]
-                                let ps_p = s32[1] at position + pass[6]
-                                let cur_r = fp32[1, 1] of pass[8..9]
-                                step_row_ctl(
-                                    tbl_keep, tbl_adv, tbl_nadv, tbl_prev, begins, prev_off,
-                                    prev_pos, prev_row, slot_num, st_tbl, out_tbl,
-                                    sl_p, ps_p, cur_r, b_off, lim_s, one32, zero
-                                )
-                                let st_src = fp32[heads, dk, dv] at state_out + begins[0, ..1]
-                                let st_dst = fp32[heads, dk, dv] at state_out + begins[0, ..1]
-                                buffer st_old[seg_h] fp32[dk, dv_pad]
-                                buffer st_eff[seg_h] fp32[dk, dv_pad]
-                                buffer st_adv[seg_h] fp32[dk, dv_pad]
-                                buffer st_keep[seg_h] fp32[dk, dv_pad]
-                                buffer prod[seg_h] fp32[dk, dv_pad]
-                                buffer diff[seg_h] fp32[1, dv_pad]
-                                buffer q_raw[seg_h] fp32[dk_pad]
-                                buffer q_buf[seg_h] fp32[dk_pad]
-                                buffer k_raw[seg_h] fp32[dk_pad]
-                                buffer k_buf[seg_h] fp32[dk_pad]
-                                buffer v_raw[seg_h] fp32[dv_pad]
-                                buffer v_buf[seg_h] fp32[dv_pad]
-                                buffer prev_o[seg_h] fp32[1, dv_pad]
-                                buffer cur_o[seg_h] fp32[1, dv_pad]
-                                buffer out_a[seg_h] fp32[1, dv_pad]
-                                buffer out_p[seg_h] fp32[1, dv_pad]
-                                for lh in 0..seg_h {
-                                    let h = h_start + hi0 + lh
-                                    st_old[lh][:, ..j_len] = load st_src[h, :, j0..+j_len] on sdma[0]
-                                    load_out_at(prev_o[lh], prev_off[0, ..1], h, j0, j_len, dv_pad, one32, lh % 4)
-                                }
-                                for lh in 0..seg_h {
-                                    let h = h_start + hi0 + lh
-                                    let u = lh % 4
-                                    bit_mask(st_eff[lh], st_old[lh], tbl_keep, dk, dv_pad, u)
-                                    step_head_masked(
-                                        st_eff[lh], cur_o[lh], prod[lh], diff[lh],
-                                        q_raw[lh], q_buf[lh], k_raw[lh], k_buf[lh], v_raw[lh], v_buf[lh],
-                                        pass, h, j0, j_len, dv_pad, tbl_adv,
-                                        exp2, to_exp2, q_scale, one32, u
-                                    )
-                                    bit_mask(st_adv[lh], st_eff[lh], tbl_adv, dk, dv_pad, u)
-                                    bit_mask(st_keep[lh], st_old[lh], tbl_nadv, dk, dv_pad, u)
-                                    st_adv[lh][:] = teng.add(st_adv[lh], st_keep[lh]) on teng[u]
-                                    bit_mask(out_a[lh], cur_o[lh], tbl_adv, 1, dv_pad, u)
-                                    bit_mask(out_p[lh], prev_o[lh], tbl_prev, 1, dv_pad, u)
-                                    out_a[lh][:] = teng.add(out_a[lh], out_p[lh]) on teng[u]
-                                }
-                                for lh in 0..seg_h {
-                                    let h = h_start + hi0 + lh
-                                    st_dst[h, :, j0..+j_len] = store st_adv[lh][:, ..j_len] on sdma[0]
-                                    store_out_at(out_a[lh], pass[5], 1, h, j0, j_len, dv_pad, one32, lh % 4)
-                                }
-                                let next = s32[16] at steps_g + pass[7]
-                                pass[:] = load next on sdma[0]
-                            }
-                        }
-                    }
+                    run_delta_gen_fallback()
                 }
             }
         }
