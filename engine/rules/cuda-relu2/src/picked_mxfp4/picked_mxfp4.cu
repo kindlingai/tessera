@@ -245,12 +245,10 @@ TESSERA_FN void mx4_cta_load_burst16(u32* __restrict__ sm_w, const u8* __restric
 }
 
 template <u32 MAX_NR>
-TESSERA_FN void mx4_k768_accum_pair(
-    u32 q0, float sc0, u32 q1, float sc1, const mma::x_t* __restrict__ x_sm, u32 step, u32 lane,
-    float acc0[MAX_NR], float acc1[MAX_NR]) {
-    float4 wa0, wb0, wa1, wb1;
-    mx4_decode8_scaled(q0, sc0, wa0, wb0);
-    mx4_decode8_scaled(q1, sc1, wa1, wb1);
+TESSERA_FN void mx4_k768_accum_col(
+    u32 q, float sc, const mma::x_t* __restrict__ x_sm, u32 step, u32 lane, float acc[MAX_NR]) {
+    float4 wa, wb;
+    mx4_decode8_scaled(q, sc, wa, wb);
 #if defined(X_BF16)
     u64 col_k = (u64(step) << 8u) + u64(lane << 3u);
 #endif
@@ -265,10 +263,8 @@ TESSERA_FN void mx4_k768_accum_pair(
         xa = lo[r * 96u + step * 32u + lane];
         xb = hi[r * 96u + step * 32u + lane];
 #endif
-        acc0[r] = mx4_fma_w4_x4(wa0, xa, acc0[r]);
-        acc0[r] = mx4_fma_w4_x4(wb0, xb, acc0[r]);
-        acc1[r] = mx4_fma_w4_x4(wa1, xa, acc1[r]);
-        acc1[r] = mx4_fma_w4_x4(wb1, xb, acc1[r]);
+        acc[r] = mx4_fma_w4_x4(wa, xa, acc[r]);
+        acc[r] = mx4_fma_w4_x4(wb, xb, acc[r]);
     }
 }
 
@@ -376,10 +372,11 @@ TESSERA_FN void mx4_k768_burst_run(
                     for (u32 step = 0u; step < 3u; step++) {
                         u32 bo0 = ((step << 3u) + lb) * 17u;
                         u32 wi0 = (bo0 + sub_off) >> 2u;
-                        mx4_k768_accum_pair<MAX_NR>(
-                            mx4_ld_sm1(sm_p, wi0, sh), mx4_e8m0(s8[bo0]),
-                            mx4_ld_sm1(sm_p, wi0 + 102u, sh), mx4_e8m0(s8[bo0 + 408u]),
-                            x_sm, step, lane, acc0, acc1);
+                        mx4_k768_accum_col<MAX_NR>(mx4_ld_sm1(sm_p, wi0, sh), mx4_e8m0(s8[bo0]),
+                                                   x_sm, step, lane, acc0);
+                        mx4_k768_accum_col<MAX_NR>(mx4_ld_sm1(sm_p, wi0 + 102u, sh),
+                                                   mx4_e8m0(s8[bo0 + 408u]), x_sm, step, lane,
+                                                   acc1);
                     }
 #pragma unroll
                     for (u32 r = 0u; r < MAX_NR; r++) {
