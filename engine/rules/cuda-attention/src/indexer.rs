@@ -365,13 +365,8 @@ pub(crate) fn check_indexer(tree: &Tree, at: T) -> Option<Result<Vec<Draft>, Str
         });
     let entry = idx_entry(kf, qt, tune.fp8_q() != 0, (heads, dim));
     let swap_grid = !(qt && heads < 16) && if qt { rows.div_ceil(8) } else { rows } >= 4;
-    let skip_tail = crate::indexer_topk::indexer_can_skip_tail(
-        tree,
-        at,
-        out_keys,
-        site.idx.y_bf16,
-        site.idx.keys.runtime(),
-    );
+    let skip_tail =
+        crate::indexer_topk::indexer_can_skip_tail(tree, at, out_keys, site.idx.keys.runtime());
     let make = |idx: TiledIndexer, entry: &'static str| FastIndexer {
         idx,
         masked: site.masked,

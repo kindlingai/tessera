@@ -13,6 +13,7 @@ use tessera_lower::{
 
 const KERNEL: &str = include_str!("indexer_topk.cu");
 const IDXTK_SMEM: usize = 3 * 64 * 128 + 8 * 256 * 8 + 112;
+const IDXTK_QT4_SMEM: usize = 4096 * 8 + 2048 * 4 + 6 * 32 * 4 + 32 * 8 + 14 * 4 + 8;
 const IDXTK_MIN_K: usize = 33;
 const IDXTK_MAX_K: usize = 2048;
 
@@ -23,6 +24,9 @@ tessera_lower::knob_table! {
     min_rows = 32, knob 1..=65_536;
     max_keys, knob 0..=1_048_576, unset;
     max_keys = 512, chip "sm_120";
+    qt4_min_rows = 512, knob 1..=65_536;
+    qt4_max_keys, knob 0..=1_048_576, unset;
+    qt4_min_rows = 2048, chip "sm_120";
     min_blocks, knob 1..=8, unset;
 }
 
@@ -41,45 +45,75 @@ pub(crate) struct IdxCache {
 #[launch(
     name = "fast_indexer_topk",
     sizes = [self.cache.rows, self.cache.out_keys, self.k],
-    work = self.cache.rows * self.cache.out_keys * 32 * 128,
+    work = self.cache.rows * self.cache.out_keys * self.heads * 128,
     accepts = idxtk_accepts,
     emits = form.name() == "u32",
-    needs = idxtk_needs(),
+    needs = idxtk_needs(self),
     order = Order::PerConfig,
     source = idxtk_entry(self),
     launches = idxtk_launches,
     load = idxtk_load,
     load_key = tessera_lower::load_key((
-        self.cache.rows,
-        self.cache.out_keys,
-        self.cache.keys,
-        self.cache.context,
-        self.cache.kept.name(),
-        self.k,
-        self.whole,
-        self.min_blocks,
-        self.x_bf16,
-        self.o_bf16,
+        (
+            self.cache.rows,
+            self.cache.out_keys,
+            self.cache.keys,
+            self.cache.context,
+            self.cache.kept.name(),
+        ),
+        (
+            self.heads,
+            self.k,
+            self.whole,
+            self.min_blocks,
+            self.x_bf16,
+            self.y_bf16,
+            self.o_bf16,
+        ),
     )),
     unproven,
     pdl,
 )]
 struct FastIndexerTopk {
     cache: IdxCache,
+    heads: usize,
     k: usize,
     whole: usize,
     min_blocks: Option<u32>,
     x_bf16: bool,
+    y_bf16: bool,
     o_bf16: bool,
+}
+
+impl FastIndexerTopk {
+    fn cta_rows(&self) -> usize {
+        if self.heads == 4 { 32 } else { 8 }
+    }
+
+    fn smem(&self) -> usize {
+        if self.heads == 4 {
+            IDXTK_QT4_SMEM
+        } else {
+            IDXTK_SMEM
+        }
+    }
+
+    fn entry(&self) -> &'static str {
+        if self.heads == 4 {
+            "tessera_indexer_topk_qt4_mx8"
+        } else {
+            "tessera_indexer_topk_mx8"
+        }
+    }
 }
 
 fn idxtk_entry(k: &FastIndexerTopk) -> Source {
     let mb = k.min_blocks.map(|v| ("IDXTK_MIN_BLOCKS", v as usize));
-    let defs = io_defs(mb, k.x_bf16, false, k.o_bf16);
+    let defs = io_defs(mb, k.x_bf16, k.y_bf16, k.o_bf16);
     let text = tessera_device::cuda_prefixed(idxtk_source(), defs);
     Source::Fixed {
         text: ByBackend::from_fn(|_| text),
-        entry: "tessera_indexer_topk_mx8",
+        entry: k.entry(),
     }
 }
 
@@ -92,25 +126,25 @@ fn idxtk_accepts(k: &FastIndexerTopk, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn idxtk_needs() -> Needs {
+fn idxtk_needs(k: &FastIndexerTopk) -> Needs {
     Needs {
         fp16_tile: true,
         mxfp8_tile: true,
-        ..needs(Backend::Cuda, IDXTK_SMEM, 256)
+        ..needs(Backend::Cuda, k.smem(), 256)
     }
 }
 
 fn idxtk_load(k: &FastIndexerTopk, _: usize) -> Option<Load> {
     let c = k.cache;
-    let blocks = c.rows.div_ceil(8);
+    let blocks = c.rows.div_ceil(k.cta_rows());
     let q_elem = if k.x_bf16 { 2 } else { 4 };
-    let q_bytes = (q_elem * c.rows * 32 * 128) as f64;
+    let q_bytes = (q_elem * c.rows * k.heads * 128) as f64;
     let k_bytes = (blocks * c.out_keys * 128) as f64;
     let out_bytes = (4 * c.rows * k.k) as f64;
     Some(Load {
         threads: blocks * 256,
         group: 256,
-        trips: c.out_keys.div_ceil(32) as f64 * 2.0,
+        trips: c.out_keys.div_ceil(32) as f64 * (k.heads / 16).max(1) as f64,
         reads: vec![k_bytes, q_bytes],
         written: out_bytes,
         flight: 1024.0,
@@ -150,7 +184,7 @@ pub(crate) fn idx_launch_args(
 
 fn idxtk_launches(k: &FastIndexerTopk, step: &Step) -> Vec<Launch> {
     let shape = Shape::Grid {
-        across: k.cache.rows.div_ceil(8),
+        across: k.cache.rows.div_ceil(k.cta_rows()),
         down: 1,
         threads: 256,
     };
@@ -170,10 +204,11 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
     if first != 0 || rows == 0 || !(IDXTK_MIN_K..=IDXTK_MAX_K).contains(&k) || width <= k {
         return None;
     }
+    let score_form = tree.node(x).form;
     if tree.root(x)
         || tree.outputs.iter().any(|&(o, _)| o == x)
         || tree.readers_of(x).len() != 1
-        || tree.node(x).form.name() != "f32"
+        || !plain_io(score_form)
     {
         return None;
     }
@@ -193,7 +228,7 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
         kept: ki,
         slots,
     } = tree.site(cur)?;
-    if h_rows != rows || out_keys != width || heads != 32 || dim != 128 {
+    if h_rows != rows || out_keys != width || !matches!(heads, 4 | 32) || dim != 128 {
         return None;
     }
     let per_row = |t: T| tree.elements(t) == rows && tree.node(t).form.dtype() == DType::U32;
@@ -210,7 +245,12 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
         return None;
     }
     let tune = IdxTopkTune::at(&tree.knobs, plan_target(tree, rows));
-    if rows < tune.min_rows() || tune.max_keys().is_some_and(|max| width > max) {
+    let (min_rows, max_keys) = if heads == 4 {
+        (tune.qt4_min_rows(), tune.qt4_max_keys())
+    } else {
+        (tune.min_rows(), tune.max_keys())
+    };
+    if rows < min_rows || max_keys.is_some_and(|max| width > max) {
         return None;
     }
     let (_, raw_ctx) = tree.kept_rows(ki)?;
@@ -223,14 +263,16 @@ pub(crate) fn check_indexer_topk(tree: &Tree, at: T) -> Option<Result<Vec<Draft>
             context,
             kept,
         },
+        heads,
         k,
         whole,
         min_blocks: tune.min_blocks().map(|v| v as u32),
         x_bf16: q_node.form.name() == "bf16",
+        y_bf16: score_form.name() == "bf16",
         o_bf16: tree.node(by_head).form.name() == "bf16",
     };
     let reads = [q, k_append, by_head, slots, positions];
-    // Two u64[k] ping-pong buffers per row (4*k f32 words).
+    // Two u64[k] buffers per row (4*k f32 words).
     let scratch_words = rows.checked_mul(4)?.checked_mul(k)?;
     Some(Ok(vec![
         Draft::new(kernel, reads, rows * k).scratch(scratch_words),
@@ -241,7 +283,6 @@ pub(crate) fn indexer_can_skip_tail(
     tree: &Tree,
     at: T,
     out_keys: usize,
-    y_bf16: bool,
     keys_runtime: bool,
 ) -> bool {
     let readers = tree.readers_of(at);
@@ -255,7 +296,6 @@ pub(crate) fn indexer_can_skip_tail(
         16_384
     };
     keys_runtime
-        && !y_bf16
         && !tree.outputs.iter().any(|&(o, _)| o == at)
         && !readers.is_empty()
         && readers.iter().all(|&r| {

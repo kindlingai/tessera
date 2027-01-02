@@ -279,7 +279,7 @@ pub(super) fn indexer_graph() -> Graph {
     indexer_graph_for(32, 128)
 }
 
-fn indexer_graph_for(heads: u64, dim: u64) -> Graph {
+pub(super) fn indexer_graph_for(heads: u64, dim: u64) -> Graph {
     let mut g = base_graph(8, heads, 1, dim);
     let kept_ty = f32_ty(&[Seqs, Context, HeadDim]);
     let ids = TensorType::new([Rows], DType::U32);
@@ -387,7 +387,9 @@ GQA_DEF(tessera_gqa_attend_fp8,|GQA_DEF(tessera_gqa_attend_bf16,|GQA_DEF(tessera
     assert!(flat64.contains("attn_unpack_int4_u4") && flat64.contains("mla_softmax_core"));
     assert!(flat.contains("void tessera_mla_attend_32_512_int4("));
     assert!(flat.contains("mla_i4_issue_tile") && flat.contains("mla_attend_32_int4_pipe"));
-    assert!(super::indexer_topk::idxtk_source().contains("void tessera_indexer_topk_mx8("));
+    let idxtk = super::indexer_topk::idxtk_source();
+    assert!(idxtk.contains("void tessera_indexer_topk_mx8("));
+    assert!(idxtk.contains("void tessera_indexer_topk_qt4_mx8("));
     assert!(super::stage::stage_text().contains("tessera_mla_stage("));
 }
 

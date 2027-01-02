@@ -18,14 +18,18 @@ fn kept_ty(dt: DType) -> TensorType {
     TensorType::new([Seqs, Context, KvHeads, HeadDim], dt)
 }
 
-fn indexer_topk_graph(rows_max: u64, ctx: u64, k: u64) -> Graph {
-    let mut g = indexer_graph();
+fn idxtk_graph(heads: u64, rows_max: u64, ctx: u64, k: u64) -> Graph {
+    let mut g = indexer_graph_for(heads, 128);
     (g.dims[1], g.dims[2]) = (Dim::bounded(Rows, rows_max), Dim::bounded(Context, ctx));
     let causal = g.entries[0].outputs[0].node;
     let out_ty = TensorType::new(vec![Rows.into(), k.into()], DType::U32);
     let op = Op::Select(Select::TopK { k: k.into() });
     g.entries[0].outputs[0].node = push_node(&mut g, op, vec![causal], out_ty);
     g
+}
+
+fn indexer_topk_graph(rows_max: u64, ctx: u64, k: u64) -> Graph {
+    idxtk_graph(32, rows_max, ctx, k)
 }
 
 #[test]
@@ -567,5 +571,238 @@ fn mla32_i4_plan() {
         assert!(ok.needs().dynamic_shared == MLA64_SMEM && k.load_key() != ok.load_key());
         let fb = r64(&g, &nd_d, check_mla64_fallback)[0].kernel.needs();
         assert_eq!(fb.dynamic_shared, MLA64_SMEM);
+    }
+}
+
+#[test]
+fn qt4_topk_lowering() {
+    const E: &str = "tessera_indexer_topk_qt4_mx8";
+    let (g4, g32) = (
+        idxtk_graph(4, 2048, 16_384, 2048),
+        idxtk_graph(32, 64, 4096, 2048),
+    );
+    let (sm121, sm120) = (arch_dev("sm_121", FP8_FORM), arch_dev("sm_120", FP8_FORM));
+    let pins_bf = Pins::default().kept(FP8_FORM).activations(BF16_FORM);
+    let sm121_bf = sm121.pinned(pins_bf.clone());
+    // sm_121 gates 4-head streaming at qt4_min_rows=512.
+    let t64 = sized_tree(&g4, &sm121_bf, 64, 16_384, &[Context]);
+    assert!(check_indexer_topk(&t64, t64.outputs[0].0).is_none());
+    let d_ix = check_indexer(&t64, t64.node(t64.outputs[0].0).args[0])
+        .unwrap()
+        .unwrap();
+    assert!(!draft_text(&d_ix[0]).contains("#define IDX_SKIP_TAIL 1"));
+    let t512 = sized_tree(&g4, &sm121_bf, 512, 16_384, &[Context]);
+    let d4 = check_indexer_topk(&t512, t512.outputs[0].0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d4[0].kernel.source().entry(), E);
+    assert_eq!(
+        (d4[0].kernel.needs().group_bytes, d4[0].scratch),
+        (42_048, 512 * 4 * 2048)
+    );
+    let txt = draft_text(&d4[0]);
+    assert!(txt.contains("#define X_BF16 1") && txt.contains("#define O_BF16 1"));
+    assert!(!txt.contains("#define Y_BF16 1"));
+    // Full lowering picks fused qt4 over unfused bf16_scores path.
+    let mut plat = gb10_plat();
+    let cap = plat.row.get_or_insert_with(Default::default);
+    (cap.fp16_tile, cap.mxfp8_tile) = (Some([16, 8, 16]), Some([16, 8, 32]));
+    let dev_bf = Device::default().on(plat).pinned(pins_bf);
+    let p = lower(
+        &g4,
+        0,
+        &[(Rows, 512), (Seqs, 2), (Context, 16_384)],
+        &dev_bf,
+    )
+    .unwrap();
+    let fused = rule_step(&p, "fast_indexer_topk", None);
+    assert_eq!(fused.kernel.source().entry(), E);
+    assert_eq!(
+        fused.launches()[0].shape,
+        Shape::Grid {
+            across: 16,
+            down: 1,
+            threads: 256
+        }
+    );
+    assert!(
+        !p.steps
+            .iter()
+            .any(|s| matches!(s.rule, "fast_indexer" | "fast_top_k"))
+    );
+    // sm_120 uses qt4_min_rows=2048 and keeps 32-head max_keys=512.
+    let t120_lo = sized_tree(&g4, &sm120, 512, 16_384, &[Context]);
+    assert!(check_indexer_topk(&t120_lo, t120_lo.outputs[0].0).is_none());
+    let t120_hi = sized_tree(&g4, &sm120, 2048, 16_384, &[Context]);
+    let d120 = check_indexer_topk(&t120_hi, t120_hi.outputs[0].0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(d120[0].kernel.source().entry(), E);
+    let t32_120 = sized_tree(&g32, &sm120, 64, 4096, &[Context]);
+    assert!(check_indexer_topk(&t32_120, t32_120.outputs[0].0).is_none());
+    let mut t_no_fp8 = t512;
+    t_no_fp8.knobs.parse("fast_indexer:fp8_q=0").unwrap();
+    assert!(check_indexer_topk(&t_no_fp8, t_no_fp8.outputs[0].0).is_none());
+}
+
+#[test]
+fn qt4_topk_parity() {
+    let Some(set) = cuda_settings() else { return };
+    let (rows, k) = (67usize, 2048usize);
+    let make_g = |ctx: usize| {
+        let mut gi = indexer_graph_for(4, 128);
+        (gi.dims[1], gi.dims[2]) = (Dim::bounded(Rows, 128), Dim::bounded(Context, ctx as u64));
+        (idxtk_graph(4, 128, ctx as u64, k as u64), gi)
+    };
+    let ((g8, gi8), sz8) = (
+        make_g(8192),
+        [(Rows, rows as u64), (Seqs, 2), (Context, 8192)],
+    );
+    let plat = open(lower(&gi8, 0, &sz8, &Device::guess(&set)).unwrap(), &set)
+        .unwrap()
+        .platform();
+    if plat.row.as_ref().and_then(|r| r.mxfp8_tile).is_none() {
+        return;
+    }
+    let mut rng = tessera_testkit::Noise(0x9E_4D12);
+    let mk_qw = |rng: &mut tessera_testkit::Noise| {
+        let mut qd: Vec<f32> = (0..rows * 4 * 128).map(|_| rng.draw() * 0.5).collect();
+        // Row 0 zero query exercises all-zero score tie-breaking.
+        qd[..4 * 128].fill(0.0);
+        let wd: Vec<f32> = (0..rows * 4)
+            .map(|i| {
+                let v = rng.draw();
+                if (i / 4) & 1 == 1 {
+                    v * 0.5
+                } else {
+                    v.abs() + 0.1
+                }
+            })
+            .collect();
+        (
+            Tensor::f32(vec![rows, 4, 128], qd),
+            Tensor::f32(vec![rows, 1, 4], wd),
+        )
+    };
+    let chk = |got: &[usize], scores: &[f32], ctx: usize, tag: &str| {
+        let want: Vec<usize> = (0..rows)
+            .flat_map(|r| idxtk_ref(&scores[r * ctx..(r + 1) * ctx], ctx, k, ctx as u32))
+            .map(|v| v as usize)
+            .collect();
+        assert_eq!(got, want, "{tag}");
+    };
+    let dev_for = |bf16: bool| {
+        let pins = Pins::default().kept(FP8_FORM);
+        let pins = if bf16 {
+            pins.activations(BF16_FORM)
+        } else {
+            pins
+        };
+        let base = kept_dev(FP8_FORM).on(plat.clone()).pinned(pins);
+        (
+            tuned(&base, &["fast_indexer_topk:qt4_min_rows=32"]),
+            tuned(&base, &["fast_indexer:bf16_scores=0"]),
+        )
+    };
+    let (fdev, udev) = dev_for(true);
+    let (fp, up) = (
+        lower(&g8, 0, &sz8, &fdev).unwrap(),
+        lower(&gi8, 0, &sz8, &udev).unwrap(),
+    );
+    assert_eq!(
+        rule_step(&fp, "fast_indexer_topk", None)
+            .kernel
+            .source()
+            .entry(),
+        "tessera_indexer_topk_qt4_mx8"
+    );
+    let _ = rule_step(&up, "fast_indexer", None);
+    let ((q, w), (mut fe, mut ue)) = (
+        mk_qw(&mut rng),
+        (open(fp, &set).unwrap(), open(up, &set).unwrap()),
+    );
+    // Fill two slots across causal and compaction regimes.
+    let mut cur = [0u32; 2];
+    for step in 0..124u32 {
+        let sl_v: Vec<u32> = (0..rows)
+            .map(|r| ((r + step as usize) & 1) as u32)
+            .collect();
+        let pos_v: Vec<u32> = sl_v
+            .iter()
+            .map(|&s| {
+                let p = cur[s as usize].min(8191);
+                if cur[s as usize] < 8191 {
+                    cur[s as usize] += 1;
+                }
+                p
+            })
+            .collect();
+        let kv = Tensor::f32(
+            vec![rows, 128],
+            (0..rows * 128).map(|_| rng.draw() * 0.5).collect(),
+        );
+        let (sl, ps) = (
+            Tensor::u32(vec![rows], sl_v),
+            Tensor::u32(vec![rows], pos_v),
+        );
+        let vs = [q.view(), kv.view(), w.view(), sl.view(), ps.view()];
+        let (fg, ug) = (fe.run(&vs).unwrap(), ue.run(&vs).unwrap());
+        if matches!(step, 0 | 30 | 60 | 123) {
+            chk(
+                &fg[0].indices().unwrap(),
+                ug[0].floats().unwrap(),
+                8192,
+                &format!("qt4 step={step}"),
+            );
+        }
+    }
+    // Full-window W=4K (f32 Q/W) and W=131K (bf16 Q/W) parity.
+    for (ctx, bf16) in [(4096usize, false), (131_072, true)] {
+        let ((g, gi), (fd, ud)) = (make_g(ctx), dev_for(bf16));
+        let sz = [(Rows, rows as u64), (Seqs, 1), (Context, ctx as u64)];
+        let (fp, up) = (
+            lower(&g, 0, &sz, &fd).unwrap(),
+            lower(&gi, 0, &sz, &ud).unwrap(),
+        );
+        let fstep = rule_step(&fp, "fast_indexer_topk", None);
+        assert_eq!(
+            fstep.kernel.source().entry(),
+            "tessera_indexer_topk_qt4_mx8"
+        );
+        let (fs, us) = (
+            fstep.reads[1],
+            rule_step(&up, "fast_indexer", None).reads[1],
+        );
+        assert_eq!(fs.bytes(), ctx * 128);
+        let (mut fe, mut ue) = (open(fp, &set).unwrap(), open(up, &set).unwrap());
+        let raw: Vec<u8> = (0..ctx * 128)
+            .map(|_| {
+                let b = (rng.draw().to_bits() >> 15) as u8;
+                (b & 0x1F) | 0x20 | (b & 0x80)
+            })
+            .collect();
+        fe.held_mut().upload_at(fs, 0, &raw).unwrap();
+        ue.held_mut().upload_at(us, 0, &raw).unwrap();
+        let (q, w) = mk_qw(&mut rng);
+        let kv = Tensor::f32(
+            vec![rows, 128],
+            (0..rows * 128).map(|_| rng.draw() * 0.5).collect(),
+        );
+        let span = (ctx - 2054) / 55;
+        let mut pos_v = vec![(ctx - 1) as u32, 0, 1, 2, 31, 32, 33, 2047, 2048, 2049];
+        pos_v.extend((0..55).map(|i| (2050 + i * span) as u32));
+        pos_v.extend([(ctx - 3) as u32, (ctx - 2) as u32]);
+        let (sl, ps) = (
+            Tensor::u32(vec![rows], vec![0; rows]),
+            Tensor::u32(vec![rows], pos_v),
+        );
+        let vs = [q.view(), kv.view(), w.view(), sl.view(), ps.view()];
+        let (fg, ug) = (fe.run(&vs).unwrap(), ue.run(&vs).unwrap());
+        chk(
+            &fg[0].indices().unwrap(),
+            ug[0].floats().unwrap(),
+            ctx,
+            &format!("qt4 ctx={ctx}"),
+        );
     }
 }
