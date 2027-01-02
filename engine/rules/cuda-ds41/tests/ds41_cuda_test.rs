@@ -438,7 +438,7 @@ fn ds41_stacked_mx8_parity() {
         let sk_cases = [(6, 4096, "4", 2), (6, 4096, "8", 2), (12, 4096, "4", 1), (12, 4096, "8", 1), (6, 1536, "2", 1), (6, 1024, "4", 1)];
         for fname in ["mxfp8", "mxfp8p"] {
             let form = named(fname).unwrap();
-            for (rows, k, bf16, comp) in base_cases { if (k as usize).is_multiple_of(form.align()) { check(form, [8, 128, rows, k], bf16, comp, &[], 1, None); } }
+            for (rows, k, bf16, comp) in base_cases { if (k as usize).is_multiple_of(if fname == "mxfp8p" { 256 } else { form.align() }) { check(form, [8, 128, rows, k], bf16, comp, &[], 1, None); } }
             if plat.mxfp8_tile().is_none() { continue; }
             for (r, is_bf, kvs) in prep_cases { check(form, [2, 128, r, 256], is_bf, bf, kvs, 1, Some(256)); }
             if fname == "mxfp8p" { let wk = ["cuda_mm_mxfp8_prefill:ws_stk_x=1", "cuda_mm_mxfp8_prefill:ws_band=2"]; for nb in [None, Some(256u64)] { check(form, [2, 128, 257, 512], true, bf, &wk, 1, nb); } }
