@@ -337,7 +337,7 @@ fn runs_dual_pool_comp() {
     let cases = [
         (1, 4, 8, "by_key=0"),
         (2, 4, 16, "by_row=0 by_key=0"),
-        (1, 1, 16, "max_cores=1 wide_lines=16"),
+        (1, 1, 16, "max_cores=1 unit_work=1"),
         (4, 4, 16, "whole_bank=2 by_key=0"),
         (1, 4, 8, "by_key=2"),
         (2, 4, 16, "by_key=2 q_tile=1"),

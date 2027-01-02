@@ -1,5 +1,6 @@
 //! Dual-bank sparse and window attention lowering rule for the NPU.
 
+use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::{Op, View};
@@ -30,8 +31,8 @@ tessera_lower::knob_table! {
     by_key = 1, knob 0..=2;
     // Whole bank scores: 0 never, 1 if faster, 2 always.
     whole_bank = 1, knob 0..=2;
-    // Minimum lines of a pass for large softmax jobs.
-    wide_lines = 64, knob 1..=u32::MAX as u64;
+    // Least score and value elements for each vector unit.
+    unit_work = 6144, knob 1..=u32::MAX as u64;
     // Maximum cores for one launch.
     max_cores = 4, knob 1..=4;
 }
@@ -62,7 +63,7 @@ enum Split {
 )]
 struct DualKernel {
     run: KeptKernel,
-    /// The kernel with only the keys that the rows read.
+    /// The kernel with one slot of the whole bank.
     timed: &'static str,
 }
 
@@ -283,10 +284,21 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let row_cores = pick_cores(total_rows, tune.core_rows(), tune.max_cores());
     let key_cores = pick_cores(heads.max(PRODUCT_KEYS), 1, tune.max_cores());
     let want_row = tune.by_row() != 0 && row_cores > 1;
-    let consts = [
-        ("scale", Const::Value(cfg.scale)),
-        ("byte_values", Const::Words(byte_values())),
-    ];
+    let consts = |slots: usize| {
+        let bank = Bank {
+            slots,
+            keys: swa_keys,
+            ring: ring_swa,
+        };
+        let row = dim * (2 + 2 * fs);
+        let rows = [(swa_ctx, row), (0, 0), (0, 0)];
+        Some([
+            ("scale", Const::Value(cfg.scale)),
+            ("byte_values", Const::Words(byte_values())),
+            ("tile_tbl", Const::Words(tile_table(&bank, rows)?)),
+        ])
+    };
+    let (all_slots, one_slot) = (consts(seqs)?, consts(1)?);
     // Each row reads only its window of the kept keys.
     let near = swa_keys.min(window.saturating_add(PRODUCT_KEYS));
     let max_prods = near.div_ceil(PRODUCT_KEYS).min(tune.products()).max(1);
@@ -295,17 +307,13 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         .div_ceil(PRODUCT_KEYS)
         .min(tune.pick_products())
         .max(1);
-    // Rows in sequence read one range of one window bank.
-    let close = (near + total_rows)
-        .next_multiple_of(PRODUCT_KEYS)
-        .min(swa_keys);
     let compile_mode = |split: Split, whole: usize| {
         let cores = match split {
             Split::Heads => head_cores,
             Split::Rows => row_cores,
             Split::Keys => key_cores,
         };
-        let base = |slots: usize, [ctx, keys]: [usize; 2]| {
+        let base = |slots: usize| {
             vec![
                 ("n_cores", cores),
                 ("by_row", usize::from(split == Split::Rows)),
@@ -315,8 +323,8 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ("batch", batch),
                 ("heads", heads),
                 ("dim", dim),
-                ("swa_ctx", ctx),
-                ("swa_keys", keys),
+                ("swa_ctx", swa_ctx),
+                ("swa_keys", swa_keys),
                 ("ring_swa", usize::from(ring_swa)),
                 ("comp_ctx", comp_ctx),
                 ("window", window),
@@ -330,7 +338,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 ("fp32_sinks", fsk),
                 ("fp32_out", fo),
                 ("whole_bank", whole),
-                ("wide_lines", tune.wide_lines()),
+                ("unit_work", tune.unit_work()),
             ]
         };
         let shared = if split == Split::Keys { cores } else { 1 };
@@ -343,18 +351,23 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         while qt > 0 {
             let mut pp = max_pick.div_ceil(shared);
             while pp > 0 {
-                let mut p = base(seqs, [swa_ctx, swa_keys]);
+                let mut p = base(seqs);
                 p.extend([("q_tile", qt), ("pick_products", pp)]);
                 let most = max_prods.div_ceil(shared);
-                let hit = KERNEL.largest_with(tree, &p, &consts, "products", most);
+                let hit = KERNEL.largest_with(tree, &p, &all_slots, "products", most);
                 if let Some((text, prods)) = hit {
-                    let timed = if cfg.ragged {
-                        let mut p = base(1, [close; 2]);
+                    let timed = if whole == 1 {
+                        let mut p = base(1);
                         p.extend([("q_tile", qt), ("pick_products", pp), ("products", prods)]);
-                        KERNEL.exact_with(tree, &p, &consts)?
+                        KERNEL.exact_with(tree, &p, &one_slot)?
                     } else {
                         text
                     };
+                    // The rows of a pass are in `banks` slots.
+                    let banks = (qt * seqs.min(total_rows)).div_ceil(total_rows);
+                    let range = swa_keys.min(near + qt / banks);
+                    let tiles = banks * range.div_ceil(PRODUCT_KEYS);
+                    let passes = tiles.div_ceil(prods * shared);
                     let halves = total_rows.div_ceil(qt).min(2);
                     let lines = halves * cores * qt * heads.max(2);
                     let scratch = if split == Split::Keys {
@@ -362,7 +375,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                     } else {
                         whole * cores * qt * (comp_ctx / ratio + 1) * MARK
                     };
-                    return Some((text, timed, scratch));
+                    return Some((text, timed, passes, scratch));
                 }
                 pp /= 2;
             }
@@ -422,7 +435,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let seen = swa_keys + topk;
     let out_len = total_rows * heads * dim;
     let mut drafts = Vec::new();
-    for (choice, (text, timed, scratch)) in (0..).zip(kernels) {
+    for (choice, (text, timed, passes, scratch)) in (0..).zip(kernels) {
         let mut writes = vec![out_form];
         if scratch > 0 {
             writes.push(F32_FORM);
@@ -438,7 +451,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             },
             kept_out: KeptOut::None,
             skip_tail,
-            passes: 1,
+            passes,
             commit_text: None,
         };
         let draft = Draft::new(DualKernel { run, timed }, reads.clone(), out_len);

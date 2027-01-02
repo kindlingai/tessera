@@ -65,47 +65,21 @@ def find_slots(far, used, numbers, row_slots, n_slots, all) {
 }
 
 # reads[s * blocks + b] = 0 if no row of slot s reads a key of block b.
-# The first `doubles` + 1 blocks start at 0, least, 2 * least, 4 * least and so on.
-# Each other block has `most` keys.
-# A row reads up to `limits` keys before its own key.
-def find_blocks(reads, firsts, number, places, limits, far, blocks, n_slots, all, has_window, is_ring, least, doubles, most) {
+# Each block has `most` keys. A row reads all keys up to its place.
+def find_blocks(reads, firsts, number, places, far, blocks, n_slots, all, most) {
     one32 = load unity32
     zero = load zero32
     product = load next_128
     buffer back fp32[blocks, all]
-    buffer sizes fp32[blocks, 1]
-    if doubles == 0 {
-        sizes[..1, :] = teng.mul(number[:, most / 128..+1], product) on teng[0]
-        firsts[:] = teng.mul(fp32[blocks, 1] of number[0, ..blocks], sizes[..1, :]) on teng[0]
-        sizes[1.., :] = teng.mul(sizes[..1, :], one32) on teng[0]
-    } else {
-        for b in 0..blocks {
-            let end = min(least << min(b, doubles), most) + most * max(b - doubles, 0)
-            let first = (b > 0) * (min(least << min(max(b - 1, 0), doubles), most) + most * max(b - 1 - doubles, 0))
-            firsts[b..+1, :] = teng.mul(number[:, first / 128..+1], product) on teng[0]
-            sizes[b..+1, :] = teng.mul(number[:, (end - first) / 128..+1], product) on teng[0]
-        }
-    }
+    buffer size fp32[1, 1]
+    size[:] = teng.mul(number[:, most / 128..+1], product) on teng[0]
+    firsts[:] = teng.mul(fp32[blocks, 1] of number[0, ..blocks], size) on teng[0]
     back[:] = teng.sub(places, firsts) on teng[0]
-    if is_ring == 1 {
-        m_one = load minus_one
-        n_ring = load neg_ring
-        buffer wrap fp32[blocks, all]
-        wrap[:] = teng.min(back, zero) on teng[0]
-        wrap[:] = teng.max(wrap, m_one) on teng[0]
-        back[:] = teng.mul_add(wrap, n_ring, back) on teng[0]
-    }
     for s in 0..n_slots {
         let unit = s % 4
         buffer hits fp32[blocks, all]
         hits[:] = teng.add(back, far[s..+1, :]) on teng[unit]
         hits[:] = teng.add(hits, one32) on teng[unit]
-        if has_window == 1 {
-            buffer near fp32[blocks, all]
-            near[:] = teng.sub(sizes, back) on teng[unit]
-            near[:] = teng.add(near, limits) on teng[unit]
-            hits[:] = teng.min(hits, near) on teng[unit]
-        }
         hits[:] = teng.max(hits, zero) on teng[unit]
         for g in 0..div_ceil(blocks, 8) {
             let at = min(8 * g, blocks - 2)

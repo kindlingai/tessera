@@ -3,6 +3,7 @@
 use crate::attention::places;
 use crate::dual_attend::byte_values;
 use crate::rope_util::exact_offset;
+use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, pick_cores};
 use tessera_graph::{Mask, Op, View};
@@ -17,8 +18,6 @@ const MAX_ID: usize = 1 << 23;
 const OCM_BYTES: usize = 7 << 20;
 /// Least program bytes of one job.
 const JOB_BYTES: usize = 64;
-/// Larger than each position. Its words are exact in fp32.
-const FAR: f32 = 33_554_432.0;
 /// Width of one dynamic relative-bias window load.
 const REL_DYN_W: usize = 144;
 /// Maximum static relative-bias window width for one conv pass.
@@ -198,51 +197,6 @@ fn parse_shapes(tree: &Tree, node_t: T, sliced_out: usize) -> Option<Shapes> {
             whole_step: Some(whole_step),
             from: vec![q, k, v],
         })
-    }
-}
-
-impl Shapes {
-    /// Bank offsets, keys, slot and stop flag of each tile.
-    fn tiles(&self, [key_bytes, value_bytes]: [usize; 2], sb_stride: usize) -> Option<Vec<i32>> {
-        let per_slot = self.keys.div_ceil(PRODUCT_KEYS);
-        let bits = |v: usize| i32::try_from((v as f32).to_bits()).ok();
-        let bytes = |rows: usize, row: usize| i32::try_from(rows.checked_mul(row)?).ok();
-        let mut words = Vec::new();
-        for slot in 0..self.seqs {
-            for tile in 0..per_slot {
-                let new = tile * PRODUCT_KEYS;
-                let first = new.min(self.keys.saturating_sub(PRODUCT_KEYS));
-                let row = slot * self.context + first;
-                words.extend([
-                    bytes(row, self.kv_heads * self.k_width * key_bytes)?,
-                    bytes(row, self.kv_heads * self.v_width * value_bytes)?,
-                    bytes(slot * sb_stride + first, self.kv_heads * 4)?,
-                    bits(first)?,
-                    bits(slot)?,
-                    bits(new)?,
-                    bits(PRODUCT_KEYS.min(self.keys - new))?,
-                    0,
-                ]);
-            }
-        }
-        // The keys of an end row are out of range.
-        let first = if self.ring_kv { -FAR } else { FAR };
-        let end = [
-            0,
-            0,
-            0,
-            first.to_bits() as i32,
-            0,
-            FAR.to_bits() as i32,
-            0,
-            1,
-        ];
-        let rows = (self.seqs * per_slot).next_multiple_of(8) + 1;
-        words.resize(rows * end.len(), 0);
-        for row in words.chunks_mut(end.len()).skip(self.seqs * per_slot) {
-            row.copy_from_slice(&end);
-        }
-        Some(words)
     }
 }
 
@@ -438,7 +392,19 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     let tile_words = if a.picked {
         None
     } else {
-        Some(sh.tiles([2 + 2 * fk, 2 + 2 * fv], ex.sb_stride)?)
+        let bank = Bank {
+            slots: sh.seqs,
+            keys: sh.keys,
+            ring: sh.ring_kv,
+        };
+        let key_row = sh.kv_heads * sh.k_width * (2 + 2 * fk);
+        let value_row = sh.kv_heads * sh.v_width * (2 + 2 * fv);
+        let rows = [
+            (sh.context, key_row),
+            (sh.context, value_row),
+            (ex.sb_stride, sh.kv_heads * 4),
+        ];
+        Some(tile_table(&bank, rows)?)
     };
     let compile_mode = |nc: usize, br: usize| {
         if a.picked
