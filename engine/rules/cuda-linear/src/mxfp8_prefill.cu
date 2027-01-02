@@ -685,8 +685,11 @@ TESSERA_FN void cmx_128_epilogue(CmxSmem<2u, 128u, SXS_W>& sm, const volatile Cm
         return;
     }
 #endif
-    mma::y_t* eo = ep->out; const mma::o_t* eot = ep->other; const u8* eb = ep->bias_p;
-    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0, epp = ep->p, emode = ep->mode;
+    mma::y_t* eo = ep->out;
+    const mma::o_t* eot = EPI ? ep->other : nullptr;
+    const u8* eb = EPI ? ep->bias_p : nullptr;
+    u32 em = ep->m, en = ep->n, er0 = ep->r0, en0 = ep->n0;
+    u32 epp = SPLIT ? ep->p : 0u, emode = EPI ? ep->mode : 0u;
     prefill_store_2pass<2u, 8u, 132u, 64u, 8u, EPI ? 2u : 0u, SPLIT>(sm.out, acc, eot, eb, eo, em, en, er0, en0, epp, (ew >> 2u) << 1u, (ew & 3u) << 5u, el >> 2u, el & 3u, ew, el << 2u, emode);
 }
 template <bool EPI, bool SPLIT, bool INLINE = false, bool X_EVICT = true>
