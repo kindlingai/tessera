@@ -3354,6 +3354,7 @@ dependencies = [
 name = "tessera-cuda-matmul"
 version = "0.1.0"
 dependencies = [
+ "tessera-cuda-conv",
  "tessera-cuda-linear",
  "tessera-device",
  "tessera-device-linear",
@@ -3365,6 +3366,7 @@ dependencies = [
  "tessera-lower",
  "tessera-rule-cases",
  "tessera-run",
+ "tessera-sites",
  "tessera-testkit",
  "tessera-trace",
 ]
