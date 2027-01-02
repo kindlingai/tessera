@@ -9,7 +9,8 @@ use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use std::cell::Cell;
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, mean_cycles, pick_cores,
+    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, case_cycles, fp32_flag, mean_cycles,
+    pick_cores,
 };
 use tessera_graph::{Mask, Op, View};
 use tessera_lower::{Draft, T, Term, Tree, plan_target};
@@ -407,6 +408,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         bank: &bank,
         earlier: (sh.window > 0).then_some(sh.window),
         batch: sh.batch,
+        starts: None,
     };
     let fastest = Cell::new(f64::INFINITY);
     let tile_words = if a.picked {
@@ -542,7 +544,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                         let text = text_of(0, true);
                         hits.extend(text.map(|text| Built {
                             text,
-                            timed,
+                            timed: vec![timed],
                             scratch: 0,
                         }));
                         fastest.set(fastest.get().min(time));
@@ -590,6 +592,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         one_bank: false,
         bank: &bank,
         window: sh.window,
+        starts: None,
         rows: [
             (sh.context, sh.kv_heads * sh.k_width * (2 + 2 * fk)),
             (sh.context, sh.kv_heads * sh.v_width * (2 + 2 * fv)),
@@ -601,7 +604,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
     };
     let looped = if plain { chunk.build() } else { Vec::new() };
     for one in &looped {
-        fastest.set(fastest.get().min(mean_cycles(&one.timed)));
+        fastest.set(fastest.get().min(case_cycles(&one.timed)));
     }
     let only_loops = chunk.always() && !looped.is_empty();
     let mut hits = Vec::new();

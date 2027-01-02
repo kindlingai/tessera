@@ -6,7 +6,7 @@ use crate::tiles::{Bank, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
 use std::cell::Cell;
 use tessera_ax8860_axk::{
-    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, fp32_flag, mean_cycles, pick_cores,
+    AxKernel, Axk, Const, KeptKernel, KeptOut, LACKS, case_cycles, fp32_flag, pick_cores,
 };
 use tessera_graph::{Op, View};
 use tessera_lower::form::{F32_FORM, Load as Stored, kv_read, plain, writable};
@@ -38,6 +38,8 @@ tessera_lower::knob_table! {
     whole_bank = 1, knob 0..=2;
     // Picked tiles of one bank tile that need whole scores.
     whole_gain = 16, knob 1..=u32::MAX as u64;
+    // Fill levels of the context for the time.
+    fills = 2, knob 1..=1024;
     // Most unrolled passes over rows, if a loop fits.
     row_passes = 4, knob 0..=u32::MAX as u64;
     // Least score and value elements for each vector unit.
@@ -289,10 +291,15 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         keys: swa_keys,
         ring: ring_swa,
     };
+    let places = if ring_swa { comp_ctx } else { swa_keys };
     let reach = Reach {
         bank: &bank,
         earlier: Some(window - 1),
         batch: total_rows,
+        // Each position of the context is equally frequent.
+        starts: cfg
+            .ragged
+            .then_some(0..places.saturating_sub(batch.div_ceil(seqs)) + 1),
     };
     let fastest = Cell::new(f64::INFINITY);
     let compile_mode = |split: Split, whole: usize| {
@@ -355,39 +362,45 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             let first_pass = usize::from(row_passes.most() > 1);
             let mut pp = max_pick.div_ceil(shared);
             while pp > 0 {
-                let sizes = |slots, only_pass| {
+                let sizes = |slots, only_pass, only_keys| {
                     let mut p = base(slots);
                     p.extend([("q_tile", qt), ("pick_products", pp)]);
-                    p.push(("only_pass", only_pass));
+                    p.extend([("only_pass", only_pass), ("only_keys", only_keys)]);
                     p
                 };
                 let most = max_prods.div_ceil(shared);
-                let p = sizes(seqs, first_pass);
+                let p = sizes(seqs, first_pass, 0);
                 let hit = KERNEL.largest_with(tree, &p, &all_slots, "products", most);
                 if let Some((first, prods)) = hit {
                     let exact = |mut p: Vec<(&'static str, usize)>, consts| {
                         p.push(("products", prods));
                         KERNEL.exact_with(tree, &p, consts)
                     };
-                    let timed_text = |pass, _| {
-                        if whole == 1 {
-                            exact(sizes(1, pass), &one_slot)
-                        } else {
-                            exact(sizes(seqs, pass), &all_slots)
-                        }
+                    let time_at = |level: &Reach| {
+                        let filled = level.filled(own_r);
+                        let filled = filled.map_or(0, |places| (places / ratio).max(1));
+                        let timed_text = |pass, _| {
+                            if whole == 1 {
+                                exact(sizes(1, pass, filled), &one_slot)
+                            } else {
+                                exact(sizes(seqs, pass, filled), &all_slots)
+                            }
+                        };
+                        row_passes.parts(level, timed_text, |core, tiles| {
+                            // A key split gives each core one tile.
+                            let own = (tiles + shared - 1 - core % shared) / shared;
+                            own.div_ceil(prods)
+                        })
                     };
-                    let timed = row_passes.parts(&reach, timed_text, |core, tiles| {
-                        // A key split gives each core one tile.
-                        let own = (tiles + shared - 1 - core % shared) / shared;
-                        own.div_ceil(prods)
-                    })?;
+                    let levels = reach.levels(tune.fills());
+                    let timed: Vec<_> = levels.iter().map(time_at).collect::<Option<_>>()?;
                     // A long program must be faster than the others.
-                    let time = mean_cycles(&timed);
+                    let time = case_cycles(&timed);
                     if first_pass > 0 && time >= fastest.get() {
                         return None;
                     }
                     let text = if first_pass > 0 {
-                        exact(sizes(seqs, 0), &all_slots)?
+                        exact(sizes(seqs, 0, 0), &all_slots)?
                     } else {
                         first
                     };
@@ -432,7 +445,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             ("pick_keys", picked_bank),
             ("ratio", ratio),
             ("checked", 1),
-            ("places", if ring_swa { comp_ctx } else { swa_keys }),
+            ("places", places),
             ("fp32_q", fq),
             ("fp32_k", fs),
             ("fp32_picked", fc),
@@ -448,6 +461,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
         one_bank: true,
         bank: &bank,
         window: window - 1,
+        starts: reach.starts.clone(),
         rows: [(swa_ctx, dim * (2 + 2 * fs)), (0, 0)],
         ends: [fq, fo].map(|long| heads * dim * (2 + 2 * long)),
         picks: Some((
@@ -456,7 +470,6 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
                 stride: id_stride,
                 keys: picked_bank,
                 ratio,
-                places: comp_ctx,
             },
             dim * (2 + 2 * fc),
         )),
@@ -481,7 +494,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             return kernels;
         }
         for looped in &kernels {
-            fastest.set(fastest.get().min(mean_cycles(&looped.timed)));
+            fastest.set(fastest.get().min(case_cycles(&looped.timed)));
         }
         // Many rows together pick more keys than the bank has.
         let many = match tune.whole_bank() {

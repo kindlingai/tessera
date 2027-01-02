@@ -31,6 +31,8 @@ param pick_products = 4
 param whole_bank = 0 in [0, 1]
 # 0 = all rows. Else only this pass over rows, to get times.
 param only_pass = 0
+# 0 = all picked keys. Else only the first keys of the bank, to get times.
+param only_keys = 0
 # Least score and value elements for each vector unit.
 param unit_work = 6144
 
@@ -61,6 +63,7 @@ let sets = div_ceil(topk, pick_span) * (max_comp > 0) * (1 - whole_bank)
 # A core has one of `step` sets of picks, and of window tiles.
 let step = 1 + (cores - 1) * by_key
 let most_sets = div_ceil(sets, step)
+let seen_keys = only_keys + (1 - min(only_keys, 1)) * max(max_comp, topk)
 # The loop over the window bank.
 let keys = swa_keys
 let table_keys = keys
@@ -586,7 +589,7 @@ for pass in first_pass..end_pass {
                 find_blocks(comp_reads, comp_firsts, number, fp32[1, all] of comp_place, far, bank_blocks, slots, all, pick_span)
             }
             for s in 0..slots {
-                for block in 0..div_ceil(max_comp, pick_span) {
+                for block in 0..div_ceil(min(max_comp, seen_keys), pick_span) {
                     let first = block * pick_span
                     let some = min(pick_span, div_ceil(max_comp - first, 128) * 128)
                     let here = min(some, max_comp - first)
@@ -632,8 +635,8 @@ for pass in first_pass..end_pass {
                     let gr = from_row + r
                     let at_lines = (r - first_row) * own_lines..+own_lines
                     let first_set = ((cores + core - gr * sets % cores) % cores) * by_key
-                    let own_sets = div_ceil(max(sets - first_set, 0), step)
-                    for i in 0..own_sets {
+                    let seen_sets = min(sets, div_ceil(seen_keys, pick_span))
+                    for i in 0..div_ceil(max(seen_sets - first_set, 0), step) {
                         let here = min(pick_span, topk - (first_set + i * step) * pick_span)
                         let some = div_ceil(here, 128) * 128
                         let groups = div_ceil(some, most_inputs)

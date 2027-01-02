@@ -4,7 +4,7 @@ use crate::dual_attend::byte_values;
 use crate::passes::{Reach, core_rows};
 use crate::tiles::{Bank, later_tiles, tile_table};
 use crate::{ATTEND_INCLUDES, PRODUCT_KEYS};
-use tessera_ax8860_axk::{Axk, Const, KeptKernel, Part, Passes, load_parts, pick_cores};
+use tessera_ax8860_axk::{Axk, Const, KeptKernel, Part, Passes, load_cases, pick_cores};
 use tessera_lower::{Kernel, Launch, Load, Shape, Step, Tree, plan_target};
 
 static KERNEL: Axk = Axk::including(include_str!("chunk.axk"), ATTEND_INCLUDES);
@@ -70,8 +70,8 @@ type Tables = Vec<(&'static str, Const)>;
 )]
 pub(crate) struct TimedKernel {
     pub run: KeptKernel,
-    /// Kernels whose times add up.
-    pub timed: Vec<Part>,
+    /// Kernels whose times add up, for each case.
+    pub timed: Vec<Vec<Part>>,
 }
 
 fn launches(k: &TimedKernel, step: &Step) -> Vec<Launch> {
@@ -79,13 +79,13 @@ fn launches(k: &TimedKernel, step: &Step) -> Vec<Launch> {
 }
 
 fn load(k: &TimedKernel, _: usize) -> Option<Load> {
-    Some(load_parts(&k.timed))
+    Some(load_cases(&k.timed))
 }
 
-/// A text, its timed parts and its fp32 scratch elements.
+/// A text, its timed cases and its fp32 scratch elements.
 pub(crate) struct Built {
     pub text: &'static str,
-    pub timed: Vec<Part>,
+    pub timed: Vec<Vec<Part>>,
     pub scratch: usize,
 }
 
@@ -97,8 +97,6 @@ pub(crate) struct Picks {
     pub keys: usize,
     /// Positions of one key.
     pub ratio: usize,
-    /// Positions of a slot.
-    pub places: usize,
 }
 
 pub(crate) struct Chunk<'a> {
@@ -115,6 +113,8 @@ pub(crate) struct Chunk<'a> {
     pub bank: &'a Bank,
     /// Earlier keys that a row reads. 0 = all.
     pub window: usize,
+    /// Positions of the first row. `None`: a full bank.
+    pub starts: Option<std::ops::Range<usize>>,
     /// Slot rows and row bytes of keys and values.
     pub rows: [(usize, usize); 2],
     /// Bytes of one row of queries and of results.
@@ -225,6 +225,7 @@ impl Chunk<'_> {
             bank: self.bank,
             earlier: (self.window > 0).then_some(self.window),
             batch: self.batch,
+            starts: self.starts.clone(),
         };
         let (banks, each) = reach.split(size);
         let near_tiles = match reach.earlier {
@@ -259,11 +260,12 @@ impl Chunk<'_> {
         let rows = core_rows(self.batch, cores);
         let blocks_of: Vec<_> = rows.iter().map(|own| blocks(own.clone(), size)).collect();
         // The loop has one pass more for the last results.
-        let runs = reach.passes(cores, |core, tiles_of| {
+        let runs = reach.passes(cores, |core, start, tiles_of| {
             let mut turns = 1;
             for &first in &blocks_of[core] {
                 let near = tiles_of(&(first..first + size)).div_ceil(tiles[0]);
-                turns += near.max(self.far_turns(&reach, first, size, tiles[1]));
+                let place = start + first % reach.slot_rows();
+                turns += near.max(self.far_turns(&reach, place, size, tiles[1]));
             }
             turns as f64
         });
@@ -293,7 +295,7 @@ impl Chunk<'_> {
         };
         Some(Built {
             text,
-            timed,
+            timed: vec![timed],
             scratch,
         })
     }
@@ -302,9 +304,7 @@ impl Chunk<'_> {
     fn far_turns(&self, reach: &Reach, first: usize, size: usize, tiles: usize) -> usize {
         let Some((p, _)) = &self.picks else { return 0 };
         let (banks, each) = reach.split(size);
-        let slot_rows = reach.slot_rows();
-        let places = p.places.saturating_sub(slot_rows) + first % slot_rows + each;
-        let keys = p.keys.min(places / p.ratio);
+        let keys = p.keys.min((first + each) / p.ratio);
         (banks * keys.div_ceil(PRODUCT_KEYS)).div_ceil(tiles)
     }
 

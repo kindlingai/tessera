@@ -22,19 +22,46 @@ pub(crate) struct Reach<'a> {
     /// Earlier keys that a row reads. `None` is all.
     pub earlier: Option<usize>,
     pub batch: usize,
+    /// Positions of the first row. `None`: a full bank.
+    pub starts: Option<Range<usize>>,
 }
 
 impl Reach<'_> {
+    /// Equal parts of the positions of the first row.
+    pub fn levels(&self, most: usize) -> Vec<Self> {
+        let all = self.starts.clone();
+        let count = all.as_ref().map_or(1, |all| most.min(all.len()));
+        let part = |all: &Range<usize>, level| all.start + level * all.len() / count;
+        (0..count)
+            .map(|level| Self {
+                starts: all
+                    .as_ref()
+                    .map(|all| part(all, level)..part(all, level + 1)),
+                ..*self
+            })
+            .collect()
+    }
+
+    /// Mean positions that the last `own` rows can read.
+    pub fn filled(&self, own: usize) -> Option<usize> {
+        let starts = self.starts.as_ref()?;
+        let rows = self.slot_rows();
+        Some(starts.start + starts.len() / 2 + rows - own.min(rows) / 2)
+    }
+
     /// Rows of one slot.
     pub fn slot_rows(&self) -> usize {
         self.batch.div_ceil(self.bank.slots.min(self.batch))
     }
 
-    /// Position of the first row if the bank is full.
+    /// Position of the first row.
     fn start(&self, case: usize) -> usize {
         let keys = self.bank.keys;
-        if self.bank.ring {
-            ((case as f64 * START_STEP).fract() * keys as f64) as usize
+        let of = |count: usize| ((case as f64 * START_STEP).fract() * count as f64) as usize;
+        if let Some(starts) = &self.starts {
+            starts.start + of(starts.len())
+        } else if self.bank.ring {
+            self.earlier.unwrap_or(0) + of(keys)
         } else {
             keys.saturating_sub(self.slot_rows()).saturating_sub(case)
         }
@@ -56,28 +83,29 @@ impl Reach<'_> {
         };
         let count = |from: usize, to: usize| to.div_ceil(PRODUCT_KEYS) - from / PRODUCT_KEYS;
         let first = start + rows.start % self.slot_rows();
+        let low = first.saturating_sub(earlier);
         let one = if self.bank.ring {
-            let size = earlier.saturating_add(each).min(keys);
-            let from = first % keys;
+            let size = (first + each - low).min(keys);
+            let from = low % keys;
             let over = (from + size).saturating_sub(keys);
             count(from, from + size - over) + over.div_ceil(PRODUCT_KEYS)
         } else {
-            count(first.saturating_sub(earlier), (first + each).min(keys))
+            count(low, (first + each).min(keys))
         };
         banks * one.min(all)
     }
 
-    /// `of` gives the passes of a core.
+    /// `of` gives the passes of a core and position.
     pub fn passes(
         &self,
         cores: usize,
-        of: impl Fn(usize, &dyn Fn(&Range<usize>) -> usize) -> f64,
+        of: impl Fn(usize, usize, &dyn Fn(&Range<usize>) -> usize) -> f64,
     ) -> Passes {
         let mut cases = Vec::with_capacity(STARTS);
         for case in 0..STARTS {
             let start = self.start(case);
             let tiles = |rows: &Range<usize>| self.tiles(start, rows);
-            cases.push((0..cores).map(|core| of(core, &tiles)).collect());
+            cases.push((0..cores).map(|core| of(core, start, &tiles)).collect());
         }
         Passes(cases)
     }
@@ -115,7 +143,7 @@ impl RowPasses {
     ) -> Option<Vec<Part>> {
         let (most, cores) = (self.most(), self.cores.len());
         let part = |number: usize, runs: Vec<usize>| {
-            let passes = reach.passes(cores, |core, tiles| {
+            let passes = reach.passes(cores, |core, _, tiles| {
                 let first = number.max(1) - 1;
                 let mut turns = 0;
                 for pass in first..first + runs[core] {

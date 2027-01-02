@@ -105,6 +105,15 @@ fn at<V>(list: &[V], number: usize) -> &V {
 }
 
 impl Part {
+    /// One run of one pass.
+    pub fn once(text: &'static str) -> Self {
+        Self {
+            text,
+            runs: vec![1],
+            passes: 1.into(),
+        }
+    }
+
     /// Cycles for the numbers of passes that the time needs.
     fn cycles(&self) -> Cycles {
         let passes = self.passes.0.iter().flatten();
@@ -146,21 +155,19 @@ pub fn mean_cycles(parts: &[Part]) -> f64 {
 }
 
 /// One thread with a step for each cycle of `parts`.
-pub fn load_parts(parts: &[Part]) -> Load {
+pub(crate) fn load_parts(parts: &[Part]) -> Load {
     load_cycles(mean_cycles(parts))
 }
 
-/// The mean time of texts that are equally frequent.
-pub(crate) fn load_cases(texts: &[&'static str]) -> Load {
-    let mut sum = 0.0;
-    for &text in texts {
-        sum += mean_cycles(&[Part {
-            text,
-            runs: vec![1],
-            passes: 1.into(),
-        }]);
-    }
-    load_cycles(sum / texts.len() as f64)
+/// The mean time of cases that are equally frequent.
+pub fn load_cases(cases: &[Vec<Part>]) -> Load {
+    load_cycles(case_cycles(cases))
+}
+
+/// Mean cycles of cases that are equally frequent.
+pub fn case_cycles(cases: &[Vec<Part>]) -> f64 {
+    let sum: f64 = cases.iter().map(|parts| mean_cycles(parts)).sum();
+    sum / cases.len() as f64
 }
 
 fn load_cycles(cycles: f64) -> Load {
