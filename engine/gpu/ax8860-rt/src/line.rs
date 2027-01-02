@@ -40,8 +40,8 @@ pub(crate) struct Line<S: Stops> {
     shot: S,
     graphs: usize,
     at: At,
-    /// The host ended the kernel before its last graph.
-    cut: bool,
+    /// The graphs that ran in the last round.
+    reached: usize,
 }
 
 impl<S: Stops> Line<S> {
@@ -51,12 +51,12 @@ impl<S: Stops> Line<S> {
             shot,
             graphs,
             at: At::Free,
-            cut: false,
+            reached: graphs,
         }
     }
 
-    pub fn is_cut(&self) -> bool {
-        self.cut
+    pub fn reached(&self) -> usize {
+        self.reached
     }
 
     #[cfg(test)]
@@ -65,6 +65,7 @@ impl<S: Stops> Line<S> {
     }
 
     fn runs(&mut self, graph: usize) {
+        self.reached = graph + 1;
         self.at = match graph + 1 == self.graphs {
             true => At::Free,
             false => At::Runs(graph),
@@ -113,7 +114,7 @@ impl<S: Stops> Line<S> {
         self.wait()?;
         if let At::Waits(_) = self.at {
             self.shot.end()?;
-            (self.at, self.cut) = (At::Free, true);
+            self.at = At::Free;
         }
         Ok(())
     }
@@ -344,8 +345,13 @@ impl Lines {
             add_lines(driver, &all.ok_or("a graph is missing")?);
         }
         let known = lock(&graph.starts);
-        let usable = |k: &&Known| k.1.as_ref().is_some_and(|l| !lock(l).is_cut());
-        let Some(Known(graphs, Some(line))) = known.iter().rev().find(usable) else {
+        // Prefer the line that ran furthest last time.
+        let lines = known.iter().filter_map(|k| {
+            let line = k.1.as_ref()?;
+            Some((lock(line).reached(), &k.0, line))
+        });
+        let best = lines.max_by_key(|(reached, graphs, _)| (*reached, graphs.len()));
+        let Some((2.., graphs, line)) = best else {
             return Ok(false);
         };
         lock(line).start()?;

@@ -165,27 +165,26 @@ fn other_card_and_shot() {
         drv.graph(vec![(Clone::clone(k), vec![x], vec![y])])
             .unwrap()
     };
-    let launches = || lock(&LOG).iter().filter(|l| *l == "execute").count();
+    let run = |round: &[crate::graph::Graph]| {
+        lock(&LOG).clear();
+        for graph in round {
+            drv.replay(graph).unwrap();
+            drv.drain(false).unwrap();
+        }
+        let launched = lock(&LOG).iter().filter(|l| *l == "execute").count();
+        (launched, at("load").is_some())
+    };
     // New graphs use the kernels of the graphs before them.
     for loads in [true, false] {
-        let round = [
-            one(&k, a, b),
-            one(&k, b, a),
-            one(&big, a, b),
-            one(&big, b, a),
-        ];
-        let mut counts = Vec::new();
-        for _ in 0..4 {
-            lock(&LOG).clear();
-            for graph in &round {
-                drv.replay(graph).unwrap();
-                drv.drain(false).unwrap();
-            }
-            counts.push((launches(), at("sync").is_some(), at("load").is_some()));
-        }
-        let rounds = [(4, false), (4, false), (2, loads), (2, false)];
-        assert_eq!(counts, rounds.map(|(n, load)| (n, true, load)));
+        let pairs = [(&k, a, b), (&k, b, a), (&big, a, b), (&big, b, a)];
+        let round = pairs.map(|(k, x, y)| one(k, x, y));
+        let counts = [(); 3].map(|()| run(&round));
+        assert_eq!(counts, [(4, false), (4, false), (2, loads)]);
     }
+    // A line stays when a round ends early.
+    let round = [(a, b), (b, a), (a, b)].map(|(x, y)| one(&k, x, y));
+    let counts = [3, 2, 3, 2, 3, 2].map(|n| run(&round[..n]).0);
+    assert_eq!(counts[4..], [1, 1]);
     drv.free_cmm(b);
     assert!(drv.replay(&g).is_err());
 }

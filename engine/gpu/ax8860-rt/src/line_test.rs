@@ -46,10 +46,12 @@ fn line_states() {
     assert_eq!(line.at(), At::Waits(0));
     line.next().unwrap();
     line.next().unwrap();
-    assert!(line.at() == At::Free && !line.is_cut());
+    assert!(line.at() == At::Free && line.reached() == 3);
+    line.start().unwrap();
+    assert!(line.cancel().is_ok() && line.reached() == 1);
     line.start().unwrap();
     drop(line);
-    assert_eq!(*fake.1.borrow(), "run release release run end ");
+    assert_eq!(*fake.1.borrow(), "run release release run end run end ");
 }
 
 #[test]
