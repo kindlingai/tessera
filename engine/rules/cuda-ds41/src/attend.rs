@@ -102,6 +102,7 @@ fn da_entry(mode: u8, out_mx8: bool) -> &'static str {
     launches = da_launches,
     load = da_load,
     load_key = load_key(((self.seqs, self.total_rows, self.heads, self.splits, self.mode, self.window, self.ratio, self.id_stride, self.topk, self.dim, self.cd), (self.swa_mode, self.swa_stride, self.comp_ctx, self.ragged, self.packed_ids, self.has_dep, self.swa_sparse, self.comp_sparse), (self.swa_kept.name(), self.comp_kept.name(), self.q_bf16, self.swa_fmt, self.comp_fmt, self.out_bf16, self.out_mx8, self.rope_flags))),
+    pdl,
     unproven,
 )]
 struct Ds41DaStep {
@@ -331,6 +332,7 @@ fn da_load(k: &Ds41DaStep, _: usize) -> Option<Load> {
     launches = m_launches,
     load = m_load,
     load_key = load_key((self.lists, self.heads, self.splits, self.out_bf16, self.out_mx8)),
+    pdl,
     unproven,
 )]
 struct Ds41DaMerge {

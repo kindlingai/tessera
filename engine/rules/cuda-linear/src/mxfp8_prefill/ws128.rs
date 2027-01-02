@@ -174,6 +174,7 @@ pub(super) fn ws128_source(
         stream_writes: 0,
     }),
     slice_rows = self.slice(rows),
+    pdl,
     unproven,
 )]
 pub(super) struct CudaMxfp8Ws128 {
@@ -357,6 +358,7 @@ pub struct StackedWs {
         [self.x_peeled, self.y_bf16, self.prep],
         [self.ws_swiz, self.ws_band],
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8Ws128Stacked {

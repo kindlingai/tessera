@@ -36,6 +36,7 @@ use tessera_lower::{
         self.count, (self.ws, self.ws_w_stages, self.ws_swiz, self.ws_band), self.units, self.m, self.ns, self.k, self.ks, self.y_bf16, self.flat,
         self.form.name(), self.min_blocks,
     )),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8Multi {
@@ -232,6 +233,7 @@ fn multi_load(k: &CudaMxfp8Multi, _: usize) -> Option<Load> {
     shape = self.grid_shape(),
     load = multi_red_load,
     load_key = load_key((self.count, self.m, self.ns, self.ks, self.y_bf16, self.min_blocks)),
+    pdl,
     unproven,
 )]
 struct CudaMxfp8MultiReduce {

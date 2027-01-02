@@ -922,6 +922,7 @@ static __device__ __forceinline__ void pmx4_dgrp_k18_all(u16 (*sm_x)[584], uint4
             }
             Pmx4DgrpCtx sub = c;
             sub.sm_tok += r0; sub.sm_gw += r0; sub.nr = nr_sub;
+            if (r0 + 8u >= c.nr) TESSERA_PDL_GO();
             pmx4_dgrp_tc_emit<1u>(sub, acc, g, t);
         }
         if (r0 + 8u < c.nr) prim::block_sync();
@@ -944,6 +945,7 @@ static __device__ __forceinline__ void pmx4_dgrp_k8_simt(u16 (*sm_x)[256], uint4
         }
     });
     if (c.col_w < c.n) {
+        TESSERA_PDL_GO();
 #pragma unroll
         for (u32 r = 0u; r < NR; r++) {
             float v = (acc[r] + __shfl_xor_sync(0xFFFFFFFFu, acc[r], 1u)) * c.sm_gw[r];

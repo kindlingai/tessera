@@ -592,6 +592,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         __syncthreads();
     }
     float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    TESSERA_PDL_GO();
     if (d0_ok) da_st_f(a.out, q_off + d0, acc0 * inv, a.out_fmt);
     if (d1_ok) da_st_f(a.out, q_off + d1, acc1 * inv, a.out_fmt);
 }
@@ -606,6 +607,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         u32 window, u32 ratio, u32 id_stride, u32 topk, u32 dim, u32 cd,                           \
         u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
         u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt) {                       \
+        TESSERA_PDL_WAIT();                                                                        \
         DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
                  seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
                  swa_mode, swa_stride, swa_pshift, comp_ctx, comp_pshift, ragged, packed_ids,      \
@@ -622,6 +624,7 @@ TESSERA_FN void da_gen(const DaArgs& a) {
         u32 swa_mode, u32 swa_stride, u32 swa_pshift, u32 comp_ctx, u32 comp_pshift, u32 ragged,   \
         u32 packed_ids, u32 q_fmt, u32 swa_fmt, u32 comp_fmt, u32 out_fmt,                         \
         const void* rope_cos, const void* rope_sin, u32 rope_flags, u32 rope_cos_off) {            \
+        TESSERA_PDL_WAIT();                                                                        \
         extern __shared__ uint4 raw_smem[];                                                        \
         DaArgs a{q, swa, comp, ids, slots, positions, swa_pt, comp_pt, sinks, out, scale,          \
                  seqs, rows, live_ctx, heads, splits, window, ratio, id_stride, topk, dim, cd,     \
@@ -656,6 +659,7 @@ template <bool OUT_MX8>
 TESSERA_FN void da_merge(
     const float* __restrict__ partials, const float* __restrict__ sinks, void* __restrict__ out,
     u32 lists, u32 heads, u32 splits, u32 out_fmt) {
+    TESSERA_PDL_WAIT();
     u32 list = blockIdx.x;
     if (list >= lists) return;
     u32 tid = threadIdx.x;
@@ -717,6 +721,7 @@ TESSERA_FN void da_merge(
             if (da_live(ml.y)) attn_fma4(sum, p_col, da_exp2(ml.x - best));
         }
     }
+    TESSERA_PDL_GO();
     float4 v = make_float4(sum.x * inv, sum.y * inv, sum.z * inv, sum.w * inv);
     if constexpr (OUT_MX8) {
         (void)out_fmt;

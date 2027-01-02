@@ -467,6 +467,7 @@ pub fn check_bounds(m: usize, n: usize, k: usize, ks: usize) -> Option<()> {
     shared,
     row_plan = matches!(self.flat, 0 | 3).then_some(tessera_lower::RowPlan { rows: self.spec.m, align: 128, min_rows: 128, row_reads: if self.flat == 3 { 3 } else { 1 }, packed_reads: 0, packed_writes: 1, stream_reads: 0, stream_writes: 0 }),
     slice_rows = matches!(self.flat, 0 | 3).then(|| (tessera_lower::KernelRef::new(Self { spec: PrepSpec { m: rows, evict: if rows <= 512 { self.spec.evict.or(Some(0)) } else { self.spec.evict }, ..self.spec }, ..*self }), vec![pre_len(rows, self.spec.k)])),
+    pdl,
     unproven,
 )]
 pub(super) struct CudaMxfp8Prep {
@@ -547,6 +548,7 @@ fn prep_load(p: &CudaMxfp8Prep, _: usize) -> Option<Load> {
     load_key = load_key((self.big, self.m, self.n, self.k, self.ks, self.mode, [self.y_bf16, self.o_bf16, self.w_f32, self.inline_x, self.x_bf16], self.evict, self.form.name(), self.min_blocks)),
     row_plan = (!self.w_f32).then_some(tessera_lower::RowPlan { rows: self.m, align: if self.big { 256 } else { 128 }, min_rows: self.strip[0], row_reads: u16::from(self.inline_x) | if self.ks == 1 && has_other(self.mode) && epilogue::per_out(self.mode) { 4 } else { 0 }, packed_reads: u16::from(!self.inline_x), packed_writes: u16::from(self.ks > 1), stream_reads: 0, stream_writes: 0 }),
     slice_rows = { let ks = if self.ks > 1 { (self.ks * self.m.div_ceil(rows)).min(self.strip[1]) } else { 1 }; check_bounds(rows, self.n, self.k, ks).map(|()| (tessera_lower::KernelRef::new(Self { m: rows, ks, ..*self }), vec![ks * rows * self.n])) },
+    pdl,
     unproven,
 )]
 pub struct CudaMxfp8Mm {

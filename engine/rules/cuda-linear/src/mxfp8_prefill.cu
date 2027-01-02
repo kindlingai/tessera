@@ -928,7 +928,7 @@ TESSERA_FN void cmx_prep_run(
 #define CMX_NAME(s) CMX_CAT(cuda_mxfp8_, s)
 #endif
 #define CMX_ENTRY(TH, MB, NAME, PARAMS, LIVE, STUB) \
-    extern "C" __global__ __launch_bounds__(TH, MB) void NAME PARAMS { CMX_BODY(LIVE, STUB); }
+    extern "C" __global__ __launch_bounds__(TH, MB) void NAME PARAMS { TESSERA_PDL_WAIT(); CMX_BODY(LIVE, STUB); }
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_flat_prep, (const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k), (cmx_flat_prep_run<false>(x, out, m, k)), ((void)x, (void)out, (void)m, (void)k))
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_flat_row_prep, (const mma::x_t* __restrict__ x, u32* __restrict__ out, u32 m, u32 k), (cmx_flat_prep_run<true>(x, out, m, k)), ((void)x, (void)out, (void)m, (void)k))
 CMX_ENTRY(CMX_PREP_THREADS, CMX_PREP_MIN_BLK, cuda_mxfp8_prep, (const mma::x_t* __restrict__ x, float* __restrict__ out, u32 m, u32 k), (cmx_prep_run<false>(x, nullptr, out, m, k, 0.0f)), ((void)x, (void)out, (void)m, (void)k))
