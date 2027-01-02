@@ -53,7 +53,7 @@ impl From<Vec<usize>> for Passes {
 
 /// A kernel text that gives a part of a time.
 #[derive(Clone, Debug)]
-pub(crate) struct Part {
+pub struct Part {
     pub text: &'static str,
     /// Times that each core runs the text.
     pub runs: Vec<usize>,
@@ -121,7 +121,7 @@ impl Passes {
 }
 
 /// Mean cycles of the slowest core for `parts` in sequence.
-fn mean_cycles(parts: &[Part]) -> f64 {
+pub fn mean_cycles(parts: &[Part]) -> f64 {
     let cases = parts.iter().map(|part| part.passes.0.len());
     let cases = cases.fold(1, usize::max);
     let all: Vec<_> = parts.iter().map(Part::cycles).collect();
@@ -146,7 +146,7 @@ fn mean_cycles(parts: &[Part]) -> f64 {
 }
 
 /// One thread with a step for each cycle of `parts`.
-pub(crate) fn load_parts(parts: &[Part]) -> Load {
+pub fn load_parts(parts: &[Part]) -> Load {
     load_cycles(mean_cycles(parts))
 }
 
