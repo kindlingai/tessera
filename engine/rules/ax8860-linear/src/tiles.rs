@@ -2,7 +2,7 @@
 
 use crate::cost::{BEAT_BYTES, OCM_MAIN, SIM_COST, channel_factor, line_bytes};
 use crate::matmul::{JOB_OUTPUTS, Kind, MAX_ROWS, QUANT_PARTS, Site};
-use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel, KeptOut};
+use tessera_ax8860_axk::{AxKernel, Axk, Const, KeptKernel};
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{Kernel, Tree, plan_target};
 
@@ -24,8 +24,8 @@ tessera_lower::knob_table! {
     kernel "maix2027_matmul_tiles" as TileTune;
     // Fewest rows that use tiles.
     least_rows = 16, knob 4..=1048576;
-    // Plans that the simulator compares.
-    tries = 8, knob 1..=256;
+    // Plans that each round simulates.
+    tries = 4, knob 1..=256;
     // Percent of the best time that an estimate can have.
     margin_pct = 120, knob 100..=1000;
     // Rows of one tile.
@@ -236,7 +236,7 @@ impl Tiled<'_> {
                 .max(jobs * (job + sum) / p.pieces as f64)
                 .max(jobs * sum / lanes);
         }
-        let rate = (sim.dram_bytes / CORES as f64).min(2.0 * sim.sdma_port_bytes);
+        let rate = sim.core_rate(CORES);
         let width = JOB_OUTPUTS.min(p.outputs);
         let x_stride = self.site.k * self.in_bytes();
         let x_line = (p.pass_in * p.joined).min(self.site.k) * self.in_bytes();
@@ -270,6 +270,21 @@ impl Tiled<'_> {
         passes * (compute.max(dram) + start + tail + wait) + self.code(p) as f64 / sim.idma_bytes
     }
 
+    /// Least `estimate` of plans with such tiles.
+    fn least(&self, rows: usize, outputs: usize) -> f64 {
+        let Site {
+            batches, m, n, k, ..
+        } = *self.site;
+        let passes = (batches * m.div_ceil(rows) * n.div_ceil(outputs)).div_ceil(CORES);
+        let (code, scale) = self.weight_row();
+        let bytes = rows * k * self.in_bytes()
+            + outputs * (code + scale)
+            + rows * outputs * self.out_bytes();
+        let beats = outputs.div_ceil(JOB_OUTPUTS) * rows * k * 2 / BEAT_BYTES;
+        let dram = bytes as f64 / SIM_COST.core_rate(CORES);
+        passes as f64 * dram.max((beats / UNITS) as f64)
+    }
+
     /// Time factor of the lines that all cores load.
     fn conflict(&self, p: &Plan, stride: usize, line: usize, each: usize) -> f64 {
         let (_, loads) = self.loads(p);
@@ -297,7 +312,7 @@ impl Tiled<'_> {
     }
 
     /// Plans that fit, in order of their estimated time.
-    fn plans(&self, tune: &TileTune, pass_max: usize) -> Vec<(f64, Plan)> {
+    fn plans(&self, tune: &TileTune, pass_max: usize, margin: f64) -> Vec<(f64, Plan)> {
         let only = |v: Option<usize>, all: Vec<usize>| v.map_or(all, |v| vec![v]);
         let mut passes = part_sizes(self.site.k, pass_max, self.kind.input_step());
         // Short passes lose time in the CONV latency.
@@ -308,19 +323,32 @@ impl Tiled<'_> {
             tune.outputs(),
             part_sizes(self.site.n, self.site.n, JOB_OUTPUTS),
         );
-        let mut out = Vec::new();
+        let mut tiles = Vec::new();
         for &rows in heights.iter().filter(|&&r| r <= self.site.m) {
             for &outputs in &widths {
                 let even = self.site.n == outputs
                     || (outputs < self.site.n && (self.site.n - outputs).is_multiple_of(OUT_STEP));
-                let tiles =
+                let count =
                     self.site.batches * self.site.m.div_ceil(rows) * self.site.n.div_ceil(outputs);
-                if !even || tiles < CORES {
-                    continue;
+                if even && count >= CORES {
+                    tiles.push((self.least(rows, outputs), rows, outputs));
                 }
-                for &pass_in in &passes {
-                    self.push_plans(tune, [rows, outputs, pass_in.min(self.site.k)], &mut out);
-                }
+            }
+        }
+        tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Tiles that are much slower than the best are absent.
+        let mut most = f64::INFINITY;
+        let mut out: Vec<(f64, Plan)> = Vec::new();
+        for (least, rows, outputs) in tiles {
+            if least > most {
+                break;
+            }
+            let first = out.len();
+            for &pass_in in &passes {
+                self.push_plans(tune, [rows, outputs, pass_in.min(self.site.k)], &mut out);
+            }
+            for (time, _) in &out[first..] {
+                most = most.min(time * margin);
             }
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -483,7 +511,7 @@ impl Tiled<'_> {
         Some((text, passes))
     }
 
-    /// Cycles and kernel of `p`, if it compiles.
+    /// Kernel of `p`, and its cycles from one simulated pass.
     fn run(&self, tree: &Tree, p: &Plan, (reads, write): Forms) -> Option<(f64, KeptKernel)> {
         let (text, passes) = self.build(tree, p)?;
         let Site {
@@ -497,15 +525,12 @@ impl Tiled<'_> {
             reads: reads.to_vec(),
             writes: vec![write],
         };
-        let kernel = KeptKernel {
-            base,
-            kept_out: KeptOut::None,
-            skip_tail: 0,
-            passes,
-            commit_text: None,
-        };
-        let cycles = kernel.load(batches * m)?.trip.float;
-        Some((cycles, kernel))
+        let mut kernel = base.repeats(1);
+        let pass = kernel.load(batches * m)?.trip.float;
+        // The microcode loads only before the first pass.
+        let code = self.code(p) as f64 / SIM_COST.idma_bytes;
+        kernel.passes = passes;
+        Some((passes as f64 * (pass - code) + code, kernel))
     }
 }
 
@@ -531,8 +556,8 @@ pub(crate) fn best(
         fp32_inputs,
         fp32_results,
     };
-    let plans = tiled.plans(&tune, pass_max);
     let margin = tune.margin_pct() as f64 / 100.0;
+    let plans = tiled.plans(&tune, pass_max, margin);
     let mut best: Option<(f64, KeptKernel)> = None;
     let mut center: Option<Plan> = None;
     let mut tried: Vec<Plan> = Vec::new();
@@ -563,5 +588,7 @@ pub(crate) fn best(
             }
         }
     }
-    best
+    let (_, kernel) = best?;
+    let cycles = kernel.load(site.batches * site.m)?.trip.float;
+    Some((cycles, kernel))
 }

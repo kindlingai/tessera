@@ -81,6 +81,8 @@ tessera_lower::knob_table! {
     k_splits = 4, knob 1..=4;
     // Row tiles: 0 never, 1 if faster, 2 always.
     tiles = 1, knob 0..=2;
+    // Percent of the tile time that other scores can have.
+    tiles_sim_pct = 170, knob 100..=300;
     // Narrow products: 1 if they divide the outputs equally.
     narrow = 1, knob 0..=1;
     // Few-row kernels: 0 never, 1 if faster, 2 always.
@@ -782,7 +784,7 @@ fn propose(tree: &Tree, at: T) -> Option<Vec<Draft>> {
             None
         };
         // The fastest kernels bound the score of the others.
-        let mut limit = fastest * tune.split_sim_pct() as f64 / 100.0;
+        let mut limit = fastest * tune.tiles_sim_pct() as f64 / 100.0;
         if let Some((cycles, text, rows)) = few {
             let unsure = site.m > tune.sure_rows() || folds::uneven_channels(kind, site.k);
             let percent = if unsure {
