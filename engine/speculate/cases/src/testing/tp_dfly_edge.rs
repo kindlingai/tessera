@@ -305,6 +305,7 @@ pub fn tp_overlap_and_layout() {
     };
     let (il, ir) = ranks(open_iso, |r| *r, |r| *r);
     assert_eq!((il, ir), ((true, false, true), (true, false, true)));
+    super::tp_rank_abort::check_ranked_tap_overlap();
     // Sampled BatchDFlash prefill agrees taps on non-fast-greedy path.
     let opts = (&dense, &dense, &settings);
     let (got, f) = ranks(

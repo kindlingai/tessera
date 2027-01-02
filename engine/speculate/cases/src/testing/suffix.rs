@@ -217,20 +217,11 @@ fn run_skeleton_checks() {
     let r2 = st_c.peek_bypass(&ch, &[], &flat, 32).expect("rename tip");
     assert_eq!(&r2[..6], &[11, 12, 13, 600, 14, 9]);
 
-    // Single-token `Δy` and `Δ²y` delimited progressions.
+    // Raw IDs stay off without ProgVocab.
     let (d0, sep) = (50u32, 99u32);
-    let h_lin = vec![100, sep, 110, sep, 120, sep];
-    let mut st_l = SuffixState::new(cfg, &h_lin);
-    assert_eq!(
-        &st_l.peek_bypass(&h_lin, &[], &flat, 16).expect("dy")[..4],
-        &[130, sep, 140, sep]
-    );
-    let h_quad = vec![101, sep, 104, sep, 109, sep, 116, sep];
-    let mut st_sq = SuffixState::new(cfg, &h_quad);
-    assert_eq!(
-        &st_sq.peek_bypass(&h_quad, &[], &flat, 16).expect("d2y")[..4],
-        &[125, sep, 136, sep]
-    );
+    let h_raw = vec![100, sep, 110, sep, 120, sep];
+    let mut st_r = SuffixState::new(cfg, &h_raw);
+    assert!(st_r.peek_bypass(&h_raw, &[], &flat, 16).is_none());
 
     // Base-10 carry (`09->10`, `99->100`, mid-number, and `Δ²y`).
     let h_pad = vec![d0, d0 + 7, sep, d0, d0 + 8, sep, d0, d0 + 9, sep];

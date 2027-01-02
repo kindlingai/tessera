@@ -103,13 +103,10 @@ fn fit_poly(vals: &[i64]) -> Option<(i64, i64, i64)> {
 fn emit_num(
     (mut y, mut d1, d2): (i64, i64, i64),
     (sep, tail): (&[u32], &[u32]),
-    zpad: Option<(u32, Option<usize>)>,
+    (zero, pad): (u32, Option<usize>),
     budget: impl FnOnce() -> usize,
 ) -> Option<Vec<u32>> {
-    let enc = |v: i64| match zpad {
-        Some((z, p)) => encode_base10(v, z, p),
-        None => u32::try_from(v).ok().map(|t| vec![t]),
-    };
+    let enc = |v: i64| encode_base10(v, zero, pad);
     let next_d1 = d1.checked_add(d2)?;
     let next_y = y.checked_add(next_d1)?;
     let first_toks = enc(next_y)?;
@@ -200,13 +197,7 @@ pub fn propose_raw(
                 let pad = (recs.iter().all(|r| r.len() == recs[0].len())
                     && recs.iter().any(|r| r.len() > 1 && r[0] == z))
                 .then_some(recs[0].len());
-                return emit_num(poly, (sep, tail), Some((z, pad)), budget);
-            }
-            if recs.iter().all(|r| r.len() == 1) {
-                let vals: Vec<i64> = recs.iter().map(|r| i64::from(r[0])).collect();
-                if let Some(poly) = fit_poly(&vals) {
-                    return emit_num(poly, (sep, tail), None, budget);
-                }
+                return emit_num(poly, (sep, tail), (z, pad), budget);
             }
         }
     }
