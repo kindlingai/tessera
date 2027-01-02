@@ -263,14 +263,9 @@ impl SuffixState {
         self
     }
 
-    /// Replaces the read-only digit vocabulary for progression bypass.
-    pub fn set_prog_vocab(&mut self, vocab: Option<Arc<ProgVocab>>) {
-        self.prog_vocab = vocab;
-    }
-
     /// Current number of automaton states stored.
     pub fn table_len(&self) -> usize {
-        self.sam.len()
+        self.sam.table_len()
     }
 
     /// Estimated host RAM bytes held by the suffix index.

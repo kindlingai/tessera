@@ -213,12 +213,6 @@ impl StepCost {
         }
     }
 
-    /// Splits latency tracking at `cut` verify rows (`0` disables split).
-    pub fn with_regime_cut(mut self, cut: usize) -> Self {
-        self.set_regime_cut(cut);
-        self
-    }
-
     /// Updates the row threshold splitting low and high graph regimes.
     pub fn set_regime_cut(&mut self, cut: usize) {
         if self.regime_cut != cut {

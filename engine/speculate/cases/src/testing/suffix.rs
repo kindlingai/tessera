@@ -287,5 +287,6 @@ fn run_skeleton_checks() {
     let prose: Vec<u32> = (10_000..30_000u32).collect();
     let mut st_pr = SuffixState::new(cfg, &prose);
     assert!(st_pr.peek_bypass(&prose, &[], &flat, 64).is_none());
+    assert!(st_pr.table_len() > 0 && st_pr.table_len() <= 2 * prose.len());
     assert!(st_pr.memory_bytes() < 16 * 1024 * 1024);
 }

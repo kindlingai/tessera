@@ -492,13 +492,8 @@ impl SuffixIndex {
     }
 
     /// Number of non-root states indexed in the exact SAM.
-    pub fn len(&self) -> usize {
+    pub fn table_len(&self) -> usize {
         self.exact.len()
-    }
-
-    /// True when the exact automaton holds zero states.
-    pub fn is_empty(&self) -> bool {
-        self.exact.len() == 0
     }
 
     /// Resets all automaton states, frequencies, and prompt anchors.
