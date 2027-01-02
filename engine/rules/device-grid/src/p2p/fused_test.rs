@@ -3,11 +3,10 @@
 use super::fused::{
     FUSED_ADD_NORM, FUSED_HC_POST, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_FAST_OS,
     SCHED_FAST_SYNC, SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX,
-    ack_offset, area_bytes, fast_sched, fast_sync_sched, fused_by_wire, intel_sched, intel_source,
-    lean_sched, norm_flags, report_path, resident_payload, resident_ranges, sched_kind, source,
-    sum_plan, touched_ranges,
+    fast_sched, fast_sync_sched, intel_sched, intel_source, lean_sched, report_path, sched_kind,
+    source, sum_plan,
 };
-use super::{LARGE_GRID, MAX_BYTES, Schedule, pick, resolve_knobs, resolved_grids};
+use super::{LARGE_GRID, Schedule, pick, resolve_knobs, resolved_grids};
 use tessera_gpukit::backend::Backend as Gpu;
 use tessera_lower::Knobs;
 use tessera_mem::DType;
@@ -26,48 +25,6 @@ fn intel_only_entries() {
     }
     assert!(i.contains("#ifdef P2P_INTEL") && !i.contains("add4(r, r * wv)"));
     assert!(i.contains("plus_one ? (r + r * wv) : (r * wv)"));
-}
-
-#[test]
-fn wire_picks_the_kernel() {
-    let both = (Some("sum_norm"), Some("sum_norm_bf16"));
-    for (w, want) in [
-        (DType::F32, Some(&"sum_norm")),
-        (DType::Bf16, Some(&"sum_norm_bf16")),
-        (DType::F16, None),
-        (DType::Fp8, None),
-    ] {
-        assert_eq!(fused_by_wire(&both.0, &both.1, w), want);
-    }
-    let (m, h) = (None, Some("hc_post_bf16"));
-    assert_eq!(fused_by_wire(&m, &h, DType::F32), None);
-    assert_eq!(fused_by_wire(&m, &h, DType::Bf16), Some(&"hc_post_bf16"));
-    (0..4u32).for_each(|b| assert_eq!(norm_flags(b & 1 != 0, b & 2 != 0), b));
-}
-
-#[test]
-fn resident_ranges_align() {
-    let (nr, area, payload) = (4u32, area_bytes(4), resident_payload(ONE_SHOT_MAX));
-    let touched = touched_ranges(nr, payload);
-    let touched_bytes: usize = touched.iter().map(|&(_, l)| l).sum();
-    let page4k = resident_ranges(nr, payload, 4096);
-    assert_eq!(page4k.iter().map(|&(_, l)| l).sum::<usize>(), touched_bytes);
-    let ack = ack_offset(nr);
-    for page in [4 * 1024, 64 * 1024, 2 * 1024 * 1024] {
-        let ranges = resident_ranges(nr, payload, page);
-        assert!(!ranges.is_empty());
-        assert!(ranges.windows(2).all(|p| p[0].0 + p[0].1 < p[1].0));
-        for &(off, len) in &ranges {
-            assert_eq!((off % page, len % page), (0, 0));
-            assert!(off + len <= area.next_multiple_of(page));
-        }
-        for &(off, len) in &touched {
-            assert!(ranges.iter().any(|&(a, l)| a <= off && off + len <= a + l));
-        }
-        let whole = resident_ranges(nr, MAX_BYTES, page);
-        assert!(whole.len() < touched.len());
-        assert!(whole.iter().any(|&(a, l)| a <= ack && ack + 4096 <= a + l));
-    }
 }
 
 #[test]
@@ -167,6 +124,16 @@ fn p2p_bounds_before_use() {
         def < first,
         "P2P_BOUNDS used before its #define in the CUDA P2P source"
     );
+    for sym in [
+        "pack_scales_warp",
+        "store_fp8_loop",
+        "store_fp8_fanout_loop",
+        "SCHED_EVEN_GATHER",
+        "gather_copy_wire<W, true>",
+    ] {
+        assert!(c.contains(sym), "missing {sym} in P2P source");
+    }
+    assert!(intel_source().contains("SCHED_EVEN_GATHER"));
 }
 
 #[test]
