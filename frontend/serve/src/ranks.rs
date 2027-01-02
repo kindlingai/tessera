@@ -684,7 +684,7 @@ impl Ranks {
             (Sums::Host | Sums::Auto, _) => Grids::None,
         };
         if fabric.is_none() {
-            met = upgrade_shm(met, &caps, self.host_link).map_err(|e| e.to_string())?;
+            met = upgrade_shm(met, &caps, self.host_link, knobs).map_err(|e| e.to_string())?;
         }
         let link = resolve_link(&mut *met, chosen, &caps, fabric).map_err(|e| e.to_string())?;
         if self.rank == 0 {

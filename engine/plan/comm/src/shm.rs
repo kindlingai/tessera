@@ -190,7 +190,7 @@ impl Default for ShmConfig {
             slot_bytes: 0,
             max_total: 128 << 20,
             fast_spins: 64,
-            yield_after: Duration::from_millis(2),
+            yield_after: Duration::ZERO,
             wait_limit: None,
         }
     }
@@ -562,17 +562,29 @@ impl<G: Transport> ShmBus<G> {
             std::hint::spin_loop();
         }
         let mut waiting = Waiting::new(self.wait_limit.or_else(|| self.limit.get()));
+        let mut yielding = self.yield_after.is_zero();
+        let mut checks = 0u32;
         loop {
             if self.check_peers(parity, round)? {
                 return Ok(());
             }
+            checks = checks.wrapping_add(1);
+            if !yielding && (checks & 63) == 0 && waiting.elapsed() >= self.yield_after {
+                yielding = true;
+            }
             match waiting.idle(|| self.begun(parity, round)) {
-                Some(Step::Spin) => std::hint::spin_loop(),
+                Some(Step::Spin) => {
+                    if yielding {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
                 Some(Step::Poll) => {
                     if self.peer_dead(parity, round)? {
                         return Ok(());
                     }
-                    if waiting.elapsed() > self.yield_after {
+                    if yielding {
                         std::thread::yield_now();
                     }
                 }

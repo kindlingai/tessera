@@ -832,6 +832,16 @@ impl Knobs {
         RankKnobs::of(self).launch_times() != 0
     }
 
+    /// Wait microseconds before yielding in `ShmBus`.
+    pub fn shm_yield_us(&self) -> u64 {
+        RankKnobs::of(self).shm_yield_us() as u64
+    }
+
+    /// Busy-spin iterations before paced waiting in `ShmBus`.
+    pub fn shm_fast_spins(&self) -> u32 {
+        RankKnobs::of(self).shm_fast_spins() as u32
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -849,6 +859,8 @@ knob_table! {
     phase_heavy = 0, knob 0..=64;
     phase_lane = 3, knob 1..=3;
     launch_times = 0, knob 0..=1;
+    shm_yield_us = 0, knob 0..=60_000_000;
+    shm_fast_spins = 64, knob 0..=1_000_000;
 }
 
 impl TryFrom<Vec<(String, u64)>> for Knobs {

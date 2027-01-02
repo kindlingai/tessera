@@ -154,32 +154,38 @@ fn shm_upgrade_same_host() {
     assert_eq!(host_link_flag("tcp"), Some(HostLink::Tcp));
     assert_eq!(host_link_flag("shm"), Some(HostLink::Shm));
     assert_eq!(host_link_flag("bad"), None);
-    let pair_run = |m0, m1| {
+    let knobs = tessera_engine::Knobs::default();
+    assert_eq!((knobs.shm_yield_us(), knobs.shm_fast_spins()), (0, 64));
+    let mut tuned = tessera_engine::Knobs::default();
+    tuned.set("ranks:shm_yield_us", 50).unwrap();
+    tuned.set("ranks:shm_fast_spins", 1000).unwrap();
+    assert_eq!((tuned.shm_yield_us(), tuned.shm_fast_spins()), (50, 1000));
+    let pair_run = |m0, m1, k: &tessera_engine::Knobs| {
         let (a, b) = tcp_pair().unwrap();
         std::thread::scope(|s| {
             let h = s.spawn(move || {
                 let s1 =
                     Box::new(Sockets::over(1, vec![Some(b), None]).unwrap()) as Box<dyn Transport>;
-                let mut t1 = upgrade_shm(s1, &same, m1)?;
+                let mut t1 = upgrade_shm(s1, &same, m1, k)?;
                 t1.exchange(&[2, 3])
             });
             let s0 = Box::new(Sockets::over(0, vec![None, Some(a)]).unwrap()) as Box<dyn Transport>;
-            let r0 = upgrade_shm(s0, &same, m0).and_then(|mut t0| t0.exchange(&[0, 1]));
+            let r0 = upgrade_shm(s0, &same, m0, k).and_then(|mut t0| t0.exchange(&[0, 1]));
             (r0, h.join().unwrap())
         })
     };
-    for (m0, m1) in [
-        (HostLink::Auto, HostLink::Auto),
-        (HostLink::Auto, HostLink::Tcp),
-        (HostLink::Auto, HostLink::Shm),
+    for (m0, m1, k) in [
+        (HostLink::Auto, HostLink::Auto, &knobs),
+        (HostLink::Auto, HostLink::Tcp, &knobs),
+        (HostLink::Auto, HostLink::Shm, &tuned),
     ] {
-        let (r0, r1) = pair_run(m0, m1);
+        let (r0, r1) = pair_run(m0, m1, k);
         assert_eq!(r0.unwrap(), [vec![0, 1], vec![2, 3]], "{m0:?} + {m1:?}");
         assert_eq!(r1.unwrap(), [vec![0, 1], vec![2, 3]], "{m0:?} + {m1:?}");
     }
-    let (e0, e1) = pair_run(HostLink::Shm, HostLink::Tcp);
+    let (e0, e1) = pair_run(HostLink::Shm, HostLink::Tcp, &knobs);
     assert!(e0.is_err() && e1.is_err());
     let (c, _) = tcp_pair().unwrap();
     let s0 = Box::new(Sockets::over(0, vec![None, Some(c)]).unwrap()) as Box<dyn Transport>;
-    assert!(upgrade_shm(s0, &diff, HostLink::Shm).is_err());
+    assert!(upgrade_shm(s0, &diff, HostLink::Shm, &knobs).is_err());
 }

@@ -24,7 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tessera_engine::arx;
 use tessera_engine::comm::{
-    ArxLink, Error, Fabric, RoundLimit, Shm, ShmBus, Sockets, Transport, Verbs, VerbsLink,
+    ArxLink, Error, Fabric, RoundLimit, Shm, ShmBus, ShmConfig, Sockets, Transport, Verbs,
+    VerbsLink,
 };
 use tessera_engine::kv::file_at::{FileExt, file_id};
 use tessera_engine::p2p;
@@ -115,6 +116,7 @@ pub fn upgrade_shm(
     mut met: Box<dyn Transport>,
     caps: &[PeerCap],
     mode: HostLink,
+    knobs: &Knobs,
 ) -> Result<Box<dyn Transport>, Error> {
     if !PeerCap::same_host(caps) {
         if mode == HostLink::Shm {
@@ -135,13 +137,20 @@ pub fn upgrade_shm(
     if any_tcp {
         return Ok(met);
     }
+    let cfg = ShmConfig {
+        fast_spins: knobs.shm_fast_spins(),
+        yield_after: Duration::from_micros(knobs.shm_yield_us()),
+        ..ShmConfig::default()
+    };
     // Disable round timeout. Socket guard detects dead peers.
-    match ShmBus::<Box<dyn Transport>>::connect(&mut *met, 0, RoundLimit::from_secs(0)) {
+    match ShmBus::<Box<dyn Transport>>::connect_with(&mut *met, cfg, RoundLimit::from_secs(0)) {
         Ok(bus) => {
             if bus.rank() == 0 {
                 eprintln!(
-                    "rank 0: host collectives upgraded to shared memory ({} KiB slots)",
-                    bus.slot_bytes() / 1024
+                    "rank 0: host collectives upgraded to shared memory ({} KiB slots, spins {}, yield {} us)",
+                    bus.slot_bytes() / 1024,
+                    cfg.fast_spins,
+                    cfg.yield_after.as_micros(),
                 );
             }
             Ok(Box::new(bus.with_guard(met)))
