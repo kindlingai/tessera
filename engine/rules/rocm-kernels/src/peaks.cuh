@@ -19,7 +19,9 @@ TESSERA_FN void argmax_update(float v, u32 i, float& best, u32& arg) {
 
 // Value of `v` in lane `lane ^ mask`.
 TESSERA_FN int argmax_xor(int v, u32 mask) {
-#if defined(__GFX12__)
+#if defined(TESSERA_CUDA)
+    return __shfl_xor_sync(0xffffffffu, v, static_cast<int>(mask));
+#elif defined(__GFX12__)
     return static_cast<int>(prim::wave_xor_u32(static_cast<u32>(v), mask));
 #else
     u32 lane = (threadIdx.x & 31u) ^ mask;
@@ -30,8 +32,9 @@ TESSERA_FN int argmax_xor(int v, u32 mask) {
 TESSERA_FN void argmax_wave_best(float& val, u32& idx, u32 start_mask) {
     #pragma unroll
     for (u32 mask = start_mask; mask > 0u; mask >>= 1u) {
-        float ov = __builtin_bit_cast(float, argmax_xor(__builtin_bit_cast(int, val), mask));
-        u32 oi = u32(argmax_xor(int(idx), mask));
+        float ov = __uint_as_float(
+            static_cast<u32>(argmax_xor(static_cast<int>(__float_as_uint(val)), mask)));
+        u32 oi = static_cast<u32>(argmax_xor(static_cast<int>(idx), mask));
         argmax_update(ov, oi, val, idx);
     }
 }

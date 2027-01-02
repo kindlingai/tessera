@@ -1,4 +1,4 @@
-// Wave32 HIP argmax and fused norm-RoPE kernels.
+// Wave32 CUDA and HIP argmax, plus HIP fused norm-RoPE kernels.
 
 #include <tessera/1/core>
 #include "peaks.cuh"
@@ -270,7 +270,7 @@ extern "C" __global__ NR_BOUNDS void rocm_norm_rope_k(
 
 #else
 
-#if defined(TESSERA_HIP)
+#if defined(TESSERA_CUDA) || defined(TESSERA_HIP)
 
 namespace {
 

@@ -1,5 +1,6 @@
 //! CUDA kernel files and their rules.
 
+mod argmax;
 mod attn_res;
 mod gate_down;
 mod gate_mm;
@@ -17,3 +18,4 @@ use tessera_cuda_smlp as _;
 use tessera_device::module_text as kernel_text;
 
 tessera_lower::kernel_header!("cuda-kernels", "hc_mix/up_mix_q8.cuh");
+tessera_lower::kernel_header!("cuda-kernels", "peaks.cuh");

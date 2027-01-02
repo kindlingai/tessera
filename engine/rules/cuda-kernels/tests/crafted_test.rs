@@ -810,3 +810,49 @@ fn rocm_top_k_parity() {
         }
     }
 }
+#[test]
+fn cuda_argmax_parity() {
+    let base = Device::guess(&Settings::default()).on(cuda_gb10("sm_121"));
+    let plan_for = |r: usize, w: usize, bf16: bool, d: &Device| {
+        let f = if bf16 { BF16_FORM } else { F32_FORM };
+        let dev = d.clone().pinned(Pins::all(f).activations(f).outputs(f));
+        let g = wide_top_k(&WideTopK {
+            max_rows: r as u64,
+            max_width: w as u64,
+            top_k: 1,
+        });
+        (g.clone(), low_top(&g, r as u64, w as u64, &dev))
+    };
+    let steps = |r, w, bf16| names(&plan_for(r, w, bf16, &base).1);
+    assert_eq!(
+        steps(1, 248_320, false),
+        ["cuda_argmax_part", "cuda_argmax_fin"]
+    );
+    assert_eq!(
+        steps(8, 248_320, true),
+        ["cuda_argmax_part", "cuda_argmax_fin"]
+    );
+    assert_eq!(steps(32, 248_320, true), ["cuda_argmax_row"]);
+    assert_eq!(steps(64, 248_320, false), ["cuda_argmax_row"]);
+    assert_eq!(steps(4, 513, false), ["cuda_argmax_row"]);
+    let Some(s) = live_runs(Backend::Cuda) else {
+        return;
+    };
+    let live = Device::guess(&s);
+    for bf16 in [false, true] {
+        for (rows, width) in [(1, 248_320), (8, 16_387), (32, 248_320), (64, 1_027)] {
+            let mut data: Vec<f32> = (0..rows * width)
+                .map(|i| (((i as u32).wrapping_mul(2_654_435_761)) as i32 as f32) * 1e-8)
+                .collect();
+            (data[0], data[3], data[width - 2]) = (f32::NAN, 42.0, 42.0);
+            let (wide, input) = x_pair_of(vec![rows, width], data, bf16);
+            let (g, plan) = plan_for(rows, width, bf16, &live);
+            let want = run(&g, &[], 0, &[wide]).unwrap()[0]
+                .view()
+                .to_u32()
+                .unwrap();
+            let got = exec(plan, &[], &[input], &s)[0].view().to_u32().unwrap();
+            assert_eq!(got, want, "cuda_argmax mismatch bf16={bf16} {rows}x{width}");
+        }
+    }
+}
