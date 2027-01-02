@@ -4,6 +4,13 @@ mod delta_hh;
 mod delta_hh_co;
 mod delta_hh_wy;
 
+tessera_lower::kernel_header!("cuda-delta-hh", "delta_hh_co_common.cuh");
+
+pub(crate) const CO_LOCAL: &[(&str, &str)] = &[(
+    "delta_hh_co_common.cuh",
+    include_str!("delta_hh_co_common.cuh"),
+)];
+
 use tessera_device::module_text as kernel_text;
 use tessera_lower::form::Load as Stored;
 use tessera_lower::{T, Tree};

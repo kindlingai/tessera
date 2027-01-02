@@ -1,6 +1,7 @@
 // Native CUDA/ROCm multi-Householder Gated DeltaProduct kernels.
 
 #include <tessera/1/core>
+#include "delta_hh_co_common.cuh"
 
 using namespace tessera;
 
@@ -117,27 +118,6 @@ template <u32 I_PER, typename V> TESSERA_FN void cdh_zero(V st[I_PER]) {
 #pragma unroll
     for (u32 u = 0u; u < I_PER; u++) st[u] = V{};
 }
-#if defined(TESSERA_CUDA)
-TESSERA_FN u32 cdh_pack_f16x2(float a, float b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    u32 r;
-    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
-    return r;
-#else
-    u16 lo, hi;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(a));
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(b));
-    return u32(lo) | (u32(hi) << 16u);
-#endif
-}
-TESSERA_FN float2 cdh_unpack_f16x2(u32 w) {
-    float a, b;
-    u16 lo = u16(w & 0xFFFFu), hi = u16(w >> 16u);
-    asm("cvt.f32.f16 %0, %1;" : "=f"(a) : "h"(lo));
-    asm("cvt.f32.f16 %0, %1;" : "=f"(b) : "h"(hi));
-    return make_float2(a, b);
-}
-#endif
 template <u32 I_PER, u32 N>
 TESSERA_FN void cdh_load(CdhVec<N> st[I_PER], const float* state, u64 st_off, u32 width) {
 #if defined(TESSERA_CUDA) && CDH_STATE_FMT == 1
@@ -149,12 +129,12 @@ TESSERA_FN void cdh_load(CdhVec<N> st[I_PER], const float* state, u64 st_off, u3
         const u16* h = reinterpret_cast<const u16*>(state) + st_off + u64(u) * u64(width);
         if constexpr (N == 4u) {
             uint2 pair = *reinterpret_cast<const uint2*>(h);
-            float2 a = cdh_unpack_f16x2(pair.x), b = cdh_unpack_f16x2(pair.y);
+            float2 a = co_unpack_f16x2(pair.x), b = co_unpack_f16x2(pair.y);
             st[u].v[0] = a.x; st[u].v[1] = a.y; st[u].v[2] = b.x; st[u].v[3] = b.y;
         } else {
 #pragma unroll
             for (u32 i = 0u; i < N; i += 2u) {
-                float2 a = cdh_unpack_f16x2(*reinterpret_cast<const u32*>(h + i));
+                float2 a = co_unpack_f16x2(*reinterpret_cast<const u32*>(h + i));
                 st[u].v[i] = a.x; st[u].v[i + 1u] = a.y;
             }
         }
@@ -175,12 +155,12 @@ TESSERA_FN void cdh_store(const CdhVec<N> st[I_PER], float* keep, u64 st_off, u3
         u16* h = reinterpret_cast<u16*>(keep) + st_off + u64(u) * u64(width);
         if constexpr (N == 4u) {
             *reinterpret_cast<uint2*>(h) = make_uint2(
-                cdh_pack_f16x2(st[u].v[0], st[u].v[1]),
-                cdh_pack_f16x2(st[u].v[2], st[u].v[3]));
+                co_pack_f16x2(st[u].v[0], st[u].v[1]),
+                co_pack_f16x2(st[u].v[2], st[u].v[3]));
         } else {
 #pragma unroll
             for (u32 i = 0u; i < N; i += 2u) {
-                *reinterpret_cast<u32*>(h + i) = cdh_pack_f16x2(st[u].v[i], st[u].v[i + 1u]);
+                *reinterpret_cast<u32*>(h + i) = co_pack_f16x2(st[u].v[i], st[u].v[i + 1u]);
             }
         }
     }
@@ -418,163 +398,7 @@ TESSERA_FN void cdh_run(
 
 
 #if defined(TESSERA_CUDA) && CDH_C128_CO && CDH_THREADS == 128
-struct alignas(16) CdhCoSmem {
-    float4 red_a[2][4][8], red_o[4][8];
-    float k[4][128], q[128];
-};
-static_assert(sizeof(CdhCoSmem) == 4096u, "CdhCoSmem size");
-
-TESSERA_FN void cdh_co_mul4(float4& s, float f) { s.x *= f; s.y *= f; s.z *= f; s.w *= f; }
-TESSERA_FN void cdh_co_fma4(float4& a, float4 b, float c) {
-    a.x = fmaf(b.x, c, a.x); a.y = fmaf(b.y, c, a.y); a.z = fmaf(b.z, c, a.z); a.w = fmaf(b.w, c, a.w);
-}
-TESSERA_FN float cdh_co_wred1(float x) {
-    x += __shfl_xor_sync(0xFFFFFFFFu, x, 8);
-    return x + __shfl_xor_sync(0xFFFFFFFFu, x, 16);
-}
-TESSERA_FN void cdh_co_wred4(float4& v) {
-    v.x = cdh_co_wred1(v.x); v.y = cdh_co_wred1(v.y); v.z = cdh_co_wred1(v.z); v.w = cdh_co_wred1(v.w);
-}
-TESSERA_FN float4 cdh_co_sum4(const float4 r[4][8], u32 j) {
-    float4 s = r[0][j];
-#pragma unroll
-    for (u32 w = 1u; w < 4u; w++) {
-        float4 t = r[w][j];
-        s.x += t.x; s.y += t.y; s.z += t.z; s.w += t.w;
-    }
-    return s;
-}
-TESSERA_FN float4 cdh_co_ld4(const float* p, u64 idx, bool bf) {
-    if (!bf) return *reinterpret_cast<const float4*>(p + idx);
-    uint2 bits = *reinterpret_cast<const uint2*>(reinterpret_cast<const u16*>(p) + idx);
-    return make_float4(__uint_as_float(bits.x << 16u), __uint_as_float(bits.x & 0xFFFF0000u),
-                       __uint_as_float(bits.y << 16u), __uint_as_float(bits.y & 0xFFFF0000u));
-}
-TESSERA_FN void cdh_co_st4(float* p, u64 idx, float4 v, bool bf) {
-    if (bf) {
-        *reinterpret_cast<uint2*>(reinterpret_cast<u16*>(p) + idx) =
-            make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
-    } else {
-        *reinterpret_cast<float4*>(p + idx) = v;
-    }
-}
-struct CdhCoStream {
-    u64 policy = 0ull;
-    TESSERA_FN CdhCoStream() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-#endif
-    }
-    TESSERA_FN float4 fetch(const float* base, u64 off) const {
-#if CDH_STATE_FMT == 0
-        const float* src = base + off;
-        float4 dst;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=f"(dst.x), "=f"(dst.y), "=f"(dst.z), "=f"(dst.w) : "l"(src), "l"(policy));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("ld.global.L1::no_allocate.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
-            : "=f"(dst.x), "=f"(dst.y), "=f"(dst.z), "=f"(dst.w) : "l"(src), "l"(policy));
-#else
-        dst = *reinterpret_cast<const float4*>(src);
-#endif
-        return dst;
-#else
-        const u16* src = reinterpret_cast<const u16*>(base) + off;
-        uint2 bits;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-            : "=r"(bits.x), "=r"(bits.y) : "l"(src), "l"(policy));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("ld.global.L1::no_allocate.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
-            : "=r"(bits.x), "=r"(bits.y) : "l"(src), "l"(policy));
-#else
-        bits = *reinterpret_cast<const uint2*>(src);
-#endif
-#if CDH_STATE_FMT == 1
-        return make_float4(__uint_as_float(bits.x << 16u), __uint_as_float(bits.x & 0xFFFF0000u),
-                           __uint_as_float(bits.y << 16u), __uint_as_float(bits.y & 0xFFFF0000u));
-#else
-        float2 a = cdh_unpack_f16x2(bits.x), b = cdh_unpack_f16x2(bits.y);
-        return make_float4(a.x, a.y, b.x, b.y);
-#endif
-#endif
-    }
-    TESSERA_FN void commit(float* base, u64 off, float4 val) const {
-#if CDH_STATE_FMT == 0
-        float* dst = base + off;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("st.global.L1::no_allocate.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
-            :: "l"(dst), "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(policy));
-#else
-        *reinterpret_cast<float4*>(dst) = val;
-#endif
-#else
-        u16* dst = reinterpret_cast<u16*>(base) + off;
-#if CDH_STATE_FMT == 1
-        u32 w0 = prim::to_bf16x2(val.x, val.y), w1 = prim::to_bf16x2(val.z, val.w);
-#else
-        u32 w0 = cdh_pack_f16x2(val.x, val.y), w1 = cdh_pack_f16x2(val.z, val.w);
-#endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-        asm("st.global.L1::no_allocate.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;"
-            :: "l"(dst), "r"(w0), "r"(w1), "l"(policy));
-#else
-        *reinterpret_cast<uint2*>(dst) = make_uint2(w0, w1);
-#endif
-#endif
-    }
-};
-
-template <bool HAS_BF16, bool FADE, bool READ_Q>
-TESSERA_FN void cdh_co_step(
-    CdhCoSmem& sm, float4 st[8], const float* v, const float* rate, u64 step_idx,
-    u32 k_slot, u32 pp, u32 sg, u32 i_sub, u32 j_sub, u32 i_base, u32 j_col,
-    u32 width, float fade, bool bf_v, bool bf_b) {
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-    for (u32 u = 0u; u < 8u; u += 4u) {
-        float4 kv = *reinterpret_cast<const float4*>(&sm.k[k_slot][i_base + u]);
-        if constexpr (FADE) {
-            cdh_co_mul4(st[u], fade); cdh_co_mul4(st[u + 1u], fade);
-            cdh_co_mul4(st[u + 2u], fade); cdh_co_mul4(st[u + 3u], fade);
-        }
-        cdh_co_fma4(acc, st[u], kv.x); cdh_co_fma4(acc, st[u + 1u], kv.y);
-        cdh_co_fma4(acc, st[u + 2u], kv.z); cdh_co_fma4(acc, st[u + 3u], kv.w);
-    }
-    cdh_co_wred4(acc);
-    if (i_sub == 0u) sm.red_a[pp][sg][j_sub] = acc;
-    __syncthreads();
-    float4 a = cdh_co_sum4(sm.red_a[pp], j_sub);
-    float4 vin = cdh_co_ld4(v, step_idx * u64(width) + u64(j_col), HAS_BF16 && bf_v);
-    float beta = cdh_ld1(rate, step_idx, HAS_BF16 && bf_b);
-    float4 c = make_float4((vin.x - a.x) * beta, (vin.y - a.y) * beta,
-                           (vin.z - a.z) * beta, (vin.w - a.w) * beta);
-    u32 ib2 = i_base;
-    asm("" : "+r"(ib2));
-    if constexpr (READ_Q) {
-        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-#pragma unroll
-        for (u32 u = 0u; u < 8u; u += 4u) {
-            float4 kv = *reinterpret_cast<const float4*>(&sm.k[k_slot][ib2 + u]);
-            float4 qv = *reinterpret_cast<const float4*>(&sm.q[i_base + u]);
-            cdh_co_fma4(st[u], c, kv.x); cdh_co_fma4(st[u + 1u], c, kv.y);
-            cdh_co_fma4(st[u + 2u], c, kv.z); cdh_co_fma4(st[u + 3u], c, kv.w);
-            cdh_co_fma4(o, st[u], qv.x); cdh_co_fma4(o, st[u + 1u], qv.y);
-            cdh_co_fma4(o, st[u + 2u], qv.z); cdh_co_fma4(o, st[u + 3u], qv.w);
-        }
-        cdh_co_wred4(o);
-        if (i_sub == 0u) sm.red_o[sg][j_sub] = o;
-        __syncthreads();
-    } else {
-#pragma unroll
-        for (u32 u = 0u; u < 8u; u += 4u) {
-            float4 kv = *reinterpret_cast<const float4*>(&sm.k[k_slot][ib2 + u]);
-            cdh_co_fma4(st[u], c, kv.x); cdh_co_fma4(st[u + 1u], c, kv.y);
-            cdh_co_fma4(st[u + 2u], c, kv.z); cdh_co_fma4(st[u + 3u], c, kv.w);
-        }
-    }
-}
+static_assert(sizeof(CoSmem<4u, 4u, false>) == 4096u, "CdhCoSmem size");
 
 template <bool HAS_BF16>
 TESSERA_FN void cdh_run_co128(
@@ -590,10 +414,8 @@ TESSERA_FN void cdh_run_co128(
     u32 j_sub = lane & 7u, i_sub = lane >> 3u, i_part = (sg << 2u) | i_sub;
     u32 i_base = i_part * 8u, j_col = (col_tile << 5u) + (j_sub << 2u);
     u32 kh = (heads == kv_heads) ? head : (head / (heads / kv_heads));
-    u32 commit = store & 1u, io = HAS_BF16 ? ((store >> 1u) & 63u) : 0u, hh = store >> 8u;
-    bool bf_q = (io & 1u) != 0u, bf_k = (io & 2u) != 0u, bf_v = (io & 4u) != 0u;
-    bool bf_dec = (io & 8u) != 0u, bf_b = (io & 16u) != 0u, bf_out = (io & 32u) != 0u;
-    CdhCoStream stream;
+    u32 io = HAS_BF16 ? ((store >> 1u) & 63u) : 0u, hh = store >> 8u;
+    CdhStateStream<CDH_STATE_FMT, 2> stream;
     DH_PDL_WAIT();
     u32 base = 0u, m = 0u, pos_lane = 0u;
     for (; base < rows; base += 32u) {
@@ -605,77 +427,14 @@ TESSERA_FN void cdh_run_co128(
         }
     }
     if (m == 0u) return;
-    __shared__ CdhCoSmem sm;
-    u32 pos0 = __shfl_sync(0xFFFFFFFFu, pos_lane, u32(__ffs(m) - 1));
-    u64 st_off = (u64(pair) * 128ull + u64(i_base)) * u64(width) + u64(j_col);
-    float4 st[8];
-    if (pos0 == 0u) {
-#pragma unroll
-        for (u32 u = 0u; u < 8u; u++) st[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    } else {
-#pragma unroll
-        for (u32 u = 0u; u < 8u; u++) st[u] = stream.fetch(state, st_off + u64(u) * u64(width));
-    }
-    bool seen = false;
-    u32 prev = 0u;
-    for (;;) {
-        while (m != 0u) {
-            u32 off_r = u32(__ffs(m) - 1);
-            m &= (m - 1u);
-            u32 r = base + off_r, pos = __shfl_sync(0xFFFFFFFFu, pos_lane, off_r);
-            if (seen && pos == 0u && prev != 0u) {
-#pragma unroll
-                for (u32 u = 0u; u < 8u; u++) st[u] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-            if (!seen || pos != prev) {
-                u64 q_base = (u64(r) * u64(kv_heads) + u64(kh)) * 128ull;
-                u64 k_base = (u64(r) * u64(kv_heads) + u64(kh)) * u64(hh);
-                u64 rh = u64(r) * u64(heads) + u64(head), h_base = rh * u64(hh);
-                float fade = expf(cdh_ld1(decay, rh, HAS_BF16 && bf_dec));
-                for (u32 sb = 0u; sb < hh; sb += 4u) {
-                    if (sb > 0u) __syncthreads();
-                    u32 chunk = (hh - sb < 4u) ? (hh - sb) : 4u;
-#pragma unroll
-                    for (u32 s = 0u; s < 4u; s++)
-                        if (s < chunk)
-                            sm.k[s][tid] = cdh_ld1(k, (k_base + u64(sb + s)) * 128ull + u64(tid), HAS_BF16 && bf_k);
-                    if (sb + chunk == hh) sm.q[tid] = cdh_ld1(q, q_base + u64(tid), HAS_BF16 && bf_q);
-                    __syncthreads();
-                    for (u32 cs = 0u; cs < chunk; cs++) {
-                        u64 si = h_base + u64(sb + cs);
-                        if (sb == 0u && cs == 0u)
-                            cdh_co_step<HAS_BF16, true, false>(
-                                sm, st, v, rate, si, cs, cs & 1u, sg, i_sub, j_sub, i_base, j_col,
-                                width, fade, bf_v, bf_b);
-                        else if (sb + cs + 1u == hh)
-                            cdh_co_step<HAS_BF16, false, true>(
-                                sm, st, v, rate, si, cs, cs & 1u, sg, i_sub, j_sub, i_base, j_col,
-                                width, 1.0f, bf_v, bf_b);
-                        else
-                            cdh_co_step<HAS_BF16, false, false>(
-                                sm, st, v, rate, si, cs, cs & 1u, sg, i_sub, j_sub, i_base, j_col,
-                                width, 1.0f, bf_v, bf_b);
-                    }
-                }
-                prev = pos; seen = true;
-            }
-            if (i_part == 0u) {
-                float4 y = cdh_co_sum4(sm.red_o, j_sub);
-                cdh_co_mul4(y, scale);
-                cdh_co_st4(out, (u64(r) * u64(heads) + u64(head)) * u64(width) + u64(j_col), y, HAS_BF16 && bf_out);
-            }
-        }
-        base += 32u;
-        if (base >= rows) break;
-        u32 rl = base + lane;
-        m = __ballot_sync(0xFFFFFFFFu, rl < rows && slots[rl] == seq);
-        if (m != 0u) pos_lane = (rl < rows) ? positions[rl] : 0u;
-    }
-    DH_PDL_GO();
-    if (commit) {
-#pragma unroll
-        for (u32 u = 0u; u < 8u; u++) stream.commit(keep, st_off + u64(u) * u64(width), st[u]);
-    }
+    co_run_slot<4u, 0u, false, true, false, CDH_STATE_FMT, 2>(
+        stream, q, k, v, decay, rate, slots, positions, state, out, keep,
+        scale, heads, kv_heads, width, rows, store,
+        seq, head, kh, hh, m, pos_lane, base,
+        tid, sg, lane, j_sub, i_sub, i_part, i_base, j_col,
+        HAS_BF16 && ((io & 1u) != 0u), HAS_BF16 && ((io & 2u) != 0u),
+        HAS_BF16 && ((io & 4u) != 0u), HAS_BF16 && ((io & 8u) != 0u),
+        HAS_BF16 && ((io & 16u) != 0u), HAS_BF16 && ((io & 32u) != 0u));
 }
 #endif
 

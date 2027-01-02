@@ -190,8 +190,26 @@ TESSERA_FN void hh_pack_hilo3(float a, float b, u32& hi, u32& lo, u32& rem) {
 #endif
 }
 
+TESSERA_FN u32 hh_pack_f16(float a, float b) {
+#if __CUDA_ARCH__ >= 800
+    u32 r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    u16 lo, hi;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(a));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(b));
+    return u32(lo) | (u32(hi) << 16u);
+#endif
+}
+
 TESSERA_FN bool hh_bf16x2_bad(u32 w, u32 lim) {
     return ((w & 0x7FFFu) > lim) || (((w >> 16u) & 0x7FFFu) > lim);
+}
+
+TESSERA_FN bool hh_bf16x8_bad(uint4 v, u32 lim) {
+    return hh_bf16x2_bad(v.x, lim) || hh_bf16x2_bad(v.y, lim) ||
+           hh_bf16x2_bad(v.z, lim) || hh_bf16x2_bad(v.w, lim);
 }
 
 TESSERA_FN bool hh_rhs_bad(float proj, float bv, float rhs, u32& proj_exp, u32 slot) {
@@ -473,38 +491,47 @@ TESSERA_FN void prep_issue_qk_async(
     if (k_u4 || q_u4) hh_cp_async_commit();
 }
 
+template <u32 THREADS = 256u, bool PACK_F16 = false>
 TESSERA_FN bool hh_load_qk_sync(
     u32 (&buf_k)[HH_CHUNK][HH_STRIDE_K], u32 (&buf_q)[HH_MAX_TOKS_CAP][HH_STRIDE_K],
     const u32* row_idx, const u32 (&tok_step)[HH_CHUNK],
     const float* q, const float* k, u32 kv_heads, u32 kh,
     u32 cnt, u32 hh, u32 L, bool bf_q, bool bf_k, bool do_k, bool do_q, u32 tid) {
-    if (tid >= 256u) return false;
+    if (tid >= THREADS) return false;
     bool bad = false;
     if (do_k) {
+        constexpr u32 K_ITERS = (HH_CHUNK * HH_STRIDE_K) / THREADS;
 #pragma unroll 1
-        for (u32 it = 0u; it < 16u; it++) {
-            u32 lin = tid + (it << 8u), u = lin >> 6u, cu = lin & 63u;
+        for (u32 it = 0u; it < K_ITERS; it++) {
+            u32 lin = tid + it * THREADS, u = lin >> 6u, cu = lin & 63u;
             float2 kv = make_float2(0.0f, 0.0f);
             if (u < L) {
                 u32 ts = tok_step[u], tk = ts >> 8u, m = ts & 255u;
                 u64 off = ((u64(row_idx[tk]) * u64(kv_heads) + u64(kh)) * u64(hh) + u64(m)) * 128ull + u64(cu << 1u);
                 kv = hh_ld2(k, off, bf_k);
-                if (!(fabsf(kv.x) <= 64.0f && fabsf(kv.y) <= 64.0f)) bad = true;
+                bad |= !(fabsf(kv.x) <= 64.0f && fabsf(kv.y) <= 64.0f);
             }
-            buf_k[u][hh_sw64(u, cu)] = hh_pack_bf16(kv.x, kv.y);
+            u32 packed;
+            if constexpr (PACK_F16) packed = hh_pack_f16(kv.x, kv.y);
+            else packed = hh_pack_bf16(kv.x, kv.y);
+            buf_k[u][hh_sw64(u, cu)] = packed;
         }
     }
     if (do_q) {
+        constexpr u32 Q_ITERS = (HH_MAX_TOKS_CAP * HH_STRIDE_K) / THREADS;
 #pragma unroll 1
-        for (u32 it = 0u; it < 6u; it++) {
-            u32 lin = tid + (it << 8u), r = lin >> 6u, cu = lin & 63u;
+        for (u32 it = 0u; it < Q_ITERS; it++) {
+            u32 lin = tid + it * THREADS, r = lin >> 6u, cu = lin & 63u;
             float2 qv = make_float2(0.0f, 0.0f);
             if (r < cnt) {
                 u64 off = (u64(row_idx[r]) * u64(kv_heads) + u64(kh)) * 128ull + u64(cu << 1u);
                 qv = hh_ld2(q, off, bf_q);
                 bad |= !(fabsf(qv.x) <= 64.0f && fabsf(qv.y) <= 64.0f);
             }
-            buf_q[r][hh_sw64(r, cu)] = hh_pack_bf16(qv.x, qv.y);
+            u32 packed;
+            if constexpr (PACK_F16) packed = hh_pack_f16(qv.x, qv.y);
+            else packed = hh_pack_bf16(qv.x, qv.y);
+            buf_q[r][hh_sw64(r, cu)] = packed;
         }
     }
     return bad;
@@ -522,24 +549,13 @@ TESSERA_FN bool hh_check_qk_async(
 #pragma unroll 1
         for (u32 it = 0u; it < 4u; it++) {
             u32 u = u0 + (it << 4u);
-            if (u < L) {
-                uint4 kv = *reinterpret_cast<const uint4*>(&buf_k[u][sw]);
-                if (hh_bf16x2_bad(kv.x, KLIM) || hh_bf16x2_bad(kv.y, KLIM) ||
-                    hh_bf16x2_bad(kv.z, KLIM) || hh_bf16x2_bad(kv.w, KLIM)) bad = true;
-            }
+            if (u < L) bad |= hh_bf16x8_bad(*reinterpret_cast<const uint4*>(&buf_k[u][sw]), KLIM);
         }
     }
     if (q_u4) {
-        if (u0 < cnt) {
-            uint4 qv = *reinterpret_cast<const uint4*>(&buf_q[u0][sw]);
-            bad |= hh_bf16x2_bad(qv.x, KLIM) || hh_bf16x2_bad(qv.y, KLIM) ||
-                   hh_bf16x2_bad(qv.z, KLIM) || hh_bf16x2_bad(qv.w, KLIM);
-        }
-        if (u0 < 8u && (u0 + 16u) < cnt) {
-            uint4 qv = *reinterpret_cast<const uint4*>(&buf_q[u0 + 16u][sw]);
-            bad |= hh_bf16x2_bad(qv.x, KLIM) || hh_bf16x2_bad(qv.y, KLIM) ||
-                   hh_bf16x2_bad(qv.z, KLIM) || hh_bf16x2_bad(qv.w, KLIM);
-        }
+        if (u0 < cnt) bad |= hh_bf16x8_bad(*reinterpret_cast<const uint4*>(&buf_q[u0][sw]), KLIM);
+        if (u0 < 8u && (u0 + 16u) < cnt)
+            bad |= hh_bf16x8_bad(*reinterpret_cast<const uint4*>(&buf_q[u0 + 16u][sw]), KLIM);
     }
     return bad;
 }

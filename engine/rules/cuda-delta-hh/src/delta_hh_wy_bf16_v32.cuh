@@ -68,25 +68,11 @@ TESSERA_FN u32 hh_bf16x2_to_f16x2(u32 w) {
     return hh_pack_f16(__uint_as_float(w << 16u), __uint_as_float(w & 0xFFFF0000u));
 }
 
-TESSERA_FN void hh_mma_f16(float d[4], const u32 a[4], const u32 b[2]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-
 TESSERA_FN void hh_st1p_v32(
     u32 (&dst)[HH_CHUNK][HH_STRIDE_V32], u32 r0, u32 cu,
     float a0, float a1, float b0, float b1) {
     dst[r0][hh_sw16(r0, cu)] = hh_pack_f16(a0, a1);
     dst[r0 + 8u][hh_sw16(r0 + 8u, cu)] = hh_pack_f16(b0, b1);
-}
-
-TESSERA_FN void hh_st1p_blk(
-    u32 (&dst)[16][HH_STRIDE_V16], u32 lr0, u32 cu,
-    float a0, float a1, float b0, float b1) {
-    dst[lr0][hh_sw8(lr0, cu)] = hh_pack_f16(a0, a1);
-    dst[lr0 + 8u][hh_sw8(lr0 + 8u, cu)] = hh_pack_f16(b0, b1);
 }
 
 TESSERA_FN bool hh_pack_s_v32_1p(
@@ -145,51 +131,6 @@ TESSERA_FN void hh_mma_blk_1p_2n(
     hh_mma_f16(acc1, fa, fb1);
 }
 
-template <bool DO_Q>
-TESSERA_FN void hh_kq_step_1p(
-    float pk[4], float pq[4], u32 ak_row, u32 aq_row, u32 bs,
-    u32 a_sw, u32 b_sw, u32 a_c0, u32 b_c0, u32 step) {
-    u32 fb[2], ka[4];
-    u32 a_off = (((step << 1u) | a_c0) ^ a_sw) << 4u;
-    u32 b_off = (((step << 1u) | b_c0) ^ b_sw) << 4u;
-    hh_ldm4(ka, ak_row + a_off);
-    hh_ldm2(fb, bs + b_off);
-    if constexpr (DO_Q) {
-        u32 qa[4];
-        hh_ldm4(qa, aq_row + a_off);
-        hh_mma_f16(pk, ka, fb);
-        hh_mma_f16(pq, qa, fb);
-    } else {
-        hh_mma_f16(pk, ka, fb);
-    }
-}
-
-TESSERA_FN void hh_gemm_kq_s_1p(
-    float pk[4], float pq[4], u32 a_k, u32 a_q, u32 a_s,
-    u32 mb_k, u32 mb_q, u32 nb, u32 warp, u32 lane) {
-    u32 ar_k = mb_k + (lane & 15u), br = nb + (lane & 7u);
-    u32 ak_row = a_k + (ar_k << 8u);
-    u32 ar_q = (mb_q == 16u) ? (16u + (lane & 7u)) : (lane & 15u);
-    u32 aq_row = a_q + (ar_q << 8u);
-    u32 bs = a_s + (br << 8u);
-    u32 a_sw = lane & 7u, b_sw = br & 7u, a_c0 = lane >> 4u, b_c0 = (lane >> 3u) & 1u;
-    if (warp < 8u) {
-#pragma unroll
-        for (u32 step = 0u; step < 4u; step++)
-            hh_kq_step_1p<true>(pk, pq, ak_row, aq_row, bs, a_sw, b_sw, a_c0, b_c0, step);
-#pragma unroll
-        for (u32 step = 4u; step < 8u; step++)
-            hh_kq_step_1p<false>(pk, pq, ak_row, aq_row, bs, a_sw, b_sw, a_c0, b_c0, step);
-    } else {
-#pragma unroll
-        for (u32 step = 0u; step < 4u; step++)
-            hh_kq_step_1p<false>(pk, pq, ak_row, aq_row, bs, a_sw, b_sw, a_c0, b_c0, step);
-#pragma unroll
-        for (u32 step = 4u; step < 8u; step++)
-            hh_kq_step_1p<true>(pk, pq, ak_row, aq_row, bs, a_sw, b_sw, a_c0, b_c0, step);
-    }
-}
-
 template <bool CLAMP_Q>
 TESSERA_FN void hh_gemm_ab_k128_f16(
     float c0[2][4], u32 a0, u32 b_base, u32 mb0, u32 nb) {
@@ -207,63 +148,6 @@ TESSERA_FN void hh_gemm_ab_k128_f16(
         hh_ldm4(ka, r0 + a_off);
         hh_mma_f16(c0[0], ka, kb);
         hh_mma_f16(c0[1], ka, kb + 2u);
-    }
-}
-
-TESSERA_FN void hh_write_a_blk_1p(
-    float (&l_diag)[4][16][16], u32 (&t_blk)[10][16][HH_STRIDE_V16],
-    const float (&dmat)[HH_MAX_TOKS_CAP][32], const u32 (&tok_step)[HH_CHUNK],
-    const float (&beta)[HH_CHUNK], u32 mb, u32 nb, u32 L, u32 g, u32 t,
-    const float kk[2][4], bool& bad) {
-    u32 r0 = mb + g, r1 = r0 + 8u, bm = mb >> 4u, bn = nb >> 4u;
-    u32 tr0 = tok_step[r0] >> 8u, tr1 = tok_step[r1] >> 8u;
-    float br0 = beta[r0], br1 = beta[r1];
-    bool is_diag = (bm == bn);
-    u32 b_out = hh_blk_idx(bm, bn);
-#pragma unroll
-    for (u32 ni = 0u; ni < 2u; ni++) {
-        u32 lc0 = (ni << 3u) + (t << 1u), lc1 = lc0 + 1u;
-        u32 c0 = nb + lc0, c1 = nb + lc1;
-        u32 tc0 = tok_step[c0] >> 8u, tc1 = tok_step[c1] >> 8u;
-        float k00 = kk[ni][0], k01 = kk[ni][1], k10 = kk[ni][2], k11 = kk[ni][3];
-        if (r0 < L && ((c0 == r0 && !(br0 * k00 >= -1.0f && br0 * k00 <= 2.5f)) ||
-                       (c1 == r0 && !(br0 * k01 >= -1.0f && br0 * k01 <= 2.5f)))) bad = true;
-        if (r1 < L && ((c0 == r1 && !(br1 * k10 >= -1.0f && br1 * k10 <= 2.5f)) ||
-                       (c1 == r1 && !(br1 * k11 >= -1.0f && br1 * k11 <= 2.5f)))) bad = true;
-        float l00 = (r0 < L && c0 < r0) ? (br0 * dmat[tr0][tc0] * k00) : 0.0f;
-        float l01 = (r0 < L && c1 < r0) ? (br0 * dmat[tr0][tc1] * k01) : 0.0f;
-        float l10 = (r1 < L && c0 < r1) ? (br1 * dmat[tr1][tc0] * k10) : 0.0f;
-        float l11 = (r1 < L && c1 < r1) ? (br1 * dmat[tr1][tc1] * k11) : 0.0f;
-        if (!(fabsf(l00) <= 4.0f && fabsf(l01) <= 4.0f &&
-              fabsf(l10) <= 4.0f && fabsf(l11) <= 4.0f)) bad = true;
-        if (is_diag) {
-            u32 lr0 = g, lr1 = g + 8u;
-            l_diag[bm][lr0][lc0 ^ lr0] = l00; l_diag[bm][lr0][lc1 ^ lr0] = l01;
-            l_diag[bm][lr1][lc0 ^ lr1] = l10; l_diag[bm][lr1][lc1 ^ lr1] = l11;
-        } else {
-            hh_st1p_blk(t_blk[b_out], g, lc0 >> 1u, l00, l01, l10, l11);
-        }
-    }
-}
-
-TESSERA_FN void hh_write_cq_1p(
-    u32 (&cq_f16)[HH_MAX_TOKS_CAP][HH_STRIDE_U64],
-    const float (&dmat)[HH_MAX_TOKS_CAP][32], const u32 (&tok_step)[HH_CHUNK],
-    u32 qm, u32 nb, u32 cnt, u32 L, u32 g, u32 t, const float qk[2][4], bool& bad) {
-    u32 r0 = qm + g, r1 = r0 + 8u;
-#pragma unroll
-    for (u32 ni = 0u; ni < 2u; ni++) {
-        u32 c0 = nb + (ni << 3u) + (t << 1u), c1 = c0 + 1u;
-        u32 tc0 = tok_step[c0] >> 8u, tc1 = tok_step[c1] >> 8u;
-        float p00 = (r0 < cnt && c0 < L && tc0 <= r0) ? (dmat[r0][tc0] * qk[ni][0]) : 0.0f;
-        float p01 = (r0 < cnt && c1 < L && tc1 <= r0) ? (dmat[r0][tc1] * qk[ni][1]) : 0.0f;
-        float p10 = (r1 < cnt && c0 < L && tc0 <= r1) ? (dmat[r1][tc0] * qk[ni][2]) : 0.0f;
-        float p11 = (r1 < cnt && c1 < L && tc1 <= r1) ? (dmat[r1][tc1] * qk[ni][3]) : 0.0f;
-        if (!(fabsf(p00) <= 16.0f && fabsf(p01) <= 16.0f &&
-              fabsf(p10) <= 16.0f && fabsf(p11) <= 16.0f)) bad = true;
-        u32 cu = c0 >> 1u;
-        if (r0 < HH_MAX_TOKS_CAP) cq_f16[r0][hh_sw64(r0, cu)] = hh_pack_f16(p00, p01);
-        if (r1 < HH_MAX_TOKS_CAP) cq_f16[r1][hh_sw64(r1, cu)] = hh_pack_f16(p10, p11);
     }
 }
 
@@ -308,40 +192,6 @@ TESSERA_FN void hh_state_upd_1p(
     }
 }
 
-TESSERA_FN bool f16_load_qk_sync(
-    u32 (&buf_k)[HH_CHUNK][HH_STRIDE_K], u32 (&buf_q)[HH_MAX_TOKS_CAP][HH_STRIDE_K],
-    const u32* row_idx, const u32 (&tok_step)[HH_CHUNK],
-    const float* q, const float* k, u32 kv_heads, u32 kh,
-    u32 cnt, u32 hh, u32 L, bool bf_q, bool bf_k, bool do_k, bool do_q, u32 tid) {
-    bool bad = false;
-    if (do_k) {
-        for (u32 idx = tid; idx < HH_CHUNK * HH_STRIDE_K; idx += HH_V32_THREADS) {
-            u32 u = idx >> 6u, cu = idx & 63u;
-            float2 kv = make_float2(0.0f, 0.0f);
-            if (u < L) {
-                u32 ts = tok_step[u], tk = ts >> 8u, m = ts & 255u;
-                u64 off = ((u64(row_idx[tk]) * u64(kv_heads) + u64(kh)) * u64(hh) + u64(m)) * 128ull + u64(cu << 1u);
-                kv = hh_ld2(k, off, bf_k);
-                bad |= !(fabsf(kv.x) <= 64.0f && fabsf(kv.y) <= 64.0f);
-            }
-            buf_k[u][hh_sw64(u, cu)] = hh_pack_f16(kv.x, kv.y);
-        }
-    }
-    if (do_q) {
-        for (u32 idx = tid; idx < HH_MAX_TOKS_CAP * HH_STRIDE_K; idx += HH_V32_THREADS) {
-            u32 r = idx >> 6u, cu = idx & 63u;
-            float2 qv = make_float2(0.0f, 0.0f);
-            if (r < cnt) {
-                u64 off = (u64(row_idx[r]) * u64(kv_heads) + u64(kh)) * 128ull + u64(cu << 1u);
-                qv = hh_ld2(q, off, bf_q);
-                bad |= !(fabsf(qv.x) <= 64.0f && fabsf(qv.y) <= 64.0f);
-            }
-            buf_q[r][hh_sw64(r, cu)] = hh_pack_f16(qv.x, qv.y);
-        }
-    }
-    return bad;
-}
-
 TESSERA_FN bool f16_check_and_cvt_qk(
     u32 (&buf_k)[HH_CHUNK][HH_STRIDE_K], u32 (&buf_q)[HH_MAX_TOKS_CAP][HH_STRIDE_K],
     u32 cnt, u32 L, bool k_u4, bool q_u4, u32 tid) {
@@ -351,16 +201,14 @@ TESSERA_FN bool f16_check_and_cvt_qk(
     if (k_u4) {
         if (ku0 < L) {
             uint4 kv = *reinterpret_cast<const uint4*>(&buf_k[ku0][k_sw]);
-            if (hh_bf16x2_bad(kv.x, KLIM) || hh_bf16x2_bad(kv.y, KLIM) ||
-                hh_bf16x2_bad(kv.z, KLIM) || hh_bf16x2_bad(kv.w, KLIM)) bad = true;
+            bad |= hh_bf16x8_bad(kv, KLIM);
             *reinterpret_cast<uint4*>(&buf_k[ku0][k_sw]) = make_uint4(
                 hh_bf16x2_to_f16x2(kv.x), hh_bf16x2_to_f16x2(kv.y),
                 hh_bf16x2_to_f16x2(kv.z), hh_bf16x2_to_f16x2(kv.w));
         }
         if (ku0 + 32u < L) {
             uint4 kv = *reinterpret_cast<const uint4*>(&buf_k[ku0 + 32u][k_sw]);
-            if (hh_bf16x2_bad(kv.x, KLIM) || hh_bf16x2_bad(kv.y, KLIM) ||
-                hh_bf16x2_bad(kv.z, KLIM) || hh_bf16x2_bad(kv.w, KLIM)) bad = true;
+            bad |= hh_bf16x8_bad(kv, KLIM);
             *reinterpret_cast<uint4*>(&buf_k[ku0 + 32u][k_sw]) = make_uint4(
                 hh_bf16x2_to_f16x2(kv.x), hh_bf16x2_to_f16x2(kv.y),
                 hh_bf16x2_to_f16x2(kv.z), hh_bf16x2_to_f16x2(kv.w));
@@ -371,8 +219,7 @@ TESSERA_FN bool f16_check_and_cvt_qk(
         u32 qu = qt >> 4u, qc4 = qt & 15u, q_sw = (qc4 ^ (qu & 7u)) << 2u;
         if (qu < cnt) {
             uint4 qv = *reinterpret_cast<const uint4*>(&buf_q[qu][q_sw]);
-            if (hh_bf16x2_bad(qv.x, KLIM) || hh_bf16x2_bad(qv.y, KLIM) ||
-                hh_bf16x2_bad(qv.z, KLIM) || hh_bf16x2_bad(qv.w, KLIM)) bad = true;
+            bad |= hh_bf16x8_bad(qv, KLIM);
             *reinterpret_cast<uint4*>(&buf_q[qu][q_sw]) = make_uint4(
                 hh_bf16x2_to_f16x2(qv.x), hh_bf16x2_to_f16x2(qv.y),
                 hh_bf16x2_to_f16x2(qv.z), hh_bf16x2_to_f16x2(qv.w));
@@ -552,7 +399,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, HH_V32_GROUPS) void cuda
                 sm.beta[u] = bv_l;
             }
             if (!k_u4 || !q_u4) {
-                bad |= f16_load_qk_sync(
+                bad |= hh_load_qk_sync<HH_V32_THREADS, true>(
                     sm.buf_k[stage], sm.buf_q[stage], sm.row_idx[stage], sm.tok_step,
                     q, k, kv_heads, kh, cnt, hh, L, bf_q, bf_k, !k_u4, !q_u4, tid);
             }
@@ -578,8 +425,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, HH_V32_GROUPS) void cuda
             float pk[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             u32 a_k = hh_smem_addr(&sm.buf_k[stage][0][0]);
             u32 a_q = hh_smem_addr(&sm.buf_q[stage][0][0]);
-            hh_gemm_kq_s_1p(pk, pq_reg, a_k, a_q, hh_smem_addr(&sm.w.p1.buf_s[0][0]),
-                            wm << 4u, qm_s1, wn << 3u, warp, lane);
+            hh_gemm_kq_s<false, 8u>(pk, pq_reg, a_k, a_q, hh_smem_addr(&sm.w.p1.buf_s[0][0]), 0u, wm << 4u, qm_s1, wn << 3u, warp, lane);
             if (warp >= 8u) {
                 sm.w.p1.qs_part[warp - 8u][0][lane] = pq_reg[0];
                 sm.w.p1.qs_part[warp - 8u][1][lane] = pq_reg[1];
@@ -635,7 +481,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, HH_V32_GROUPS) void cuda
             }
             hh_st1p_v32(sm.w.p23.rhs_f16, r0, vc >> 1u, rhs[0], rhs[1], rhs[2], rhs[3]);
             if (p_run) {
-                hh_write_a_blk_1p(sm.w.p23.sub.inv.l_diag, sm.w.p23.t_blk,
+                hh_write_a_blk(sm.w.p23.sub.inv.l_diag, sm.w.p23.t_blk,
                                   sm.dmat, sm.tok_step, sm.beta, p_mb, p_nb, L, g, t, kk0, bad);
             }
             __syncthreads();
@@ -655,7 +501,7 @@ extern "C" __global__ __launch_bounds__(HH_V32_THREADS, HH_V32_GROUPS) void cuda
                 bool q_run = (qm < cnt && qnb < L && (qm > 0u || qnb < 16u * hh));
                 float qk[2][4] = {{0.0f}};
                 if (q_run) hh_gemm_ab_k128_f16<true>(qk, a_q, a_k, qm, qnb);
-                hh_write_cq_1p(sm.w.p23.cq_f16, sm.dmat, sm.tok_step, qm, qnb, cnt, L, g, t, qk, bad);
+                hh_write_cq_blk(sm.w.p23.cq_f16, sm.dmat, sm.tok_step, qm, qnb, cnt, L, g, t, qk, bad);
             } else if (prefetch_next && warp < 15u) {
                 u32 w_off = warp - 12u;
                 if (w_off == 0u) {

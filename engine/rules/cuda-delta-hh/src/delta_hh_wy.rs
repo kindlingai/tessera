@@ -17,6 +17,7 @@ const WY_LOCAL: &[(&str, &str)] = &[
     ("delta_hh_wy_fp32.cuh", include_str!("delta_hh_wy_fp32.cuh")),
     ("delta_hh_wy_v8.cuh", include_str!("delta_hh_wy_v8.cuh")),
     ("delta_hh_wy_v32.cuh", include_str!("delta_hh_wy_v32.cuh")),
+    ("delta_hh_wy_blk.cuh", include_str!("delta_hh_wy_blk.cuh")),
     ("delta_hh_wy_bf16.cuh", include_str!("delta_hh_wy_bf16.cuh")),
     (
         "delta_hh_wy_bf16_v32.cuh",

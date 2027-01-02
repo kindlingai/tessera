@@ -8,19 +8,6 @@ using namespace tessera;
 
 namespace {
 
-TESSERA_FN u32 hh_pack_f16(float a, float b) {
-#if __CUDA_ARCH__ >= 800
-    u32 r;
-    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
-    return r;
-#else
-    u16 lo, hi;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(a));
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(b));
-    return u32(lo) | (u32(hi) << 16u);
-#endif
-}
-
 TESSERA_FN float2 hh_unpack_f16(u32 w) {
     float a, b;
     u16 lo = u16(w & 0xFFFFu), hi = u16(w >> 16u);

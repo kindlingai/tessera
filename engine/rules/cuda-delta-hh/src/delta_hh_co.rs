@@ -13,7 +13,7 @@ const CO_KERNEL: &str = include_str!("delta_hh_co.cu");
 const CO_TILE_W: usize = 32;
 const CO_MAX_GRID_X: usize = (1 << 31) - 1;
 
-tessera_device::device_module!(co_source_text = Cuda("delta_hh_co.cu", CO_KERNEL, &[]));
+tessera_device::device_module!(co_source_text = Cuda("delta_hh_co.cu", CO_KERNEL, crate::CO_LOCAL));
 
 tessera_lower::knob_table! {
     kernel "cuda_delta_hh_co" as CoTune;
