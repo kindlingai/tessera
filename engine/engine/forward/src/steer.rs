@@ -240,8 +240,24 @@ pub fn dimensions(g: &Graph) -> Result<(usize, usize), VerifyError> {
 }
 
 pub fn capture(g: &mut Graph) -> Result<(usize, Sums), VerifyError> {
+    let (entry, hidden, layers, indices, _) = capture_inner(g, false)?;
+    Ok((entry, Sums::new(hidden, layers, indices)))
+}
+
+/// Captures decoder writers and keeps logits at output 0.
+pub fn capture_with_logits(
+    g: &mut Graph,
+) -> Result<(usize, usize, usize, Vec<usize>, bool), VerifyError> {
+    capture_inner(g, true)
+}
+
+fn capture_inner(
+    g: &mut Graph,
+    keep_logits: bool,
+) -> Result<(usize, usize, usize, Vec<usize>, bool), VerifyError> {
     let (entry, sites) = discover(g)?.remove(0);
     let hidden = sites[0].hidden;
+    let layers = sites.len();
     let (indices, ids): (Vec<_>, Vec<_>) = sites
         .iter()
         .flat_map(|w| [w.attention, w.feed])
@@ -258,15 +274,27 @@ pub fn capture(g: &mut Graph) -> Result<(usize, Sums), VerifyError> {
     }
     regions.retain(|r| named_intact(g, r));
     g.regions = regions;
-    g.entries[entry].outputs = ids
-        .into_iter()
-        .map(|node| Output {
-            node,
-            role: Role::Taps,
+    let mut outs = Vec::with_capacity(ids.len() + 1);
+    let logits = keep_logits
+        .then(|| {
+            g.entries[entry]
+                .outputs
+                .iter()
+                .find(|o| o.role == Role::Logits)
+                .cloned()
         })
-        .collect();
+        .flatten();
+    let has_logits = logits.is_some();
+    if let Some(l) = logits {
+        outs.push(l);
+    }
+    outs.extend(ids.into_iter().map(|node| Output {
+        node,
+        role: Role::Taps,
+    }));
+    g.entries[entry].outputs = outs;
     verify(g)?;
-    Ok((entry, Sums::new(hidden, sites.len(), indices)))
+    Ok((entry, hidden, layers, indices, has_logits))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

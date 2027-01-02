@@ -27,7 +27,7 @@ fn answers_the_protocol() {
         .cloned()
         .unwrap_or_default();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    let want = "serve check-kernels compact-memory fetch machine models recipe registries size steer-dump teleport tune ask embed image tag transcribe tune_schema tune_recipe tune_explain tune_apply tune_measure tune_quality_gate stop";
+    let want = "serve check-kernels compact-memory fetch machine models recipe registries size steer-dump steer-probe teleport tune ask embed image tag transcribe tune_schema tune_recipe tune_explain tune_apply tune_measure tune_quality_gate stop";
     assert_eq!(names.join(" "), want);
     assert_eq!(ask(&mut servers, json!([]))["error"]["code"], -32600);
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();

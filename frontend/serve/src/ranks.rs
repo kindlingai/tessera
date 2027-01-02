@@ -794,12 +794,30 @@ impl Ranks {
         &self,
         graph: Graph,
         context: usize,
-        (recipe, settings): (&Recipe, &Settings),
+        at: (&Recipe, &Settings),
     ) -> Result<tessera_engine::StepRunner, String> {
+        self.open_step_control(graph, context, at).map(|(r, _)| r)
+    }
+
+    /// Opens a `StepRunner` and returns any control transport.
+    pub fn open_step_control(
+        &self,
+        graph: Graph,
+        context: usize,
+        (recipe, settings): (&Recipe, &Settings),
+    ) -> Result<
+        (
+            tessera_engine::StepRunner,
+            Option<Box<dyn tessera_engine::comm::Transport>>,
+        ),
+        String,
+    > {
         let links = self.join(settings, &recipe.shape, &Progress::default())?;
-        let opened = match links {
-            None => tessera_engine::StepRunner::open(graph, context, recipe, settings),
-            Some(([sums, _control], grids, link)) => {
+        match links {
+            None => tessera_engine::StepRunner::open(graph, context, recipe, settings)
+                .map(|r| (r, None))
+                .map_err(|e| e.to_string()),
+            Some(([sums, control], grids, link)) => {
                 let gpu = settings.gpu().is_some();
                 let sums_grid = match grids {
                     Grids::Sums(s) => Some(s),
@@ -817,9 +835,10 @@ impl Ranks {
                     place,
                     sums,
                 )
+                .map(|r| (r, Some(control)))
+                .map_err(|e| e.to_string())
             }
-        };
-        opened.map_err(|e| e.to_string())
+        }
     }
 }
 
