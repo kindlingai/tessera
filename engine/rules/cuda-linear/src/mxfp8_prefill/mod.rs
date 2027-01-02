@@ -20,7 +20,7 @@ use tessera_device::epilogue::{
     has_other,
 };
 use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs};
-use tessera_graph::{Op, Order, Select, Stage};
+use tessera_graph::{Op, Order};
 use tessera_linear::io::{PrepSpec, epi_accepts, push_epi_reads, x_accepts};
 use tessera_linear::{Epi, MatmulBase, MmDims, check_mm_base_with, match_mm_site};
 use tessera_lower::form::Load as Stored;
@@ -385,93 +385,21 @@ pub fn flat_gather_info(
     k: usize,
     x_bf16: bool,
 ) -> Option<FlatGather> {
-    let (ranks, rank, _) = tree.overlap_info(1024, 1, 1)?;
-    if !k.is_multiple_of(512) || !m.is_multiple_of(ranks) || m < prefill_knobs(tree, m).min_rows_128
-    {
-        return None;
-    }
-    if tree.outputs.iter().any(|&(o, _)| o == x_all) {
-        return None;
-    }
-    let xnode = tree.node(x_all);
-    if xnode.term != Term::Stage(Stage::GatherRows) || xnode.args.len() != 1 {
-        return None;
-    }
-    let x_own = xnode.args[0];
-    if tree.node(x_own).form.name() != xnode.form.name()
-        || tessera_device::form_bf16(tree.node(x_own).form) != Some(x_bf16)
-    {
-        return None;
-    }
-    let local_m = m / ranks;
-    if local_m == 0
-        || tree.node(x_own).shape.first() != Some(&local_m)
-        || tree.elements(x_own) != local_m.checked_mul(k)?
-        || check_bounds(local_m, 16, k, 1).is_none()
-        || check_bounds(m, 16, k, 1).is_none()
-    {
-        return None;
-    }
-    let row_words = k / 4 + k / 128;
-    let local_words = local_m.checked_mul(row_words)?;
-    let total_words = m.checked_mul(row_words)?;
-    u32::try_from(local_words).ok()?;
-    let start_words = rank.checked_mul(local_words)?;
-    let readers = tree.readers_of(x_all);
-    if readers.is_empty() {
-        return None;
-    }
-    let (mut mx8_cnt, mut mx8_forms): (usize, Option<(&str, &str)>) = (0, None);
-    for u in readers {
-        let n = tree.node(u);
-        if n.term != Term::Op(Op::Matmul)
-            || n.args.first() != Some(&x_all)
-            || tree.compute_at(u) != Compute::Bf16
-        {
-            return None;
-        }
-        let &rhs = n.args.get(1)?;
-        let rnode = tree.node(rhs);
-        let is_mx8 = matches!(rnode.form.name(), "mxfp8" | "mxfp8p")
-            && rnode
-                .shape
-                .first()
-                .is_some_and(|&rn| rn >= 16 && rn.is_multiple_of(16));
-        let is_mx4 = rnode.term == Term::Op(Op::Select(Select::Gather))
-            && rnode.args.len() == 2
-            && !tree
-                .readers_of(u)
-                .into_iter()
-                .any(|v| matches!(tree.node(v).term, Term::Op(Op::Mix(_))))
-            && rnode.args.first().is_some_and(|&w| {
-                let wn = tree.node(w);
-                matches!(wn.form.name(), "mxfp4" | "mxfp4p")
-                    && wn.shape.len() == 3
-                    && wn.shape[1].is_multiple_of(64)
-                    && tree.elements(rnode.args[1]) >= wn.shape[0].saturating_mul(6)
-            });
-        if is_mx8 {
-            let pair = (rnode.form.name(), n.form.name());
-            if mx8_forms.is_some_and(|p| p != pair)
-                || !matches!(pair.1, "bf16" | "f32")
-                || tree.outputs.iter().any(|&(o, _)| o == u)
-            {
-                return None;
-            }
-            mx8_forms = Some(pair);
-            mx8_cnt += 1;
-        } else if !is_mx4 {
-            return None;
-        }
-    }
-    if mx8_cnt != 0 && !multi::MULTI_COUNTS.contains(&mx8_cnt) {
-        return None;
-    }
+    let fg = tessera_linear::flat_gather_match(
+        tree,
+        x_all,
+        m,
+        k,
+        x_bf16,
+        prefill_knobs(tree, m).min_rows_128,
+    )?;
+    check_bounds(fg.local_m, 16, k, 1)?;
+    check_bounds(m, 16, k, 1)?;
     Some(FlatGather {
-        x_own,
-        local_m,
-        start_words,
-        total_words,
+        x_own: fg.x_own,
+        local_m: fg.local_m,
+        start_words: fg.start_words,
+        total_words: fg.total_words,
     })
 }
 
@@ -781,8 +709,10 @@ fn pick_site(tree: &Tree, mat: T, big: bool) -> Option<PrefillSite> {
                 .is_some_and(|&w| tree.node(w).form.name() == b.form.name())
     });
     if tune.flat_prep() >= 2
+        && tune.tile_128s() != Some(2)
         && has_siblings
         && flat_gather_info(tree, b.x, b.m, b.k, b.x_bf16).is_some()
+        && tessera_linear::flat_gather_multi_sibling(tree, mat, tune.min_rows_128())
     {
         return None;
     }

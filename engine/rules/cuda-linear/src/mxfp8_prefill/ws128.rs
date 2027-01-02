@@ -45,7 +45,14 @@ pub(crate) fn can_ws128(
 
 /// Persistent CTA grid covering `tiles` across `units` SMs.
 pub(crate) fn ws128_grid(tiles: usize, units: usize) -> Shape {
-    let ctas = if units > 0 { tiles.min(units) } else { tiles };
+    let ctas = if units > 64 && tiles > units {
+        let waves = tiles.div_ceil(units);
+        tiles.div_ceil(waves)
+    } else if units > 0 {
+        tiles.min(units)
+    } else {
+        tiles
+    };
     Shape::grid((ctas.max(1), 1), THREADS_WS128)
 }
 
