@@ -77,7 +77,7 @@ fn core_time(cycles: &Cycles, core: usize, passes: f64) -> f64 {
     if rest == 0.0 {
         return time;
     }
-    time + (cycles[low][core] - time) * rest
+    f64::max(time + (cycles[low][core] - time) * rest, 0.0)
 }
 
 /// The last entry is for all further numbers.
