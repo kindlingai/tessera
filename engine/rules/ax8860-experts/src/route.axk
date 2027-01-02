@@ -24,8 +24,20 @@ param fp32_sums = 1 in [0, 1]
 param fp32_gates = 1 in [0, 1]
 # 1: a pick uses less memory and one unit.
 param lean = 0 in [0, 1]
-# Rows of one segment.
+# Rows of one segment (or per-pass total rows across cores).
 param rows = 64
+# Parallel column parts for one row group.
+param parts = 1 in [1, 2]
+# 1: fold one row into 2 * parts sub-rows.
+param fold_row = 0 in [0, 1]
+# 1: split row groups across up to 4 vector units.
+param split_rows = 1 in [0, 1]
+# Maximum passes per core in looped mode.
+param max_passes = 1
+# Chunk width for two-stage pick; 0 disables it.
+param chunk_c = 0
+# Number of row blocks processed sequentially in chunked mode.
+param chunk_passes = 1
 
 cores n_cores
 
@@ -33,6 +45,8 @@ let beat = 8
 let columns = div_ceil(width, beat) * beat
 let picks_pad = div_ceil(picks, beat) * beat
 let wide_id = width >= 65536
+let chunked = chunk_c > 0
+let looped = max_passes > 1 && chunked == 0
 assert mode > 0 || write_ids == 1, "the kernel has no result"
 
 if fp32_scores == 1 {
@@ -58,67 +72,47 @@ if write_ids == 1 {
     output ids s32[batch, picks]
 }
 
-# Scores are less than 2^126 here, so all sums are finite.
-const one_value = teng.fp32(1.0)
-const zero_value = teng.fp32(0.0)
-const minus_value = teng.fp32(-1.0)
-const half_value = teng.fp32(0.5)
-const huge_value = teng.fp32(85070591730234615865843651857942052864.0)
-const twice_value = teng.fp32(170141183460469231731687303715884105728.0)
-# The sum of this value and a number has the number, rounded, in its low bytes.
-const exact_value = teng.fp32(12582912.0)
-const mid16_value = teng.fp32(-32767.5)
-const down16_value = teng.fp32(1.0 / 65536)
-const up16_value = teng.fp32(-65536.0)
-const log2_e = teng.fp32(1.4426950408889634)
-const neg_log2_e = teng.fp32(-1.4426950408889634)
-# Packed act constants: [c1=2, c3=2/3, c5=2/5, c7=2/7, c9=2/9, -88, 88, 0].
-const act_words = sdma.words(1073741824, 1059760811, 1053609165, 1049746286, 1046704008, -1026555904, 1118830592, 0)
-const exp2_table = teng.exp2_table()
+if act > 0 {
+    # Packed activation polynomial and clamp constants.
+    const act_words = sdma.words(1073741824, 1059760811, 1053609165, 1049746286, 1046704008, -1026555904, 1118830592, 0)
+}
+if act > 0 || mode == 2 {
+    const exp2_table = teng.exp2_table()
+}
 
-# to[r, :] = row min(r, count - 1) of `from`
-def load_rows(to, from, start, count, size) {
-    if count > 1 {
-        to[:, ..width] = load from[start..+count, :]
+# Loads `count` rows of `col0..+cols` into `to`.
+def load_rows_col(to, from, start, count, size, col0, cols, ch) {
+    if count > 1 || size == 1 {
+        to[..count, ..cols] = load from[start..+count, col0..+cols] on sdma[ch]
     } else {
         for r in 0..size {
-            to[r, ..width] = load from[start, :] on sdma[r]
+            to[r, ..cols] = load from[start, col0..+cols] on sdma[(ch + r) % 2]
         }
     }
 }
 
-# Applies optional sigmoid or sqrt(softplus(x)) activation to y[:, ..width].
-def apply_act(y, size, one, unit) {
+# Applies optional sigmoid or sqrt(softplus(x)) to `y` on `unit`.
+def apply_act_slice(y, size, cols, sf, acf, exp2, unit) {
     if scaled_raw == 1 {
-        inv_t = load inv_temp_value
-        y[:, ..width] = teng.mul(y[:, ..width], inv_t) on teng[unit]
+        y[:] = teng.mul(y, sf[9..10]) on teng[unit]
     }
     if act == 1 {
-        exp2 = load exp2_table
-        rate = load neg_log2_e
-        ac = load act_words
-        let acf = fp32[8] of ac
-        buffer t fp32[size, columns]
+        buffer t fp32[size, cols]
         t[:] = teng.max(y, acf[5..6]) on teng[unit]
         t[:] = teng.min(t, acf[6..7]) on teng[unit]
-        t[:] = teng.exp2(exp2, t, rate) on teng[unit]
-        t[:] = teng.add(t, one) on teng[unit]
+        t[:] = teng.exp2(exp2, t, sf[11..12]) on teng[unit]
+        t[:] = teng.add(t, sf[..1]) on teng[unit]
         y[:] = teng.reciprocal(t) on teng[unit]
     }
     if act == 2 {
-        exp2 = load exp2_table
-        rate = load log2_e
-        minus = load minus_value
-        ac = load act_words
-        let acf = fp32[8] of ac
-        buffer low fp32[size, columns]
-        buffer u fp32[size, columns]
-        buffer z fp32[size, columns]
-        buffer poly fp32[size, columns]
+        buffer low fp32[size, cols]
+        buffer u fp32[size, cols]
+        buffer z fp32[size, cols]
+        buffer poly fp32[size, cols]
         # Clamp below -88 so -inf stays finite while exp(-88) underflows to 0.
         u[:] = teng.max(y, acf[5..6]) on teng[unit]
-        low[:] = teng.mul_min(u, minus, u) on teng[unit]
-        u[:] = teng.exp2(exp2, low, rate) on teng[unit]
+        low[:] = teng.mul_min(u, sf[2..3], u) on teng[unit]
+        u[:] = teng.exp2(exp2, low, sf[10..11]) on teng[unit]
         poly[:] = teng.add(u, acf[..1]) on teng[unit]
         z[:] = teng.div(u, poly) on teng[unit]
         u[:] = teng.mul(z, z) on teng[unit]
@@ -132,14 +126,249 @@ def apply_act(y, size, one, unit) {
     }
 }
 
-# Finds the picks of all rows of x. x loses its picks.
-# got[:, i, :] is the score, and ids_f[:, i, :] is the fp32 column id.
-def pick(x, y, got, ids_f, size, one, huge, twice, u0, u1) {
-    falling = load falling_words
+# Prepares column slice `col0..+w_len` of scores and bias.
+def prepare_slice(x, y, from, shift, limits, start, count, size, col0, w_len, col_pad, sf, acf, exp2, unit, ch) {
+    if fp32_scores == 1 {
+        if biased == 1 {
+            load_rows_col(y, from, start, count, size, col0, w_len, ch)
+        } else {
+            load_rows_col(x, from, start, count, size, col0, w_len, ch)
+        }
+    } else {
+        buffer narrow bf16[size, div_ceil(w_len, 16) * 16]
+        load_rows_col(narrow, from, start, count, size, col0, w_len, ch)
+        if biased == 1 {
+            y[:, ..w_len] = teng.mul(narrow[:, ..w_len], sf[..1]) on teng[unit]
+        } else {
+            x[:, ..w_len] = teng.mul(narrow[:, ..w_len], sf[..1]) on teng[unit]
+        }
+    }
+    if act > 0 {
+        if biased == 1 {
+            apply_act_slice(y[:, ..w_len], size, w_len, sf, acf, exp2, unit)
+        } else {
+            apply_act_slice(x[:, ..w_len], size, w_len, sf, acf, exp2, unit)
+        }
+    }
+    if biased == 1 {
+        if fp32_sums == 1 {
+            x[:, ..w_len] = teng.add(y[:, ..w_len], shift[:, col0..+w_len]) on teng[unit]
+        } else {
+            buffer sums bf16[size, div_ceil(w_len, 16) * 16]
+            sums[:, ..w_len] = teng.add(y[:, ..w_len], shift[:, col0..+w_len]) on teng[unit]
+            x[:, ..w_len] = teng.mul(sums[:, ..w_len], sf[..1]) on teng[unit]
+        }
+        if w_len < col_pad {
+            x[:] = teng.min(x, fp32[1, col_pad] of limits) on teng[unit]
+            y[:] = teng.min(y, fp32[1, col_pad] of limits) on teng[unit]
+            y[:] = teng.max(y, sf[15..16]) on teng[unit]
+        } else {
+            x[:] = teng.min(x, sf[4..5]) on teng[unit]
+            if act != 1 {
+                y[:] = teng.min(y, sf[4..5]) on teng[unit]
+                y[:] = teng.max(y, sf[15..16]) on teng[unit]
+            }
+        }
+        x[:] = teng.max(x, sf[15..16]) on teng[unit]
+    } else {
+        if w_len < col_pad {
+            x[:] = teng.min(x, fp32[1, col_pad] of limits) on teng[unit]
+            x[:] = teng.max(x, sf[15..16]) on teng[unit]
+        } else {
+            if act != 1 {
+                x[:] = teng.min(x, sf[4..5]) on teng[unit]
+                x[:] = teng.max(x, sf[15..16]) on teng[unit]
+            }
+        }
+    }
+}
+
+# Reduces `[size, cols]` to `[size, 1]` max by halving.
+def fold_row_max(dst, src, size, cols, unit) {
+    if lean == 0 && size * cols > 1024 && cols % 16 == 0 {
+        let c1 = cols / 2
+        buffer f1 fp32[size, c1]
+        f1[:] = teng.max(src[:, ..c1], src[:, c1..cols]) on teng[unit]
+        if size * c1 > 1024 && c1 % 16 == 0 {
+            let c2 = c1 / 2
+            buffer f2 fp32[size, c2]
+            f2[:] = teng.max(f1[:, ..c2], f1[:, c2..c1]) on teng[unit]
+            if size * c2 > 1024 && c2 % 16 == 0 {
+                let c3 = c2 / 2
+                buffer f3 fp32[size, c3]
+                f3[:] = teng.max(f2[:, ..c3], f2[:, c3..c2]) on teng[unit]
+                dst[:] = teng.row_max(f3) on teng[unit]
+            } else {
+                dst[:] = teng.row_max(f2) on teng[unit]
+            }
+        } else {
+            dst[:] = teng.row_max(f1) on teng[unit]
+        }
+    } else {
+        dst[:] = teng.row_max(src) on teng[unit]
+    }
+}
+
+# Reduces `[size, cols]` to `[size, 1]` min by halving.
+def fold_row_min(dst, src, size, cols, unit) {
+    if lean == 0 && size * cols > 1024 && cols % 16 == 0 {
+        let c1 = cols / 2
+        buffer f1 fp32[size, c1]
+        f1[:] = teng.min(src[:, ..c1], src[:, c1..cols]) on teng[unit]
+        if size * c1 > 1024 && c1 % 16 == 0 {
+            let c2 = c1 / 2
+            buffer f2 fp32[size, c2]
+            f2[:] = teng.min(f1[:, ..c2], f1[:, c2..c1]) on teng[unit]
+            if size * c2 > 1024 && c2 % 16 == 0 {
+                let c3 = c2 / 2
+                buffer f3 fp32[size, c3]
+                f3[:] = teng.min(f2[:, ..c3], f2[:, c3..c2]) on teng[unit]
+                dst[:] = teng.row_min(f3) on teng[unit]
+            } else {
+                dst[:] = teng.row_min(f2) on teng[unit]
+            }
+        } else {
+            dst[:] = teng.row_min(f1) on teng[unit]
+        }
+    } else {
+        dst[:] = teng.row_min(src) on teng[unit]
+    }
+}
+
+# Reduces `[n, 8]` to `[n, 1]` max with scratch.
+def pack_max8_buf(dst, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit) {
+    e4[:] = dau.pack(m8[:, ..4]) on dau[unit]
+    o4[:] = dau.pack(m8[:, 4..8]) on dau[unit]
+    m4[:] = teng.max(e4, o4) on teng[unit]
+    e2[:] = dau.pack(m4[:, ..2]) on dau[unit]
+    o2[:] = dau.pack(m4[:, 2..4]) on dau[unit]
+    m2[:] = teng.max(e2, o2) on teng[unit]
+    e1[:] = dau.pack(m2[:, ..1]) on dau[unit]
+    o1[:] = dau.pack(m2[:, 1..2]) on dau[unit]
+    dst[:] = teng.max(e1, o1) on teng[unit]
+}
+
+# Reduces `[n, 8]` to `[n, 1]` min with scratch.
+def pack_min8_buf(dst, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit) {
+    e4[:] = dau.pack(m8[:, ..4]) on dau[unit]
+    o4[:] = dau.pack(m8[:, 4..8]) on dau[unit]
+    m4[:] = teng.min(e4, o4) on teng[unit]
+    e2[:] = dau.pack(m4[:, ..2]) on dau[unit]
+    o2[:] = dau.pack(m4[:, 2..4]) on dau[unit]
+    m2[:] = teng.min(e2, o2) on teng[unit]
+    e1[:] = dau.pack(m2[:, ..1]) on dau[unit]
+    o1[:] = dau.pack(m2[:, 1..2]) on dau[unit]
+    dst[:] = teng.min(e1, o1) on teng[unit]
+}
+
+# Reduces `[n, 8]` to `[n, 1]` sum via pack.
+def pack_sum8(dst, m8, n, unit) {
+    buffer m4 fp32[n, 4]
+    buffer m2 fp32[n, 2]
+    e4 = dau.pack(m8[:, ..4]) on dau[unit]
+    o4 = dau.pack(m8[:, 4..8]) on dau[unit]
+    m4[:] = teng.add(e4, o4) on teng[unit]
+    e2 = dau.pack(m4[:, ..2]) on dau[unit]
+    o2 = dau.pack(m4[:, 2..4]) on dau[unit]
+    m2[:] = teng.add(e2, o2) on teng[unit]
+    e1 = dau.pack(m2[:, ..1]) on dau[unit]
+    o1 = dau.pack(m2[:, 1..2]) on dau[unit]
+    dst[:] = teng.add(e1, o1) on teng[unit]
+}
+
+# Reduces `[n, cols]` to `[n, 1]` max with scratch.
+def reduce_max_buf(dst, src, cols, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit) {
+    if cols == 8 {
+        pack_max8_buf(dst, src, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    } else {
+        let nb = cols / 8
+        m8[:] = teng.max(src[:, ..8], src[:, 8..16]) on teng[unit]
+        for b in 2..nb {
+            m8[:] = teng.max(m8, src[:, b * 8..+8]) on teng[unit]
+        }
+        pack_max8_buf(dst, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    }
+}
+
+# Reduces `[n, cols]` to `[n, 1]` min with scratch.
+def reduce_min_buf(dst, src, cols, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit) {
+    if cols == 8 {
+        pack_min8_buf(dst, src, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    } else {
+        let nb = cols / 8
+        m8[:] = teng.min(src[:, ..8], src[:, 8..16]) on teng[unit]
+        for b in 2..nb {
+            m8[:] = teng.min(m8, src[:, b * 8..+8]) on teng[unit]
+        }
+        pack_min8_buf(dst, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    }
+}
+
+# Reduces `[n, cols]` to `[n, 1]` max across rows.
+def reduce_cols_max(dst, src, n, cols, unit) {
+    buffer e4 fp32[n, 4]
+    buffer o4 fp32[n, 4]
+    buffer m4 fp32[n, 4]
+    buffer e2 fp32[n, 2]
+    buffer o2 fp32[n, 2]
+    buffer m2 fp32[n, 2]
+    buffer e1 fp32[n, 1]
+    buffer o1 fp32[n, 1]
+    if cols == 8 {
+        pack_max8_buf(dst, src, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    } else {
+        buffer m8 fp32[n, 8]
+        reduce_max_buf(dst, src, cols, m8, e4, o4, m4, e2, o2, m2, e1, o1, unit)
+    }
+}
+
+# Reduces `[n, cols]` to `[n, 1]` sum across rows.
+def reduce_cols_sum(dst, src, n, cols, unit) {
+    if cols == 8 {
+        pack_sum8(dst, src, n, unit)
+    } else {
+        buffer m8 fp32[n, 8]
+        let nb = cols / 8
+        m8[:] = teng.add(src[:, ..8], src[:, 8..16]) on teng[unit]
+        for b in 2..nb {
+            m8[:] = teng.add(m8, src[:, b * 8..+8]) on teng[unit]
+        }
+        pack_sum8(dst, m8, n, unit)
+    }
+}
+
+# Reduces 1 or 2 partial `[r, 1]` maxima.
+def merge_max(dst, p, n, folded, unit) {
+    if n == 1 {
+        dst[:] = teng.max(p[0][..1, :], p[0][1..2, :]) on teng[unit]
+    } else {
+        if folded == 1 {
+            buffer m2 fp32[2, 1]
+            m2[:] = teng.max(p[0], p[1]) on teng[unit]
+            dst[:] = teng.max(m2[..1, :], m2[1..2, :]) on teng[unit]
+        } else {
+            dst[:] = teng.max(p[0], p[1]) on teng[unit]
+        }
+    }
+}
+
+def merge_min(dst, p, n, folded, unit) {
+    if n == 1 {
+        dst[:] = teng.min(p[0][..1, :], p[0][1..2, :]) on teng[unit]
+    } else {
+        if folded == 1 {
+            buffer m2 fp32[2, 1]
+            m2[:] = teng.min(p[0], p[1]) on teng[unit]
+            dst[:] = teng.min(m2[..1, :], m2[1..2, :]) on teng[unit]
+        } else {
+            dst[:] = teng.min(p[0], p[1]) on teng[unit]
+        }
+    }
+}
+
+# Standard single-unit (or dual-unit) pick over `[size, columns]`.
+def pick(x, y, got, ids_f, size, sf, falling, u0, u1) {
     let left = fp32[1, columns] of falling
-    all = load width_value
-    minus = load minus_value
-    # The key of a column, two keys of picks, and the work values.
     buffer wide[5 - 3 * lean] fp32[size, columns]
     let d = wide[0]
     let key = wide[1]
@@ -151,44 +380,137 @@ def pick(x, y, got, ids_f, size, one, huge, twice, u0, u1) {
     for i in 0..picks {
         let s = i % 2
         let d_out = wide[1 + (1 + s) * (1 - lean)]
-        top[s][:] = teng.row_max(x) on teng[u0]
-        # key is column - width for the largest scores, and 0 for the others.
+        fold_row_max(top[s], x, size, columns, u0)
         d[:] = teng.sub(top[s], x) on teng[u0]
-        # The unit has no subnormal values, so d is 0 or 1.
-        d[:] = teng.mul_min(d, huge, one) on teng[u0]
+        d[:] = teng.mul_min(d, sf[4..5], sf[..1]) on teng[u0]
         key[:] = teng.mul_sub(d, left, left) on teng[u0]
-        low[s][:] = teng.row_min(key) on teng[u0]
-        # d_out is 0 for the pick, and 1 or more for the others.
+        fold_row_min(low[s], key, size, columns, u0)
         if i < picks - 1 || (mode > 0 && biased == 1) {
             d_out[:] = teng.sub(key, low[s]) on teng[u0]
         }
         if i < picks - 1 {
-            d[:] = teng.mul_sub(d_out, twice, huge) on teng[u0]
+            d[:] = teng.mul_sub(d_out, sf[5..6], sf[4..5]) on teng[u0]
             x[:] = teng.min(x, d) on teng[u0]
         }
-        # Side path overlaps with next pick on u1 when two units are available.
         if write_ids == 1 || (mode > 0 && empty_zero == 1) {
-            some[:] = teng.add(top[s], huge) on teng[u1]
-            some[:] = teng.min(some, one) on teng[u1]
+            some[:] = teng.add(top[s], sf[4..5]) on teng[u1]
+            some[:] = teng.min(some, sf[..1]) on teng[u1]
         }
         if write_ids == 1 {
-            ids_f[:, i, :] = teng.mul_add(low[s], some, all) on teng[u1]
+            ids_f[:, i, :] = teng.mul_add(low[s], some, sf[7..8]) on teng[u1]
         }
         if mode > 0 {
             if biased == 1 {
-                ykey[:] = teng.mul_sub(d_out, twice, y) on teng[u1]
-                part[:] = teng.row_min(ykey) on teng[u1]
-                part[:] = teng.mul(part, minus) on teng[u1]
+                ykey[:] = teng.mul_sub(d_out, sf[5..6], y) on teng[u1]
+                fold_row_min(part, ykey, size, columns, u1)
+                if mode == 2 {
+                    part[:] = teng.mul(part, sf[2..3]) on teng[u1]
+                }
                 if empty_zero == 1 {
                     got[:, i, :] = teng.mul(part, some) on teng[u1]
                 } else {
-                    got[:, i, :] = teng.mul(part, one) on teng[u1]
+                    got[:, i, :] = teng.mul(part, sf[..1]) on teng[u1]
                 }
             } else {
                 if empty_zero == 1 {
                     got[:, i, :] = teng.mul(top[s], some) on teng[u1]
                 } else {
-                    got[:, i, :] = teng.mul(top[s], one) on teng[u1]
+                    got[:, i, :] = teng.mul(top[s], sf[..1]) on teng[u1]
+                }
+            }
+        }
+    }
+}
+
+# Parallel column-split (`np` in [1, 2]) and/or single-row folded pick.
+def pick_split(xp, yp, got, ids_f, size, sf, falling, np, folded) {
+    let r_eff = folded * 2 + (1 - folded) * size
+    let r_out = folded + (1 - folded) * size
+    let sub_c = columns / (np * (1 + folded))
+    let dual_p = lean == 0
+    let u_step = 1 + dual_p
+    let u_side = dual_p * 1
+    let left_all = fp32[np * (1 + folded), sub_c] of falling
+    buffer d[np] fp32[r_eff, sub_c]
+    buffer key[np] fp32[r_eff, sub_c]
+    buffer d_out[2 * np] fp32[r_eff, sub_c]
+    buffer ykey[np] fp32[r_eff, sub_c]
+    buffer ptop[np] fp32[r_eff, 1]
+    buffer plow[np] fp32[r_eff, 1]
+    buffer py[np] fp32[r_eff, 1]
+    buffer top[2] fp32[r_out, 1]
+    buffer low[2] fp32[r_out, 1]
+    buffer some fp32[r_out, 1]
+    buffer part fp32[r_out, 1]
+    for i in 0..picks {
+        let s = i % 2
+        let do_base = (1 - lean) * s * np
+        for p in 0..np {
+            let u = p * u_step
+            let xv = fp32[r_eff, sub_c] of xp[p]
+            fold_row_max(ptop[p], xv, r_eff, sub_c, u)
+        }
+        merge_max(top[s], ptop, np, folded, 0)
+        for p in 0..np {
+            let u = p * u_step
+            let xv = fp32[r_eff, sub_c] of xp[p]
+            if folded == 1 {
+                let lr = left_all[2 * p..+2, :]
+                d[p][:] = teng.sub(top[s], xv) on teng[u]
+                d[p][:] = teng.mul_min(d[p], sf[4..5], sf[..1]) on teng[u]
+                key[p][:] = teng.mul_sub(d[p], lr, lr) on teng[u]
+            } else {
+                let lr = left_all[p..+1, :]
+                d[p][:] = teng.sub(top[s], xv) on teng[u]
+                d[p][:] = teng.mul_min(d[p], sf[4..5], sf[..1]) on teng[u]
+                key[p][:] = teng.mul_sub(d[p], lr, lr) on teng[u]
+            }
+            fold_row_min(plow[p], key[p], r_eff, sub_c, u)
+        }
+        merge_min(low[s], plow, np, folded, 0)
+        if i < picks - 1 || (mode > 0 && biased == 1) {
+            for p in 0..np {
+                let u = p * u_step
+                d_out[do_base + p][:] = teng.sub(key[p], low[s]) on teng[u]
+            }
+        }
+        if i < picks - 1 {
+            for p in 0..np {
+                let u = p * u_step
+                let xv = fp32[r_eff, sub_c] of xp[p]
+                d[p][:] = teng.mul_sub(d_out[do_base + p], sf[5..6], sf[4..5]) on teng[u]
+                xv[:] = teng.min(xv, d[p]) on teng[u]
+            }
+        }
+        if write_ids == 1 || (mode > 0 && empty_zero == 1) {
+            some[:] = teng.add(top[s], sf[4..5]) on teng[u_side]
+            some[:] = teng.min(some, sf[..1]) on teng[u_side]
+        }
+        if write_ids == 1 {
+            ids_f[..r_out, i, :] = teng.mul_add(low[s], some, sf[7..8]) on teng[u_side]
+        }
+        if mode > 0 {
+            if biased == 1 {
+                for p in 0..np {
+                    let u = p * u_step + u_side
+                    let yv = fp32[r_eff, sub_c] of yp[p]
+                    ykey[p][:] = teng.mul_sub(d_out[do_base + p], sf[5..6], yv) on teng[u]
+                    fold_row_min(py[p], ykey[p], r_eff, sub_c, u)
+                }
+                merge_min(part, py, np, folded, u_side)
+                if mode == 2 {
+                    part[:] = teng.mul(part, sf[2..3]) on teng[u_side]
+                }
+                if empty_zero == 1 {
+                    got[..r_out, i, :] = teng.mul(part, some) on teng[u_side]
+                } else {
+                    got[..r_out, i, :] = teng.mul(part, sf[..1]) on teng[u_side]
+                }
+            } else {
+                if empty_zero == 1 {
+                    got[..r_out, i, :] = teng.mul(top[s], some) on teng[u_side]
+                } else {
+                    got[..r_out, i, :] = teng.mul(top[s], sf[..1]) on teng[u_side]
                 }
             }
         }
@@ -196,172 +518,865 @@ def pick(x, y, got, ids_f, size, one, huge, twice, u0, u1) {
 }
 
 # shares[r, i] = the gate of pick i, vectorized across all picks_pad columns.
-def share(shares, g_vec, size, one, huge, unit) {
-    minus = load minus_value
-    scale = load scale_value
+def share(shares, g_vec, size, sf, exp2, unit) {
     buffer sum fp32[size, 1]
     buffer other fp32[size, 1]
     buffer part fp32[size, picks_pad]
     if mode == 2 {
-        exp2 = load exp2_table
-        to_exp2 = load log2_e
-        other[:] = teng.row_max(g_vec) on teng[unit]
+        if size <= 8 {
+            other[:] = teng.row_max(g_vec) on teng[unit]
+        } else {
+            reduce_cols_max(other, g_vec, size, picks_pad, unit)
+        }
         part[:] = teng.sub(g_vec, other) on teng[unit]
-        part[:] = teng.exp2(exp2, part, to_exp2) on teng[unit]
-        sum[:] = teng.sum(part) on teng[unit]
+        part[:] = teng.exp2(exp2, part, sf[10..11]) on teng[unit]
+        if size <= 8 {
+            sum[:] = teng.sum(part) on teng[unit]
+        } else {
+            reduce_cols_sum(sum, part, size, picks_pad, unit)
+        }
         sum[:] = teng.reciprocal(sum) on teng[unit]
-        sum[:] = teng.mul(sum, scale) on teng[unit]
+        sum[:] = teng.mul(sum, sf[8..9]) on teng[unit]
         shares[:] = teng.mul(part, sum) on teng[unit]
     } else {
-        sum[:] = teng.sum(g_vec) on teng[unit]
+        if size <= 8 {
+            sum[:] = teng.sum(g_vec) on teng[unit]
+        } else {
+            reduce_cols_sum(sum, g_vec, size, picks_pad, unit)
+        }
         # other is 0 for a sum of 0, and 1 for the others.
-        other[:] = teng.mul(sum, minus) on teng[unit]
+        other[:] = teng.mul(sum, sf[2..3]) on teng[unit]
         other[:] = teng.max(other, sum) on teng[unit]
-        other[:] = teng.mul_min(other, huge, one) on teng[unit]
+        other[:] = teng.mul_min(other, sf[4..5], sf[..1]) on teng[unit]
         buffer rest fp32[size, 1]
-        rest[:] = teng.sub(one, other) on teng[unit]
+        rest[:] = teng.sub(sf[..1], other) on teng[unit]
         sum[:] = teng.add(sum, rest) on teng[unit]
         sum[:] = teng.reciprocal(sum) on teng[unit]
         sum[:] = teng.mul(sum, other) on teng[unit]
-        sum[:] = teng.mul(sum, scale) on teng[unit]
+        sum[:] = teng.mul(sum, sf[8..9]) on teng[unit]
         shares[:] = teng.mul(g_vec, sum) on teng[unit]
     }
 }
 
-# Converts `id_count` (multiple of 8) non-negative fp32 ids to s32.
-def pack_ids(out_s32, flat_f, id_count, unit) {
-    exact = load exact_value
-    buffer parts fp32[id_count, 2]
-    if wide_id {
-        center = load mid16_value
-        down = load down16_value
-        up = load up16_value
-        buffer high fp32[id_count, 1]
-        buffer low fp32[id_count, 1]
-        high[:] = teng.add(flat_f, center) on teng[unit]
-        parts[:, 1..2] = teng.mul_add(high, down, exact) on teng[unit]
-        high[:] = teng.sub(parts[:, 1..2], exact) on teng[unit]
-        low[:] = teng.mul_add(high, up, flat_f) on teng[unit]
-        parts[:, ..1] = teng.add(low, exact) on teng[unit]
-    } else {
-        parts[:, ..1] = teng.add(flat_f, exact) on teng[unit]
-        parts[:, 1..2] = teng.sub(exact, exact) on teng[unit]
-    }
+# Converts `id_count` fp32 ids to s32 using `parts`.
+def pack_ids_reuse(out_s32, flat_f, parts, id_count, sf, unit) {
+    parts[:, ..1] = teng.add(flat_f, sf[6..7]) on teng[unit]
     let halves = bf16[2 * id_count, 2] of parts
     let out_b = bf16[2 * id_count] of out_s32
-    out_b[:] = dau.pack(halves[:, ..1])
+    out_b[:] = dau.pack(halves[:, ..1]) on dau[unit]
 }
 
-# The scores of some rows, and the values that the picks compare
-def prepare(x, y, start, count, size, one, huge, unit) {
-    limits = load limit_words
-    minus = load minus_value
-    if fp32_scores == 1 {
-        load_rows(y, scores, start, count, size)
+# Converts `id_count` fp32 ids (< 65536) to s32.
+def pack_ids_narrow(out_s32, flat_f, id_count, sf, unit) {
+    buffer parts fp32[id_count, 2]
+    parts[:, 1..2] = teng.sub(sf[6..7], sf[6..7]) on teng[unit]
+    pack_ids_reuse(out_s32, flat_f, parts, id_count, sf, unit)
+}
+
+# Converts `id_count` (multiple of 8) non-negative fp32 ids to s32.
+def pack_ids(out_s32, flat_f, id_count, sf, unit) {
+    if wide_id {
+        buffer parts fp32[id_count, 2]
+        buffer high fp32[id_count, 1]
+        buffer low fp32[id_count, 1]
+        high[:] = teng.add(flat_f, sf[12..13]) on teng[unit]
+        parts[:, 1..2] = teng.mul_add(high, sf[13..14], sf[6..7]) on teng[unit]
+        high[:] = teng.sub(parts[:, 1..2], sf[6..7]) on teng[unit]
+        low[:] = teng.mul_add(high, sf[14..15], flat_f) on teng[unit]
+        parts[:, ..1] = teng.add(low, sf[6..7]) on teng[unit]
+        let halves = bf16[2 * id_count, 2] of parts
+        let out_b = bf16[2 * id_count] of out_s32
+        out_b[:] = dau.pack(halves[:, ..1]) on dau[unit]
     } else {
-        buffer narrow bf16[size, div_ceil(width, 16) * 16]
-        load_rows(narrow, scores, start, count, size)
-        y[:, ..width] = teng.mul(narrow[:, ..width], one) on teng[unit]
+        pack_ids_narrow(out_s32, flat_f, id_count, sf, unit)
     }
-    if act > 0 {
-        apply_act(y, size, one, unit)
-    }
-    buffer least fp32[8]
-    least[:] = teng.mul(huge, minus) on teng[unit]
-    if biased == 1 {
-        shift = load bias
-        if fp32_sums == 1 {
-            x[:, ..width] = teng.add(y[:, ..width], shift) on teng[unit]
-        } else {
-            buffer sums bf16[size, div_ceil(width, 16) * 16]
-            sums[:, ..width] = teng.add(y[:, ..width], shift) on teng[unit]
-            x[:, ..width] = teng.mul(sums[:, ..width], one) on teng[unit]
+}
+
+# Stage 1: fills `peaks[g]` in bounded row sub-blocks.
+def chunk_stage1(peaks, sc_in, row0, own, sf, shift, acf, exp2) {
+    let groups = 4
+    let n_chunks = width / chunk_c
+    let sub_parts = (own >= 64 && own % 16 == 0) * 2 + (1 - (own >= 64 && own % 16 == 0)) * 1
+    let sub_r = own / sub_parts
+    let nc_sub = sub_r * n_chunks
+    buffer x[groups] fp32[sub_r, width]
+    let nr_r = (1 - fp32_scores) * sub_r + fp32_scores
+    buffer narrow[groups] bf16[nr_r, width]
+    let sm_r = biased * (1 - fp32_sums) * sub_r + (1 - biased * (1 - fp32_sums))
+    buffer sums[groups] bf16[sm_r, width]
+    buffer rm8[groups] fp32[nc_sub, 8]
+    buffer re4[groups] fp32[nc_sub, 4]
+    buffer ro4[groups] fp32[nc_sub, 4]
+    buffer rm4[groups] fp32[nc_sub, 4]
+    buffer re2[groups] fp32[nc_sub, 2]
+    buffer ro2[groups] fp32[nc_sub, 2]
+    buffer rm2[groups] fp32[nc_sub, 2]
+    buffer re1[groups] fp32[nc_sub, 1]
+    buffer ro1[groups] fp32[nc_sub, 1]
+    for h in 0..sub_parts {
+        for g in 0..groups {
+            let r0 = row0 + g * own + h * sub_r
+            if fp32_scores == 1 {
+                x[g][:] = load sc_in[r0..+sub_r, :] on sdma[g % 2]
+            } else {
+                narrow[g][:] = load sc_in[r0..+sub_r, :] on sdma[g % 2]
+                x[g][:] = teng.mul(narrow[g], sf[..1]) on teng[g]
+            }
+            if act > 0 {
+                apply_act_slice(x[g], sub_r, width, sf, acf, exp2, g)
+            }
+            if biased == 1 {
+                if fp32_sums == 1 {
+                    x[g][:] = teng.add(x[g], shift) on teng[g]
+                } else {
+                    sums[g][:] = teng.add(x[g], shift) on teng[g]
+                    x[g][:] = teng.mul(sums[g], sf[..1]) on teng[g]
+                }
+                x[g][:] = teng.min(x[g], sf[4..5]) on teng[g]
+                x[g][:] = teng.max(x[g], sf[15..16]) on teng[g]
+            } else {
+                if act != 1 {
+                    x[g][:] = teng.min(x[g], sf[4..5]) on teng[g]
+                    x[g][:] = teng.max(x[g], sf[15..16]) on teng[g]
+                }
+            }
+            let x_chunks = fp32[nc_sub, chunk_c] of x[g]
+            let p_flat = fp32[nc_sub, 1] of peaks[g][h * sub_r..+sub_r, :]
+            reduce_max_buf(p_flat, x_chunks, chunk_c, rm8[g], re4[g], ro4[g], rm4[g], re2[g], ro2[g], rm2[g], re1[g], ro1[g], g)
         }
-        x[:] = teng.min(x, fp32[1, columns] of limits) on teng[unit]
-        # This also sets the columns after the last score.
-        y[:] = teng.min(y, fp32[1, columns] of limits) on teng[unit]
-        y[:] = teng.max(y, fp32[1] of least[..1]) on teng[unit]
-    } else {
-        x[:] = teng.min(y, fp32[1, columns] of limits) on teng[unit]
     }
-    if empty_zero == 0 {
-        # A score of -inf stays larger than a pick.
-        half = load half_value
-        least[:] = teng.mul(least, half) on teng[unit]
-    }
-    x[:] = teng.max(x, fp32[1] of least[..1]) on teng[unit]
 }
 
-for block in 0..div_ceil(batch, rows) {
-    let begin = block * rows
-    let here = min(rows, batch - begin)
-    let start = begin + core * here / cores
-    let count = begin + (core + 1) * here / cores - start
-    segment {
-        if count > 0 {
-            # The reductions of a unit need 2 to 8 rows.
-            let size = max(count, 2)
-            let groups = div_ceil(size, 8)
-            let most = div_ceil(size, groups)
-            let dual = groups <= 2 && lean == 0
-            let id_count = div_ceil(most * picks, beat) * beat
-            one = load one_value
-            huge = load huge_value
-            twice = load twice_value
-            # Each unit has its own buffers, so no unit waits.
-            buffer x[groups] fp32[most, columns]
-            buffer y[groups] fp32[most, columns]
-            buffer got[groups] fp32[most, picks_pad, beat]
-            buffer shares[groups] fp32[most, picks_pad]
-            buffer ids_raw[groups] fp32[id_count, beat]
-            buffer out_s32[groups] s32[id_count]
-            for g in 0..groups {
-                let from = g * size / groups
-                let own = (g + 1) * size / groups - from
-                let u1 = g + groups * dual
-                prepare(x[g][..own, :], y[g][..own, :], start + from, min(own, count), own, one, huge, g)
-                if mode > 0 && picks < picks_pad {
-                    if mode == 2 {
-                        minus = load minus_value
-                        got[g][..own, picks..picks_pad, :] = teng.mul(twice, minus) on teng[u1]
+# One pick iteration inside `segment until` for chunked top-k.
+def chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, bias_chunks, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2) {
+    let groups = 4
+    let n_chunks = width / chunk_c
+    let p_slots = max(picks - 1, 1)
+    let left_c = chunk_c_vec[..1, :]
+    let ramp_c = chunk_c_vec[1..2, :]
+    buffer top_g[groups] fp32[own, 1]
+    buffer low_g[groups] fp32[own, 1]
+    buffer win_g_f[groups] fp32[own, 1]
+    buffer chunk_ord_f[groups] fp32[own, 1]
+    buffer chunk_ord_s32[groups] s32[own]
+    buffer win_g_s32[groups] s32[own]
+    buffer r_m8[groups] fp32[own, 8]
+    buffer r_e4[groups] fp32[own, 4]
+    buffer r_o4[groups] fp32[own, 4]
+    buffer r_m4[groups] fp32[own, 4]
+    buffer r_e2[groups] fp32[own, 2]
+    buffer r_o2[groups] fp32[own, 2]
+    buffer r_m2[groups] fp32[own, 2]
+    buffer r_e1[groups] fp32[own, 1]
+    buffer r_o1[groups] fp32[own, 1]
+    buffer d_g[groups] fp32[own, n_chunks]
+    buffer key_g[groups] fp32[own, n_chunks]
+    buffer win_x[groups] fp32[own, chunk_c]
+    let y_own = biased * own + (1 - biased) * 1
+    buffer win_y[groups] fp32[y_own, chunk_c]
+    buffer win_b[groups] fp32[y_own, chunk_c]
+    let wn_own = (1 - fp32_scores) * own + fp32_scores
+    buffer wn_buf[groups] bf16[wn_own, chunk_c]
+    let wb_own = biased * (1 - fp32_bias) * own + (1 - biased * (1 - fp32_bias))
+    buffer wb_buf[groups] bf16[wb_own, chunk_c]
+    let ws_own = biased * (1 - fp32_sums) * own + (1 - biased * (1 - fp32_sums))
+    buffer ws_buf[groups] bf16[ws_own, chunk_c]
+    buffer d_c[groups] fp32[own, chunk_c]
+    buffer key_c[groups] fp32[own, chunk_c]
+    buffer d_out_c[groups] fp32[own, chunk_c]
+    buffer global_c[groups] fp32[own, chunk_c]
+    buffer base_col[groups] fp32[own, 1]
+    buffer low_c[groups] fp32[own, 1]
+    buffer col_f[groups] fp32[own, 1]
+    buffer new_peak[groups] fp32[own, 1]
+    buffer some[groups] fp32[own, 1]
+    buffer part[groups] fp32[own, 1]
+    buffer diff_w[groups] fp32[own, 1]
+    buffer reg_tmp[groups] fp32[p_slots, own, 1]
+    for g in 0..groups {
+        let rb = row_base[g * own..+own, :]
+        reduce_max_buf(top_g[g], peaks[g], n_chunks, r_m8[g], r_e4[g], r_o4[g], r_m4[g], r_e2[g], r_o2[g], r_m2[g], r_e1[g], r_o1[g], g)
+        d_g[g][:] = teng.sub(top_g[g], peaks[g]) on teng[g]
+        d_g[g][:] = teng.mul_min(d_g[g], sf[4..5], sf[..1]) on teng[g]
+        key_g[g][:] = teng.mul_sub(d_g[g], left_g, left_g) on teng[g]
+        reduce_min_buf(low_g[g], key_g[g], n_chunks, r_m8[g], r_e4[g], r_o4[g], r_m4[g], r_e2[g], r_o2[g], r_m2[g], r_e1[g], r_o1[g], g)
+        win_g_f[g][:] = teng.add(low_g[g], csf[..1]) on teng[g]
+        chunk_ord_f[g][:] = teng.add(rb, win_g_f[g]) on teng[g]
+        pack_ids_reuse(chunk_ord_s32[g], chunk_ord_f[g], id_parts[g], own, sf, g)
+        if biased == 1 {
+            pack_ids_reuse(win_g_s32[g], win_g_f[g], id_parts[g], own, sf, g)
+        }
+    }
+    for g in 0..groups {
+        if fp32_scores == 1 {
+            if biased == 1 {
+                win_y[g][:] = load sc_chunks[chunk_ord_s32[g], :] on sdma[g % 2]
+            } else {
+                win_x[g][:] = load sc_chunks[chunk_ord_s32[g], :] on sdma[g % 2]
+            }
+        } else {
+            wn_buf[g][:] = load sc_chunks[chunk_ord_s32[g], :] on sdma[g % 2]
+            if biased == 1 {
+                win_y[g][:] = teng.mul(wn_buf[g], sf[..1]) on teng[g]
+            } else {
+                win_x[g][:] = teng.mul(wn_buf[g], sf[..1]) on teng[g]
+            }
+        }
+        if biased == 1 {
+            if fp32_bias == 1 {
+                win_b[g][:] = load bias_chunks[win_g_s32[g], :] on sdma[(g + 1) % 2]
+            } else {
+                wb_buf[g][:] = load bias_chunks[win_g_s32[g], :] on sdma[(g + 1) % 2]
+                win_b[g][:] = teng.mul(wb_buf[g], sf[..1]) on teng[g]
+            }
+        }
+    }
+    for g in 0..groups {
+        if act > 0 {
+            if biased == 1 {
+                apply_act_slice(win_y[g], own, chunk_c, sf, acf, exp2, g)
+            } else {
+                apply_act_slice(win_x[g], own, chunk_c, sf, acf, exp2, g)
+            }
+        }
+        if biased == 1 {
+            if fp32_sums == 1 {
+                win_x[g][:] = teng.add(win_y[g], win_b[g]) on teng[g]
+            } else {
+                ws_buf[g][:] = teng.add(win_y[g], win_b[g]) on teng[g]
+                win_x[g][:] = teng.mul(ws_buf[g], sf[..1]) on teng[g]
+            }
+            win_x[g][:] = teng.min(win_x[g], sf[4..5]) on teng[g]
+            win_x[g][:] = teng.max(win_x[g], sf[15..16]) on teng[g]
+            if act != 1 {
+                win_y[g][:] = teng.min(win_y[g], sf[4..5]) on teng[g]
+                win_y[g][:] = teng.max(win_y[g], sf[15..16]) on teng[g]
+            }
+        } else {
+            if act != 1 {
+                win_x[g][:] = teng.min(win_x[g], sf[4..5]) on teng[g]
+                win_x[g][:] = teng.max(win_x[g], sf[15..16]) on teng[g]
+            }
+        }
+        base_col[g][:] = teng.mul(win_g_f[g], csf[1..2]) on teng[g]
+        if picks > 1 {
+            global_c[g][:] = teng.add(base_col[g], ramp_c) on teng[g]
+            d_c[g][:] = teng.sub(global_c[g], id_reg[g][0, :, :]) on teng[g]
+            key_c[g][:] = teng.mul_min(d_c[g], d_c[g], sf[..1]) on teng[g]
+            for p in 1..picks - 1 {
+                d_c[g][:] = teng.sub(global_c[g], id_reg[g][p, :, :]) on teng[g]
+                key_c[g][:] = teng.mul_min(d_c[g], d_c[g], key_c[g]) on teng[g]
+            }
+            key_c[g][:] = teng.mul_sub(key_c[g], sf[5..6], sf[4..5]) on teng[g]
+            win_x[g][:] = teng.min(win_x[g], key_c[g]) on teng[g]
+        }
+        d_c[g][:] = teng.sub(top_g[g], win_x[g]) on teng[g]
+        d_c[g][:] = teng.mul_min(d_c[g], sf[4..5], sf[..1]) on teng[g]
+        key_c[g][:] = teng.mul_sub(d_c[g], left_c, left_c) on teng[g]
+        reduce_min_buf(low_c[g], key_c[g], chunk_c, r_m8[g], r_e4[g], r_o4[g], r_m4[g], r_e2[g], r_o2[g], r_m2[g], r_e1[g], r_o1[g], g)
+        col_f[g][:] = teng.add(low_c[g], csf[1..2]) on teng[g]
+        col_f[g][:] = teng.add(base_col[g], col_f[g]) on teng[g]
+        if picks > 1 || (mode > 0 && biased == 1) {
+            d_out_c[g][:] = teng.sub(key_c[g], low_c[g]) on teng[g]
+        }
+        if picks > 1 {
+            d_c[g][:] = teng.mul_sub(d_out_c[g], sf[5..6], sf[4..5]) on teng[g]
+            win_x[g][:] = teng.min(win_x[g], d_c[g]) on teng[g]
+            reduce_max_buf(new_peak[g], win_x[g], chunk_c, r_m8[g], r_e4[g], r_o4[g], r_m4[g], r_e2[g], r_o2[g], r_m2[g], r_e1[g], r_o1[g], g)
+            d_g[g][:] = teng.sub(key_g[g], low_g[g]) on teng[g]
+            d_g[g][:] = teng.mul_min(d_g[g], sf[4..5], sf[..1]) on teng[g]
+            key_g[g][:] = teng.sub(sf[..1], d_g[g]) on teng[g]
+            peaks[g][:] = teng.mul(peaks[g], d_g[g]) on teng[g]
+            peaks[g][:] = teng.mul_add(new_peak[g], key_g[g], peaks[g]) on teng[g]
+        }
+        if write_ids == 1 || (mode > 0 && empty_zero == 1) {
+            some[g][:] = teng.add(top_g[g], sf[4..5]) on teng[g]
+            some[g][:] = teng.min(some[g], sf[..1]) on teng[g]
+        }
+        if write_ids == 1 || picks > 1 {
+            if picks > 1 {
+                reg_tmp[g][:] = teng.mul(id_reg[g][..picks - 1, :, :], sf[..1]) on teng[g]
+                id_reg[g][1..picks, :, :] = teng.mul(reg_tmp[g], sf[..1]) on teng[g]
+            }
+            if write_ids == 1 {
+                diff_w[g][:] = teng.sub(col_f[g], sf[7..8]) on teng[g]
+                id_reg[g][0, :, :] = teng.mul_add(diff_w[g], some[g], sf[7..8]) on teng[g]
+            } else {
+                id_reg[g][0, :, :] = teng.mul(col_f[g], sf[..1]) on teng[g]
+            }
+        }
+        if mode > 0 {
+            if picks > 1 {
+                reg_tmp[g][:] = teng.mul(got_reg[g][..picks - 1, :, :], sf[..1]) on teng[g]
+                got_reg[g][1..picks, :, :] = teng.mul(reg_tmp[g], sf[..1]) on teng[g]
+            }
+            if biased == 1 {
+                d_c[g][:] = teng.mul_sub(d_out_c[g], sf[5..6], win_y[g]) on teng[g]
+                reduce_min_buf(part[g], d_c[g], chunk_c, r_m8[g], r_e4[g], r_o4[g], r_m4[g], r_e2[g], r_o2[g], r_m2[g], r_e1[g], r_o1[g], g)
+                if mode == 2 {
+                    part[g][:] = teng.mul(part[g], sf[2..3]) on teng[g]
+                }
+                if empty_zero == 1 {
+                    got_reg[g][0, :, :] = teng.mul(part[g], some[g]) on teng[g]
+                } else {
+                    got_reg[g][0, :, :] = teng.mul(part[g], sf[..1]) on teng[g]
+                }
+            } else {
+                if empty_zero == 1 {
+                    got_reg[g][0, :, :] = teng.mul(top_g[g], some[g]) on teng[g]
+                } else {
+                    got_reg[g][0, :, :] = teng.mul(top_g[g], sf[..1]) on teng[g]
+                }
+            }
+        }
+    }
+}
+
+# Chunked epilogue: packs ids, computes shares, stores outputs.
+def chunk_epilogue(got_reg, id_reg, row0, own, sf, exp2) {
+    let groups = 4
+    let id_count = div_ceil(own * picks, beat) * beat
+    buffer got[groups] fp32[own, picks_pad, beat]
+    buffer shares[groups] fp32[own, picks_pad]
+    buffer ids_raw[groups] fp32[id_count, beat]
+    buffer out_s32[groups] s32[id_count]
+    for g in 0..groups {
+        if write_ids == 1 {
+            let ids_f = fp32[own, picks, beat] of ids_raw[g][..own * picks, :]
+            for i in 0..picks {
+                ids_f[:, i, :] = teng.mul(id_reg[g][picks - 1 - i, :, :], sf[..1]) on teng[g]
+            }
+            ids_flat = dau.pack(ids_raw[g][:, ..1]) on dau[g]
+            pack_ids(out_s32[g], fp32[id_count, 1] of ids_flat, id_count, sf, g)
+        }
+        if mode > 0 {
+            for i in 0..picks {
+                got[g][:, i, :] = teng.mul(got_reg[g][picks - 1 - i, :, :], sf[..1]) on teng[g]
+            }
+            if picks < picks_pad {
+                if mode == 2 {
+                    got[g][:, picks..picks_pad, :] = teng.mul(sf[5..6], sf[2..3]) on teng[g]
+                } else {
+                    got[g][:, picks..picks_pad, :] = teng.mul(sf[1..2], sf[..1]) on teng[g]
+                }
+            }
+            let g_flat = fp32[own * picks_pad, beat] of got[g]
+            g_packed = dau.pack(g_flat[:, ..1]) on dau[g]
+            let g_vec = fp32[own, picks_pad] of g_packed
+            share(shares[g], g_vec, own, sf, exp2, g)
+        }
+    }
+    for g in 0..groups {
+        let to = row0 + g * own
+        if mode > 0 {
+            if fp32_gates == 1 {
+                gates[to..+own, :] = store shares[g][:, ..picks] on sdma[g % 2]
+            } else {
+                buffer narrow bf16[own, div_ceil(picks, 16) * 16]
+                narrow[:, ..picks] = teng.mul(shares[g][:, ..picks], sf[..1]) on teng[g]
+                gates[to..+own, :] = store narrow[:, ..picks] on sdma[g % 2]
+            }
+        }
+        if write_ids == 1 {
+            let own_ids = s32[own, picks] of out_s32[g][..own * picks]
+            ids[to..+own, :] = store own_ids on sdma[(g + 1) % 2]
+        }
+    }
+}
+
+# Dispatches typed views into `chunk_pick_step` at `row0`.
+def dispatch_pick_step(peaks, got_reg, id_reg, id_parts, row0, per_core, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2) {
+    let n_chunks = width / chunk_c
+    let sc_sub = scores[row0..+per_core, :]
+    if fp32_scores == 1 {
+        let sc_chunks = fp32[per_core * n_chunks, chunk_c] of sc_sub
+        if biased == 1 {
+            if fp32_bias == 1 {
+                let bc = fp32[n_chunks, chunk_c] of bias
+                chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, bc, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+            } else {
+                let bc = bf16[n_chunks, chunk_c] of bias
+                chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, bc, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+            }
+        } else {
+            chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, sc_chunks, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+        }
+    } else {
+        let sc_chunks = bf16[per_core * n_chunks, chunk_c] of sc_sub
+        if biased == 1 {
+            if fp32_bias == 1 {
+                let bc = fp32[n_chunks, chunk_c] of bias
+                chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, bc, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+            } else {
+                let bc = bf16[n_chunks, chunk_c] of bias
+                chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, bc, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+            }
+        } else {
+            chunk_pick_step(peaks, got_reg, id_reg, id_parts, sc_chunks, sc_chunks, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2)
+        }
+    }
+}
+
+# Runs `count` rows at `start` and stores outputs.
+def run_block(sc_in, gt_out, id_out, start, count, sf, falling, shift, limits, acf, exp2) {
+    # The reductions of a unit need 2 to 8 rows.
+    let size = max(count, 2)
+    let base_g = div_ceil(size, 8)
+    let split_g = min(4, max(base_g, size / 2))
+    let do_sr = split_rows == 1 && size >= 4
+    let groups = do_sr * split_g + (1 - do_sr) * base_g
+    let most = div_ceil(size, groups)
+    let dual = groups <= 2 && lean == 0
+    let id_count = div_ceil(most * picks, beat) * beat
+    let use_fold = groups == 1 && count == 1 && fold_row == 1 && columns % (2 * parts * beat) == 0
+    let use_parts = groups == 1 && parts == 2 && width == columns && columns % (2 * beat) == 0 && (use_fold == 0 || columns % (4 * beat) == 0)
+    let use_split = use_fold || use_parts
+    let np = 1 + use_parts
+    let x_rows = use_fold * 1 + (1 - use_fold) * most
+    let part_c = columns / np
+    let y_rows = biased * x_rows + (1 - biased) * 1
+    let y_cols = biased * part_c + (1 - biased) * beat
+    buffer got[groups] fp32[most, picks_pad, beat]
+    buffer shares[groups] fp32[most, picks_pad]
+    buffer ids_raw[groups] fp32[id_count, beat]
+    buffer out_s32[groups] s32[id_count]
+    if use_split {
+        buffer xp[np] fp32[x_rows, part_c]
+        buffer yp[np] fp32[y_rows, y_cols]
+        let u_step = 1 + (lean == 0)
+        for p in 0..np {
+            let col0 = p * part_c
+            let w_len = use_parts * part_c + (1 - use_parts) * width
+            prepare_slice(xp[p], yp[p], sc_in, shift, limits, start, count, x_rows, col0, w_len, part_c, sf, acf, exp2, p * u_step, p % 2)
+        }
+        if mode > 0 {
+            let u1 = 1 - lean
+            if use_fold {
+                # Zero the dummy second row so share() reduces cleanly.
+                got[0][1..2, :, :] = teng.mul(sf[1..2], sf[..1]) on teng[u1]
+            }
+            if picks < picks_pad {
+                if mode == 2 {
+                    got[0][..size, picks..picks_pad, :] = teng.mul(sf[5..6], sf[2..3]) on teng[u1]
+                } else {
+                    got[0][..size, picks..picks_pad, :] = teng.mul(sf[1..2], sf[..1]) on teng[u1]
+                }
+            }
+        }
+        let ids_f = fp32[most, picks, beat] of ids_raw[0][..most * picks, :]
+        pick_split(xp, yp, got[0][..size, :, :], ids_f[..size, :, :], size, sf, falling, np, use_fold * 1)
+        let u1 = 1 - lean
+        if write_ids == 1 {
+            ids_flat = dau.pack(ids_raw[0][:, ..1]) on dau[u1]
+            pack_ids(out_s32[0], fp32[id_count, 1] of ids_flat, id_count, sf, u1)
+        }
+        if mode > 0 {
+            let g_flat = fp32[most * picks_pad, beat] of got[0]
+            g_packed = dau.pack(g_flat[:, ..1]) on dau[0]
+            let g_vec = fp32[most, picks_pad] of g_packed
+            share(shares[0][..size, :], g_vec[..size, :], size, sf, exp2, 0)
+        }
+    } else {
+        buffer x[groups] fp32[most, columns]
+        buffer y[groups] fp32[y_rows, y_cols]
+        for g in 0..groups {
+            let from = g * size / groups
+            let own = (g + 1) * size / groups - from
+            let u1 = g + groups * dual
+            prepare_slice(x[g][..own, :], y[g][..biased * own + (1 - biased), :], sc_in, shift, limits, start + from, min(own, count), own, 0, width, columns, sf, acf, exp2, g, g % 2)
+            if mode > 0 && picks < picks_pad {
+                if mode == 2 {
+                    got[g][..own, picks..picks_pad, :] = teng.mul(sf[5..6], sf[2..3]) on teng[u1]
+                } else {
+                    got[g][..own, picks..picks_pad, :] = teng.mul(sf[1..2], sf[..1]) on teng[u1]
+                }
+            }
+        }
+        for g in 0..groups {
+            let own = (g + 1) * size / groups - g * size / groups
+            let u1 = g + groups * dual
+            let ids_f = fp32[most, picks, beat] of ids_raw[g][..most * picks, :]
+            pick(x[g][..own, :], y[g][..biased * own + (1 - biased), :], got[g][..own, :, :], ids_f[..own, :, :], own, sf, falling, g, u1)
+            if write_ids == 1 {
+                ids_flat = dau.pack(ids_raw[g][:, ..1]) on dau[u1]
+                pack_ids(out_s32[g], fp32[id_count, 1] of ids_flat, id_count, sf, u1)
+            }
+            if mode > 0 {
+                let g_flat = fp32[most * picks_pad, beat] of got[g]
+                g_packed = dau.pack(g_flat[:, ..1]) on dau[g]
+                let g_vec = fp32[most, picks_pad] of g_packed
+                share(shares[g][..own, :], g_vec[..own, :], own, sf, exp2, g)
+            }
+        }
+    }
+    for g in 0..groups {
+        let from = g * size / groups
+        let here = min((g + 1) * size / groups - from, count)
+        let to = start + from
+        if mode > 0 {
+            if fp32_gates == 1 {
+                gt_out[to..+here, :] = store shares[g][..here, ..picks]
+            } else {
+                buffer narrow bf16[here, div_ceil(picks, 16) * 16]
+                narrow[:, ..picks] = teng.mul(shares[g][..here, ..picks], sf[..1]) on teng[g]
+                gt_out[to..+here, :] = store narrow[:, ..picks]
+            }
+        }
+        if write_ids == 1 {
+            let own = s32[here, picks] of out_s32[g][..here * picks]
+            id_out[to..+here, :] = store own
+        }
+    }
+}
+
+# Runs one looped in-OCM pass of `per_core` rows.
+def run_loop_block(sc_p, per_core, pass, sf, falling, shift, limits, acf, exp2) {
+    if mode > 0 {
+        if fp32_gates == 1 {
+            let gt_p = fp32[per_core, picks] at gates + pass[1]
+            if write_ids == 1 {
+                let id_p = s32[per_core, picks] at ids + pass[2]
+                run_block(sc_p, gt_p, id_p, 0, per_core, sf, falling, shift, limits, acf, exp2)
+            } else {
+                run_block(sc_p, gt_p, sc_p, 0, per_core, sf, falling, shift, limits, acf, exp2)
+            }
+        } else {
+            let gt_p = bf16[per_core, picks] at gates + pass[1]
+            if write_ids == 1 {
+                let id_p = s32[per_core, picks] at ids + pass[2]
+                run_block(sc_p, gt_p, id_p, 0, per_core, sf, falling, shift, limits, acf, exp2)
+            } else {
+                run_block(sc_p, gt_p, sc_p, 0, per_core, sf, falling, shift, limits, acf, exp2)
+            }
+        }
+    } else {
+        let id_p = s32[per_core, picks] at ids + pass[2]
+        run_block(sc_p, sc_p, id_p, 0, per_core, sf, falling, shift, limits, acf, exp2)
+    }
+}
+
+# Loads optional `exp2_table` and `act_words` once for single-segment execution.
+def with_exp(start, count, sf, falling, shift, limits, dummy_s) {
+    if act > 0 {
+        ac = load act_words
+        exp2 = load exp2_table
+        if mode > 0 {
+            if write_ids == 1 {
+                run_block(scores, gates, ids, start, count, sf, falling, shift, limits, fp32[8] of ac, exp2)
+            } else {
+                run_block(scores, gates, scores, start, count, sf, falling, shift, limits, fp32[8] of ac, exp2)
+            }
+        } else {
+            run_block(scores, scores, ids, start, count, sf, falling, shift, limits, fp32[8] of ac, exp2)
+        }
+    } else {
+        if mode == 2 {
+            exp2 = load exp2_table
+            if write_ids == 1 {
+                run_block(scores, gates, ids, start, count, sf, falling, shift, limits, dummy_s, exp2)
+            } else {
+                run_block(scores, gates, scores, start, count, sf, falling, shift, limits, dummy_s, exp2)
+            }
+        } else {
+            if mode > 0 {
+                if write_ids == 1 {
+                    run_block(scores, gates, ids, start, count, sf, falling, shift, limits, dummy_s, dummy_s)
+                } else {
+                    run_block(scores, gates, scores, start, count, sf, falling, shift, limits, dummy_s, dummy_s)
+                }
+            } else {
+                run_block(scores, scores, ids, start, count, sf, falling, shift, limits, dummy_s, dummy_s)
+            }
+        }
+    }
+}
+
+# Loads optional `limit_words` once for single-segment execution.
+def with_limits(start, count, sf, falling, shift, dummy_s) {
+    if width < columns {
+        limits = load limit_words
+        with_exp(start, count, sf, falling, shift, limits, dummy_s)
+    } else {
+        with_exp(start, count, sf, falling, shift, dummy_s, dummy_s)
+    }
+}
+
+if chunked {
+    let groups = 4
+    let per_core = rows / cores
+    let own = per_core / groups
+    let n_chunks = width / chunk_c
+    let need_exp = act > 0 || mode == 2
+    let p_tbl = s32[picks + 1, 8] of pick_words
+    let b_bytes = biased * div_ceil(width * (2 + 2 * fp32_bias), 32) * 32 + (1 - biased) * 32
+    let base_len = batch / cores
+    let rem_len = batch % cores
+    let core_start = core * base_len + min(core, rem_len)
+    let core_len = base_len + (core < rem_len)
+    for rp in 0..chunk_passes {
+        let row0 = core_start + min(rp * per_core, core_len - per_core)
+        if need_exp {
+            segment {
+                keep buffer p_step s32[8]
+                keep buffer sc_keep s32[16]
+                keep buffer ac_keep s32[8]
+                keep buffer cs_keep s32[8]
+                keep buffer lg_keep s32[n_chunks]
+                keep buffer cc_keep s32[2 * chunk_c]
+                keep buffer rb_keep s32[per_core]
+                keep buffer peaks[groups] fp32[own, n_chunks]
+                keep buffer got_reg[groups] fp32[picks, own, 1]
+                keep buffer id_reg[groups] fp32[picks, own, 1]
+                keep buffer id_parts[groups] fp32[own, 2]
+                keep exp2_keep = load exp2_table
+                p_step[:] = load p_tbl[0, :] on sdma[0]
+                sc_keep[:] = load scalar_words on sdma[1]
+                cs_keep[:] = load chunk_scalar_words on sdma[0]
+                lg_keep[:] = load chunk_g_words on sdma[1]
+                cc_keep[:] = load chunk_c_words on sdma[0]
+                rb_keep[:] = load row_chunk_words on sdma[1]
+                if act > 0 {
+                    ac_keep[:] = load act_words on sdma[0]
+                }
+                let sf = fp32[16] of sc_keep
+                let acf = fp32[8] of ac_keep
+                for g in 0..groups {
+                    id_parts[g][:, 1..2] = teng.sub(sf[6..7], sf[6..7]) on teng[g]
+                    if mode > 0 {
+                        got_reg[g][:] = teng.mul(sf[1..2], sf[..1]) on teng[g]
+                    }
+                    if write_ids == 1 || picks > 1 {
+                        id_reg[g][:] = teng.mul(sf[2..3], sf[..1]) on teng[g]
+                    }
+                }
+                if biased == 1 {
+                    buffer sh_b u8[b_bytes]
+                    if fp32_bias == 1 {
+                        let sh_f = fp32[1, b_bytes / 4] of sh_b
+                        sh_f[:, ..width] = load bias on sdma[1]
+                        chunk_stage1(peaks, scores, row0, own, sf, sh_f[:, ..width], acf, exp2_keep)
                     } else {
-                        zero = load zero_value
-                        got[g][..own, picks..picks_pad, :] = teng.mul(zero, one) on teng[u1]
+                        let sh_n = bf16[1, b_bytes / 2] of sh_b
+                        sh_n[:, ..width] = load bias on sdma[1]
+                        chunk_stage1(peaks, scores, row0, own, sf, sh_n[:, ..width], acf, exp2_keep)
+                    }
+                } else {
+                    chunk_stage1(peaks, scores, row0, own, sf, acf, acf, exp2_keep)
+                }
+            }
+            segment until p_step[4] {
+                let sf = fp32[16] of sc_keep
+                let acf = fp32[8] of ac_keep
+                let csf = fp32[8] of cs_keep
+                let left_g = fp32[1, n_chunks] of lg_keep
+                let chunk_c_vec = fp32[2, chunk_c] of cc_keep
+                let row_base = fp32[per_core, 1] of rb_keep
+                dispatch_pick_step(peaks, got_reg, id_reg, id_parts, row0, per_core, own, sf, csf, left_g, chunk_c_vec, row_base, acf, exp2_keep)
+                let next = s32[8] at p_tbl + p_step[0]
+                p_step[:] = load next on sdma[0]
+            }
+            segment {
+                let sf = fp32[16] of sc_keep
+                chunk_epilogue(got_reg, id_reg, row0, own, sf, exp2_keep)
+            }
+        } else {
+            segment {
+                keep buffer p_step s32[8]
+                keep buffer sc_keep s32[16]
+                keep buffer cs_keep s32[8]
+                keep buffer lg_keep s32[n_chunks]
+                keep buffer cc_keep s32[2 * chunk_c]
+                keep buffer rb_keep s32[per_core]
+                keep buffer peaks[groups] fp32[own, n_chunks]
+                keep buffer got_reg[groups] fp32[picks, own, 1]
+                keep buffer id_reg[groups] fp32[picks, own, 1]
+                keep buffer id_parts[groups] fp32[own, 2]
+                p_step[:] = load p_tbl[0, :] on sdma[0]
+                sc_keep[:] = load scalar_words on sdma[1]
+                cs_keep[:] = load chunk_scalar_words on sdma[0]
+                lg_keep[:] = load chunk_g_words on sdma[1]
+                cc_keep[:] = load chunk_c_words on sdma[0]
+                rb_keep[:] = load row_chunk_words on sdma[1]
+                let sf = fp32[16] of sc_keep
+                for g in 0..groups {
+                    id_parts[g][:, 1..2] = teng.sub(sf[6..7], sf[6..7]) on teng[g]
+                    if mode > 0 {
+                        got_reg[g][:] = teng.mul(sf[1..2], sf[..1]) on teng[g]
+                    }
+                    if write_ids == 1 || picks > 1 {
+                        id_reg[g][:] = teng.mul(sf[2..3], sf[..1]) on teng[g]
+                    }
+                }
+                if biased == 1 {
+                    buffer sh_b u8[b_bytes]
+                    if fp32_bias == 1 {
+                        let sh_f = fp32[1, b_bytes / 4] of sh_b
+                        sh_f[:, ..width] = load bias on sdma[1]
+                        chunk_stage1(peaks, scores, row0, own, sf, sh_f[:, ..width], sf, sf)
+                    } else {
+                        let sh_n = bf16[1, b_bytes / 2] of sh_b
+                        sh_n[:, ..width] = load bias on sdma[1]
+                        chunk_stage1(peaks, scores, row0, own, sf, sh_n[:, ..width], sf, sf)
+                    }
+                } else {
+                    chunk_stage1(peaks, scores, row0, own, sf, sf, sf, sf)
+                }
+            }
+            segment until p_step[4] {
+                let sf = fp32[16] of sc_keep
+                let csf = fp32[8] of cs_keep
+                let left_g = fp32[1, n_chunks] of lg_keep
+                let chunk_c_vec = fp32[2, chunk_c] of cc_keep
+                let row_base = fp32[per_core, 1] of rb_keep
+                dispatch_pick_step(peaks, got_reg, id_reg, id_parts, row0, per_core, own, sf, csf, left_g, chunk_c_vec, row_base, sf, sf)
+                let next = s32[8] at p_tbl + p_step[0]
+                p_step[:] = load next on sdma[0]
+            }
+            segment {
+                let sf = fp32[16] of sc_keep
+                chunk_epilogue(got_reg, id_reg, row0, own, sf, sf)
+            }
+        }
+    }
+} else {
+    if looped {
+        let per_core = rows / cores
+        let steps = s32[n_cores * (max_passes + 1), 8] of step_words
+        let need_exp = act > 0 || mode == 2
+        let lim_len = (width < columns) * columns + (1 - (width < columns)) * beat
+        let b_bytes = biased * div_ceil(width * (2 + 2 * fp32_bias), 32) * 32 + (1 - biased) * 32
+        if need_exp {
+            segment {
+                keep buffer pass s32[8]
+                keep buffer sc_keep s32[16]
+                keep buffer fall_keep s32[columns]
+                keep buffer lim_keep s32[lim_len]
+                keep buffer ac_keep s32[8]
+                keep buffer sh_keep u8[b_bytes]
+                keep exp2_keep = load exp2_table
+                pass[:] = load steps[core * (max_passes + 1), :] on sdma[0]
+                sc_keep[:] = load scalar_words on sdma[1]
+                fall_keep[:] = load falling_words on sdma[0]
+                if width < columns {
+                    lim_keep[:] = load limit_words on sdma[1]
+                }
+                if act > 0 {
+                    ac_keep[:] = load act_words on sdma[0]
+                }
+                if biased == 1 {
+                    if fp32_bias == 1 {
+                        let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                        sh_f[:, ..width] = load bias on sdma[1]
+                    } else {
+                        let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                        sh_b[:, ..width] = load bias on sdma[1]
                     }
                 }
             }
-            for g in 0..groups {
-                let own = (g + 1) * size / groups - g * size / groups
-                let u1 = g + groups * dual
-                let ids_f = fp32[most, picks, beat] of ids_raw[g][..most * picks, :]
-                pick(x[g][..own, :], y[g][..own, :], got[g][..own, :, :], ids_f[..own, :, :], own, one, huge, twice, g, u1)
-                if write_ids == 1 {
-                    ids_flat = dau.pack(ids_raw[g][:, ..1])
-                    pack_ids(out_s32[g], fp32[id_count, 1] of ids_flat, id_count, u1)
-                }
-                if mode > 0 {
-                    let g_flat = fp32[most * picks_pad, beat] of got[g]
-                    g_packed = dau.pack(g_flat[:, ..1])
-                    let g_vec = fp32[most, picks_pad] of g_packed
-                    share(shares[g][..own, :], g_vec[..own, :], own, one, huge, g)
-                }
-            }
-            for g in 0..groups {
-                let from = g * size / groups
-                let here = min((g + 1) * size / groups - from, count)
-                let to = start + from
-                if mode > 0 {
-                    if fp32_gates == 1 {
-                        gates[to..+here, :] = store shares[g][..here, ..picks]
+            segment until pass[4] {
+                let sf = fp32[16] of sc_keep
+                let acf = fp32[8] of ac_keep
+                if fp32_scores == 1 {
+                    let sc_p = fp32[per_core, width] at scores + pass[0]
+                    if biased == 1 {
+                        if fp32_bias == 1 {
+                            let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_f[:, ..width], lim_keep, acf, exp2_keep)
+                        } else {
+                            let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_b[:, ..width], lim_keep, acf, exp2_keep)
+                        }
                     } else {
-                        buffer narrow bf16[here, div_ceil(picks, 16) * 16]
-                        narrow[:, ..picks] = teng.mul(shares[g][..here, ..picks], one) on teng[g]
-                        gates[to..+here, :] = store narrow[:, ..picks]
+                        run_loop_block(sc_p, per_core, pass, sf, fall_keep, acf, lim_keep, acf, exp2_keep)
+                    }
+                } else {
+                    let sc_p = bf16[per_core, width] at scores + pass[0]
+                    if biased == 1 {
+                        if fp32_bias == 1 {
+                            let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_f[:, ..width], lim_keep, acf, exp2_keep)
+                        } else {
+                            let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_b[:, ..width], lim_keep, acf, exp2_keep)
+                        }
+                    } else {
+                        run_loop_block(sc_p, per_core, pass, sf, fall_keep, acf, lim_keep, acf, exp2_keep)
                     }
                 }
-                if write_ids == 1 {
-                    let own = s32[here, picks] of out_s32[g][..here * picks]
-                    ids[to..+here, :] = store own
+                let next = s32[8] at steps + pass[3]
+                pass[:] = load next on sdma[0]
+            }
+        } else {
+            segment {
+                keep buffer pass s32[8]
+                keep buffer sc_keep s32[16]
+                keep buffer fall_keep s32[columns]
+                keep buffer lim_keep s32[lim_len]
+                keep buffer sh_keep u8[b_bytes]
+                pass[:] = load steps[core * (max_passes + 1), :] on sdma[0]
+                sc_keep[:] = load scalar_words on sdma[1]
+                fall_keep[:] = load falling_words on sdma[0]
+                if width < columns {
+                    lim_keep[:] = load limit_words on sdma[1]
+                }
+                if biased == 1 {
+                    if fp32_bias == 1 {
+                        let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                        sh_f[:, ..width] = load bias on sdma[1]
+                    } else {
+                        let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                        sh_b[:, ..width] = load bias on sdma[1]
+                    }
+                }
+            }
+            segment until pass[4] {
+                let sf = fp32[16] of sc_keep
+                if fp32_scores == 1 {
+                    let sc_p = fp32[per_core, width] at scores + pass[0]
+                    if biased == 1 {
+                        if fp32_bias == 1 {
+                            let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_f[:, ..width], lim_keep, sf, sf)
+                        } else {
+                            let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_b[:, ..width], lim_keep, sf, sf)
+                        }
+                    } else {
+                        run_loop_block(sc_p, per_core, pass, sf, fall_keep, sf, lim_keep, sf, sf)
+                    }
+                } else {
+                    let sc_p = bf16[per_core, width] at scores + pass[0]
+                    if biased == 1 {
+                        if fp32_bias == 1 {
+                            let sh_f = fp32[1, b_bytes / 4] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_f[:, ..width], lim_keep, sf, sf)
+                        } else {
+                            let sh_b = bf16[1, b_bytes / 2] of sh_keep
+                            run_loop_block(sc_p, per_core, pass, sf, fall_keep, sh_b[:, ..width], lim_keep, sf, sf)
+                        }
+                    } else {
+                        run_loop_block(sc_p, per_core, pass, sf, fall_keep, sf, lim_keep, sf, sf)
+                    }
+                }
+                let next = s32[8] at steps + pass[3]
+                pass[:] = load next on sdma[0]
+            }
+        }
+    } else {
+        let here = batch
+        let start = core * here / cores
+        let count = (core + 1) * here / cores - start
+        segment {
+            if count > 0 {
+                sc = load scalar_words
+                falling = load falling_words
+                let sf = fp32[16] of sc
+                buffer dummy_s fp32[1, 8]
+                if biased == 1 {
+                    shift = load bias
+                    with_limits(start, count, sf, falling, shift, dummy_s)
+                } else {
+                    with_limits(start, count, sf, falling, dummy_s, dummy_s)
                 }
             }
         }
