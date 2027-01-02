@@ -189,7 +189,7 @@ fn tile_kernels_multiply() {
     // The last tiles overlap, and the cores repeat their program.
     let uneven = "rows=5 outputs=80 pass_in=256";
     let joined = "rows=6 outputs=144 pass_in=256 joined=2 row_parts=3 x_units=1 out_ring=1";
-    let single = "rows=3 outputs=640 buffers=2 row_parts=2";
+    let single = "rows=3 outputs=640 buffers=2 row_parts=2 product_shift=3 least_together=0";
     for form in ["bf16", "mxfp4p", "mxfp8p", "nvfp4p"] {
         let pins = Pins::all(named(form).unwrap()).activations(BF16_FORM);
         for (g, steps, kv) in [
