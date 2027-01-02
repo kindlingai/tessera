@@ -116,10 +116,8 @@ include "ids.axk"
 include "constants"
 include "attend_common.axk"
 include "int_math.axk"
-const next_span = teng.fp32(span)
 if window > 0 {
     const win_back = teng.fp32(1.0 * window)
-    const win_reach = teng.fp32(1.0 * (window + span))
 }
 if ring_kv == 1 {
     const ring_f = teng.fp32(1.0 * context)
@@ -399,7 +397,7 @@ if picked == 0 {
         let all = div_ceil(n, 8) * 8
         let set_lines = max(n, own * max(0, 2 - n))
         let blocks = max(div_ceil(keys, span), 2)
-        let numbers = div_ceil(max(max(max(span, slots), blocks), has_rel * max(rel_w, rows)), 128) * 128
+        let numbers = div_ceil(max(max(max(span, slots), blocks, products + 1), has_rel * max(rel_w, rows)), 128) * 128
         let ring_all = all * ring_kv + (1 - ring_kv)
         segment {
             keep buffer queries bf16[own, n, k_width]
@@ -413,7 +411,7 @@ if picked == 0 {
             keep buffer weight fp32[lines, 1]
             keep buffer values fp32[lines, out_width]
             keep buffer pos_mod fp32[ring_all, 1]
-            keep buffer pos_lim fp32[ring_all, 1]
+            keep buffer pos_lim fp32[all, 1]
             keep buffer ramp_col fp32[128 * has_rel + (1 - has_rel), 1]
             keep buffer rel_row_off fp32[1, 1]
             for h in 0..own {
@@ -438,15 +436,17 @@ if picked == 0 {
             }
             if ring_kv == 1 {
                 ring_mod(pos_mod, at_row[all.., :], all)
+            }
+            if window > 0 {
                 wb = load win_back
                 pos_lim[:] = teng.min(at_row[all.., :], wb) on teng[0]
             }
             fill_ramp(number, numbers)
             find_slots(far, used, fp32[slots, 1] of number[0, ..slots], fp32[1, all] of at_row[..all, :], slots, all)
             if ring_kv == 1 {
-                find_blocks(reads, firsts, fp32[blocks, 1] of number[0, ..blocks], fp32[1, all] of pos_mod, far, blocks, slots, all, 1, 1)
+                find_blocks(reads, firsts, number, fp32[1, all] of pos_mod, fp32[1, all] of pos_lim, far, blocks, slots, all, 1, 1, span, 0, span)
             } else {
-                find_blocks(reads, firsts, fp32[blocks, 1] of number[0, ..blocks], fp32[1, all] of at_row[all.., :], far, blocks, slots, all, min(window, 1), 0)
+                find_blocks(reads, firsts, number, fp32[1, all] of at_row[all.., :], fp32[1, all] of pos_lim, far, blocks, slots, all, min(window, 1), 0, span, 0, span)
             }
             zero = load zero32
             if has_rel == 1 {
