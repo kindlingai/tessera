@@ -8,6 +8,7 @@ description = "Moves bytes between ranks over sockets, shared memory or RDMA"
 
 [dependencies]
 tessera-dl = { workspace = true }
+tessera-graph = { workspace = true }
 tessera-hostmem = { workspace = true }
 tessera-ibv = { workspace = true }
 tessera-mem = { workspace = true }

@@ -1,10 +1,10 @@
-use crate::{shm, sockets_within, transient};
+use crate::{HostLink, PeerCap, host_link_flag, shm, sockets_within, transient, upgrade_shm};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tessera_engine::comm::{Error, Shm, Sockets, Transport};
-use tessera_testkit::{tcp_bind, tcp_connect};
+use tessera_testkit::{tcp_bind, tcp_connect, tcp_pair};
 
 /// A rank 0 listener, its address, and two-rank addresses.
 fn bound() -> (TcpListener, SocketAddr, [SocketAddr; 2]) {
@@ -135,4 +135,57 @@ fn timeout_diagnostics() {
     let msg = e.to_string();
     let want = format!("rank 1 timed out after 30ms connecting to rank 0 at {closed_addr}");
     assert!(msg.contains(&want), "{msg}");
+}
+
+/// Same-host ranks upgrade to shared memory cleanly.
+#[test]
+fn shm_upgrade_same_host() {
+    let cap = |host| PeerCap {
+        host,
+        backend: 0,
+        device: 0,
+        fabric: false,
+        rdma_rate: 0.0,
+    };
+    let same = [cap(9), cap(9)];
+    let diff = [cap(9), cap(10)];
+    assert!(PeerCap::same_host(&same) && !PeerCap::same_host(&diff));
+    assert_eq!(host_link_flag("auto"), Some(HostLink::Auto));
+    assert_eq!(host_link_flag("tcp"), Some(HostLink::Tcp));
+    assert_eq!(host_link_flag("shm"), Some(HostLink::Shm));
+    assert_eq!(host_link_flag("bad"), None);
+    let knobs = tessera_engine::Knobs::default();
+    assert_eq!((knobs.shm_yield_us(), knobs.shm_fast_spins()), (0, 64));
+    let mut tuned = tessera_engine::Knobs::default();
+    tuned.set("ranks:shm_yield_us", 50).unwrap();
+    tuned.set("ranks:shm_fast_spins", 1000).unwrap();
+    assert_eq!((tuned.shm_yield_us(), tuned.shm_fast_spins()), (50, 1000));
+    let pair_run = |m0, m1, k: &tessera_engine::Knobs| {
+        let (a, b) = tcp_pair().unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                let s1 =
+                    Box::new(Sockets::over(1, vec![Some(b), None]).unwrap()) as Box<dyn Transport>;
+                let mut t1 = upgrade_shm(s1, &same, m1, k)?;
+                t1.exchange(&[2, 3])
+            });
+            let s0 = Box::new(Sockets::over(0, vec![None, Some(a)]).unwrap()) as Box<dyn Transport>;
+            let r0 = upgrade_shm(s0, &same, m0, k).and_then(|mut t0| t0.exchange(&[0, 1]));
+            (r0, h.join().unwrap())
+        })
+    };
+    for (m0, m1, k) in [
+        (HostLink::Auto, HostLink::Auto, &knobs),
+        (HostLink::Auto, HostLink::Tcp, &knobs),
+        (HostLink::Auto, HostLink::Shm, &tuned),
+    ] {
+        let (r0, r1) = pair_run(m0, m1, k);
+        assert_eq!(r0.unwrap(), [vec![0, 1], vec![2, 3]], "{m0:?} + {m1:?}");
+        assert_eq!(r1.unwrap(), [vec![0, 1], vec![2, 3]], "{m0:?} + {m1:?}");
+    }
+    let (e0, e1) = pair_run(HostLink::Shm, HostLink::Tcp, &knobs);
+    assert!(e0.is_err() && e1.is_err());
+    let (c, _) = tcp_pair().unwrap();
+    let s0 = Box::new(Sockets::over(0, vec![None, Some(c)]).unwrap()) as Box<dyn Transport>;
+    assert!(upgrade_shm(s0, &diff, HostLink::Shm, &knobs).is_err());
 }

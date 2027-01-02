@@ -1,5 +1,8 @@
 //! `Run` trait implementation forwarding through `Rank`.
-use super::{Inner, Rank, carried, gathered, gathered_rows, grid_mut, summed, summed_slice, wire};
+use super::{
+    Inner, Rank, carried, gathered, gathered_rows, grid_mut, pack_wire, summed_into, wire,
+    wire_dtype,
+};
 use std::{ops::Range, sync::Arc, time::Instant};
 use tessera_engine_comm::Transport;
 use tessera_engine_settings::metrics::LAUNCH;
@@ -32,6 +35,20 @@ impl<T: Transport> Rank<T> {
     pub(super) fn exchange_data(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         match self.transport.exchange(bytes) {
             Ok(parts) => Ok(parts),
+            Err(e @ tessera_engine_comm::Error::Fit(_)) => {
+                self.abort_data();
+                Err(e.into())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn exchange_view_data(
+        &mut self,
+        bytes: &[u8],
+        on_parts: &mut dyn FnMut(&[&[u8]]),
+    ) -> Result<(), Error> {
+        match self.transport.exchange_view(bytes, on_parts) {
+            Ok(()) => Ok(()),
             Err(e @ tessera_engine_comm::Error::Fit(_)) => {
                 self.abort_data();
                 Err(e.into())
@@ -84,50 +101,58 @@ impl<T: Transport> Rank<T> {
             }
             at = self.lap(&format!("{tag}: wait"), at);
         }
-        let (elem, expected) = (dtype.bytes(), part.bytes().len());
+        let (elem, byte_len) = (dtype.bytes(), part.bytes().len());
         if !matches!(dtype, DType::F32 | DType::Bf16)
-            || expected == 0
+            || byte_len == 0
             || elem == 0
-            || !expected.is_multiple_of(elem)
+            || !byte_len.is_multiple_of(elem)
         {
             self.abort_data();
             return Err(Error::RankOrder);
         }
-        let parts = self.exchange_data(part.bytes())?;
-        at = self.lap(&format!("{tag}: transfer"), at);
-        if parts.iter().any(|p| p.len() != expected || is_vote(p)) {
-            return Err(Error::RankOrder);
-        }
-        let count = expected / elem;
-        let parts: Vec<Vec<f32>> = parts
-            .iter()
-            .map(|p| {
-                Tensor::from_bytes(vec![count], dtype, p)
-                    .view()
-                    .to_f32()
-                    .expect("floats")
+        let count = byte_len / elem;
+        let range = match slice {
+            Some(r) if r.end <= count && r.len() == step.write.len => r,
+            None if count == step.write.len => 0..count,
+            _ => {
+                self.abort_data();
+                return Err(Error::RankOrder);
+            }
+        };
+        let wire_dt = wire(step);
+        let carried = wire_dtype(dtype, wire_dt);
+        let packed = pack_wire(part.bytes(), dtype, wire_dt);
+        let send_bytes = packed.as_deref().unwrap_or(part.bytes());
+        let expected = send_bytes.len();
+        let out_bf16 = step.write.form.name() == "bf16";
+        let out_dtype = if out_bf16 { DType::Bf16 } else { DType::F32 };
+        let mut sum = match self.sum_buf.take() {
+            Some(buf) if buf.dtype() == out_dtype && buf.len() == step.write.len => buf,
+            _ => Tensor::zeros(vec![step.write.len], out_dtype),
+        };
+        let mut transfer_end = at;
+        let mut status: Result<(), Error> = Err(Error::RankOrder);
+        let ex_res = self.exchange_view_data(send_bytes, &mut |parts| {
+            transfer_end = Instant::now();
+            if parts.iter().any(|p| p.len() != expected || is_vote(p)) {
+                status = Err(Error::RankOrder);
+                return;
+            }
+            summed_into(parts, carried, range.clone(), out_bf16, sum.bytes_mut());
+            status = Ok(());
+        });
+        let write_res = ex_res
+            .and_then(|()| {
+                self.note(
+                    &format!("{tag}: transfer"),
+                    (transfer_end - at).as_secs_f64(),
+                );
+                status
             })
-            .collect();
-        let (wire, iter) = (wire(step), parts.iter().map(Vec::as_slice));
-        let sum = match slice {
-            Some(range) if range.end <= count && range.len() == step.write.len => {
-                summed_slice(iter, range, |x| wire.round(x))
-            }
-            None if count == step.write.len => summed(iter, |x| wire.round(x)),
-            _ => return Err(Error::RankOrder),
-        };
-        let sum = match step.write.form.name() {
-            "bf16" => {
-                let raw: Vec<u8> = sum
-                    .into_iter()
-                    .flat_map(|x| tessera_graph::Bf16::from(x).0.to_le_bytes())
-                    .collect();
-                Tensor::from_bytes(vec![step.write.len], DType::Bf16, &raw)
-            }
-            _ => Tensor::f32(vec![step.write.len], sum),
-        };
-        self.write(step.write, sum.view())?;
-        self.lap(&format!("{tag}: sum"), at);
+            .and_then(|()| self.write(step.write, sum.view()));
+        self.sum_buf = Some(sum);
+        write_res?;
+        self.lap(&format!("{tag}: sum"), transfer_end);
         self.lap(tag, start);
         Ok(())
     }
@@ -138,10 +163,6 @@ impl<T: Transport> Rank<T> {
             self.abort_data();
             return Err(Error::RankOrder);
         }
-        let parts = self.exchange_data(part.bytes())?;
-        if parts.iter().any(|p| p.is_empty() || is_vote(p)) {
-            return Err(Error::RankOrder);
-        }
         let elem = part.dtype().bytes();
         let unit = if by_rows {
             (elem > 0).then_some(elem)
@@ -149,18 +170,25 @@ impl<T: Transport> Rank<T> {
             step.kernel.sizes()[0].checked_mul(elem).filter(|&u| u > 0)
         };
         let Some((unit, want)) = unit.zip(step.write.len.checked_mul(elem)) else {
+            self.abort_data();
             return Err(Error::RankOrder);
         };
-        if parts.iter().map(Vec::len).sum::<usize>() != want
-            || !parts.iter().all(|p| p.len().is_multiple_of(unit))
-        {
-            return Err(Error::RankOrder);
-        }
-        let bytes = if by_rows {
-            gathered_rows(&parts)
-        } else {
-            gathered(&parts, step.kernel.sizes()[0])
-        };
+        let mut out: Result<Vec<u8>, Error> = Err(Error::RankOrder);
+        self.exchange_view_data(part.bytes(), &mut |parts| {
+            if parts.iter().any(|p| p.is_empty() || is_vote(p))
+                || parts.iter().map(|p| p.len()).sum::<usize>() != want
+                || !parts.iter().all(|p| p.len().is_multiple_of(unit))
+            {
+                out = Err(Error::RankOrder);
+                return;
+            }
+            out = Ok(if by_rows {
+                gathered_rows(parts)
+            } else {
+                gathered(parts, step.kernel.sizes()[0])
+            });
+        })?;
+        let bytes = out?;
         self.write(
             step.write,
             Tensor::from_bytes(vec![step.write.len], part.dtype(), &bytes).view(),

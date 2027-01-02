@@ -244,16 +244,18 @@ fn mentat_flags() {
         events.iter().map(|e| e.state).collect::<Vec<_>>()
     };
     assert!(hit("2") == [State::Start, State::Stopped] && hit("1").is_empty());
+    assert!(Ranks::default().flag("--host-link", "tcp").is_some());
 }
 #[test]
 fn control_kept_with_arx() {
-    use crate::ranks::{ControlMode, SharedControl, control_mode};
+    use crate::ranks::{ControlMode, control_mode};
     use ControlMode::{ControlFabric, FullFabric, HostOnly};
     use std::{cell::RefCell, rc::Rc, time::Duration};
     use tessera_engine::comm::{
         Blocking, CONTROL_CAPACITY, CONTROL_MAX_INLINE, ControlTransport, Memory, Transport,
         exchange_regions,
     };
+    use tessera_frontend_comm::Shared;
     assert!(control_mode(false, false) == HostOnly && control_mode(true, false) == HostOnly);
     assert!(control_mode(false, true) == FullFabric && control_mode(true, true) == ControlFabric);
     let w = Duration::from_secs(10);
@@ -266,7 +268,7 @@ fn control_kept_with_arx() {
                 let slow = Blocking::new(sl, CONTROL_CAPACITY * 2, w);
                 let ctl = ControlTransport::new(fast, slow, CONTROL_MAX_INLINE).unwrap();
                 let sh: Rc<RefCell<Box<dyn Transport>>> = Rc::new(RefCell::new(Box::new(ctl)));
-                let [mut a, mut b] = [SharedControl(sh.clone()), SharedControl(sh)];
+                let [mut a, mut b] = [Shared(sh.clone()), Shared(sh)];
                 assert_eq!(a.exchange(&[r as u8]).unwrap(), vec![vec![0], vec![1]]);
                 let size = CONTROL_MAX_INLINE + 64;
                 let big = vec![9u8; [size, 0][r]];

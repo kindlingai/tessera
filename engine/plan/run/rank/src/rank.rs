@@ -4,7 +4,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
-use tessera_engine_comm::{Transport, gathered, gathered_rows, summed, summed_slice};
+use tessera_engine_comm::{Transport, gathered, gathered_rows, pack_wire, summed_into, wire_dtype};
 use tessera_engine_settings::Settings;
 use tessera_lower::{Launching, Plan, Step};
 use tessera_mem::DType;
@@ -80,6 +80,8 @@ pub struct Rank<T: Transport> {
     any_integrated: Option<bool>,
     /// Whether `ranks:launch_times` is on.
     launch_times: bool,
+    /// Reusable host reduction buffer avoiding repeated large allocations.
+    sum_buf: Option<tessera_mem::Tensor>,
 }
 impl<T: Transport> Drop for Rank<T> {
     fn drop(&mut self) {
@@ -144,6 +146,7 @@ impl<T: Transport> Rank<T> {
             pdl: Launching::default().pdl,
             any_integrated: None,
             launch_times: false,
+            sum_buf: None,
         }
     }
     fn grid_ref(&self) -> Option<RefMut<'_, dyn Sum + 'static>> {
@@ -481,7 +484,16 @@ pub struct SharedTransport(pub Rc<RefCell<Box<dyn Transport>>>);
 impl Transport for SharedTransport {
     fwd_sum!(0; ref rank() -> u32);
     fwd_sum!(0; ref ranks() -> u32);
+    fwd_sum!(0; ref max_exchange() -> Option<usize>);
+    fwd_sum!(0; ref alive() -> bool);
     fwd_sum!(0; mut exchange(mine: &[u8]) -> Result<Vec<Vec<u8>>, tessera_engine_comm::Error>);
+    fn exchange_view(
+        &mut self,
+        mine: &[u8],
+        on_parts: &mut dyn FnMut(&[&[u8]]),
+    ) -> Result<(), tessera_engine_comm::Error> {
+        self.0.borrow_mut().exchange_view(mine, on_parts)
+    }
 }
 /// One persistent sum grid shared by target and drafter.
 pub struct SharedSum {
