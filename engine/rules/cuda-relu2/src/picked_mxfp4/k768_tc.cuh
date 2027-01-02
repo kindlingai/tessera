@@ -245,17 +245,10 @@ TESSERA_FN void k768_tc_nr1(
     k768_burst_loop<Smem>(sm, cta_wp, n_bursts, n, cta_col0, tid, pol, prep, body);
 }
 
-#if defined(MX4_K768_HYB) && MX4_K768_HYB == 1
-
-#ifndef MX4_K768_HYB_TILES
-#define MX4_K768_HYB_TILES 4
-#endif
-
-// Hybrid step: tile 0 from smem, higher from L1.
-template <u32 NT, bool USE_SMX>
-TESSERA_FN void k768_hyb_step(
-    const u32* sm_w, const u16 (&sm_x)[8][768], const mma::x_t* __restrict__ x,
-    const u64* xoff_r, u32 rem_rows, u32 slab_nr, u32 warp, u32 lane, float acc[NT][4]) {
+// Shared K=768 BF16 MMA loop over 6 blocks.
+template <u32 NT, typename LoadBx>
+TESSERA_FN void k768_mma_step(
+    const u32* sm_w, u32 rem_rows, u32 warp, u32 lane, float acc[NT][4], LoadBx&& load_bx) {
     const u8* sm_w8 = reinterpret_cast<const u8*>(sm_w);
     u32 g = lane >> 2u, t = lane & 3u, lr = lane & 7u, lq = lane & 24u;
     u32 blk0 = warp * 6u;
@@ -277,36 +270,11 @@ TESSERA_FN void k768_hyb_step(
         k768_e2m1_bf16(q0, eb0, f0, a0[0], a0[2], a1[0], a1[2]);
         k768_e2m1_bf16(q8, eb8, f8, a0[1], a0[3], a1[1], a1[3]);
         u32 k0 = blk << 5u;
-        auto load_bx = [&](u32 ti, u32 bx[4]) {
-            if (USE_SMX && ti == 0u) {
-                u32 tr = (lr < slab_nr) ? lr : 0u;
-                mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
-            } else {
-                u64 xo = USE_SMX ? xoff_r[(ti > 0u) ? (ti - 1u) : 0u] : xoff_r[ti];
-#if defined(X_BF16)
-                const u32* xp = reinterpret_cast<const u32*>(x + xo + u64(k0));
-                bx[0] = __ldg(xp + t);
-                bx[1] = __ldg(xp + 4u + t);
-                bx[2] = __ldg(xp + 8u + t);
-                bx[3] = __ldg(xp + 12u + t);
-#else
-                const float* xp = x + xo + u64(k0) + u64(t << 1u);
-                float2 v0 = __ldg(reinterpret_cast<const float2*>(xp));
-                float2 v1 = __ldg(reinterpret_cast<const float2*>(xp + 8u));
-                float2 v2 = __ldg(reinterpret_cast<const float2*>(xp + 16u));
-                float2 v3 = __ldg(reinterpret_cast<const float2*>(xp + 24u));
-                bx[0] = mma::f32x2_to_bf16x2(v0.x, v0.y);
-                bx[1] = mma::f32x2_to_bf16x2(v1.x, v1.y);
-                bx[2] = mma::f32x2_to_bf16x2(v2.x, v2.y);
-                bx[3] = mma::f32x2_to_bf16x2(v3.x, v3.y);
-#endif
-            }
-        };
         if (all_fast) {
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
                 u32 bx[4];
-                load_bx(ti, bx);
+                load_bx(ti, k0, lr, lq, t, bx);
                 mma::mma_bf16_m16n8k16(acc[ti], a0, bx);
                 mma::mma_bf16_m16n8k16(acc[ti], a1, bx + 2u);
             }
@@ -316,7 +284,7 @@ TESSERA_FN void k768_hyb_step(
 #pragma unroll
             for (u32 ti = 0u; ti < NT; ti++) {
                 u32 bx[4];
-                load_bx(ti, bx);
+                load_bx(ti, k0, lr, lq, t, bx);
                 float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 mma::mma_bf16_m16n8k16(p, a0, bx);
                 mma::mma_bf16_m16n8k16(p, a1, bx + 2u);
@@ -327,6 +295,45 @@ TESSERA_FN void k768_hyb_step(
             }
         }
     }
+}
+
+#if defined(MX4_K768_HYB) && MX4_K768_HYB == 1
+
+#ifndef MX4_K768_HYB_TILES
+#define MX4_K768_HYB_TILES 4
+#endif
+
+// Hybrid step: tile 0 from smem, higher from L1.
+template <u32 NT, bool USE_SMX>
+TESSERA_FN void k768_hyb_step(
+    const u32* sm_w, const u16 (&sm_x)[8][768], const mma::x_t* __restrict__ x,
+    const u64* xoff_r, u32 rem_rows, u32 slab_nr, u32 warp, u32 lane, float acc[NT][4]) {
+    auto load_bx = [&](u32 ti, u32 k0, u32 lr, u32 lq, u32 t, u32 bx[4]) {
+        if (USE_SMX && ti == 0u) {
+            u32 tr = (lr < slab_nr) ? lr : 0u;
+            mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
+        } else {
+            u64 xo = USE_SMX ? xoff_r[(ti > 0u) ? (ti - 1u) : 0u] : xoff_r[ti];
+#if defined(X_BF16)
+            const u32* xp = reinterpret_cast<const u32*>(x + xo + u64(k0));
+            bx[0] = __ldg(xp + t);
+            bx[1] = __ldg(xp + 4u + t);
+            bx[2] = __ldg(xp + 8u + t);
+            bx[3] = __ldg(xp + 12u + t);
+#else
+            const float* xp = x + xo + u64(k0) + u64(t << 1u);
+            float2 v0 = __ldg(reinterpret_cast<const float2*>(xp));
+            float2 v1 = __ldg(reinterpret_cast<const float2*>(xp + 8u));
+            float2 v2 = __ldg(reinterpret_cast<const float2*>(xp + 16u));
+            float2 v3 = __ldg(reinterpret_cast<const float2*>(xp + 24u));
+            bx[0] = mma::f32x2_to_bf16x2(v0.x, v0.y);
+            bx[1] = mma::f32x2_to_bf16x2(v1.x, v1.y);
+            bx[2] = mma::f32x2_to_bf16x2(v2.x, v2.y);
+            bx[3] = mma::f32x2_to_bf16x2(v3.x, v3.y);
+#endif
+        }
+    };
+    k768_mma_step<NT>(sm_w, rem_rows, warp, lane, acc, load_bx);
 }
 
 // Warp reduction using sm.red[4][16][16].
@@ -477,56 +484,12 @@ template <u32 NT, u32 X_ROWS>
 TESSERA_FN void k768_tc_step(
     const u32* sm_w, const u16 (&sm_x)[X_ROWS][768], u32 rem_rows, u32 slab_nr,
     u32 warp, u32 lane, float acc[NT][4]) {
-    const u8* sm_w8 = reinterpret_cast<const u8*>(sm_w);
-    u32 g = lane >> 2u, t = lane & 3u, lr = lane & 7u, lq = lane & 24u;
-    u32 blk0 = warp * 6u;
-#pragma unroll
-    for (u32 ti = 0u; ti < NT; ti++) {
-        acc[ti][0] = 0.0f;
-        acc[ti][1] = 0.0f;
-        acc[ti][2] = 0.0f;
-        acc[ti][3] = 0.0f;
-    }
-#pragma unroll 1
-    for (u32 bi = 0u; bi < 6u; bi++) {
-        u32 blk = blk0 + bi, q0, q8, eb0, eb8;
-        k768_load_blk(sm_w, sm_w8, g, rem_rows, blk, g, t, q0, eb0);
-        k768_load_blk(sm_w, sm_w8, g + 8u, rem_rows, blk, g, t, q8, eb8);
-        bool f0 = k768_fast_eb(eb0), f8 = k768_fast_eb(eb8);
-        bool all_fast = (__all_sync(0xFFFFFFFFu, f0 && f8) != 0);
-        u32 a0[4], a1[4];
-        k768_e2m1_bf16(q0, eb0, f0, a0[0], a0[2], a1[0], a1[2]);
-        k768_e2m1_bf16(q8, eb8, f8, a0[1], a0[3], a1[1], a1[3]);
-        u32 k0 = blk << 5u;
-        if (all_fast) {
-#pragma unroll
-            for (u32 ti = 0u; ti < NT; ti++) {
-                u32 tr = (ti << 3u) + lr;
-                if (tr >= slab_nr) tr = 0u;
-                u32 bx[4];
-                mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
-                mma::mma_bf16_m16n8k16(acc[ti], a0, bx);
-                mma::mma_bf16_m16n8k16(acc[ti], a1, bx + 2u);
-            }
-        } else {
-            float sc0 = f0 ? 1.0f : mx4_e8m0(eb0);
-            float sc8 = f8 ? 1.0f : mx4_e8m0(eb8);
-#pragma unroll
-            for (u32 ti = 0u; ti < NT; ti++) {
-                u32 tr = (ti << 3u) + lr;
-                if (tr >= slab_nr) tr = 0u;
-                u32 bx[4];
-                mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
-                float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                mma::mma_bf16_m16n8k16(p, a0, bx);
-                mma::mma_bf16_m16n8k16(p, a1, bx + 2u);
-                acc[ti][0] = fmaf(sc0, p[0], acc[ti][0]);
-                acc[ti][1] = fmaf(sc0, p[1], acc[ti][1]);
-                acc[ti][2] = fmaf(sc8, p[2], acc[ti][2]);
-                acc[ti][3] = fmaf(sc8, p[3], acc[ti][3]);
-            }
-        }
-    }
+    auto load_bx = [&](u32 ti, u32 k0, u32 lr, u32 lq, u32, u32 bx[4]) {
+        u32 tr = (ti << 3u) + lr;
+        if (tr >= slab_nr) tr = 0u;
+        mma::ldmatrix_x4(bx, &sm_x[tr][(k0 + lq) ^ ((tr & 7u) << 3u)]);
+    };
+    k768_mma_step<NT>(sm_w, rem_rows, warp, lane, acc, load_bx);
 }
 
 template <u32 NT>
