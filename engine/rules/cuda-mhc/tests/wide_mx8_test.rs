@@ -10,7 +10,7 @@ use tessera_lower::form::{BF16_FORM, named};
 use tessera_lower::module::bare_bounds;
 use tessera_lower::{Backend, Compute, Device, Pins, lower};
 use tessera_rule_cases::testing::{
-    cuda::{assert_close, cuda_gb10, cuda_settings, with_knobs},
+    cuda::{assert_close, cuda_gb10, cuda_settings, step_text, with_knobs},
     linear::rand_tensor,
     live::exec,
     logits, names,
@@ -103,6 +103,8 @@ fn wide_mx8_parity() {
         (1, 256, "cuda_wide_wr_norm_mx8", "cuda_mm_mxfp8_128"),
         (2, 3072, "cuda_wide_wr2_norm_mx8", "cuda_mm_mxfp8_128"),
         (3, 256, "cuda_wide_wr_norm_mx8", "cuda_mm_mxfp8_128_multi"),
+        (0, 8192, "cuda_wide_read_norm_mx8", "cuda_mm_mxfp8_128"),
+        (2, 8448, "cuda_wide_wr2_norm_mx8", "cuda_mm_mxfp8_128"),
     ];
     for (mode, dim, want, favor) in cases {
         let (m, n, d) = (513usize, 2048usize, dim as usize);
@@ -132,6 +134,12 @@ fn wide_mx8_parity() {
         assert!(
             mode != 3 || ns_on.contains(&"cuda_mm_mxfp8_128_multi"),
             "m3: {ns_on:?}"
+        );
+        let st = p_on.steps.iter().find(|s| s.kernel.name() == want).unwrap();
+        let want_slots = usize::from(dim <= 6144);
+        assert!(
+            step_text(st).contains(&format!("#define WMX_SLOTS {want_slots}\n")),
+            "m{mode} d={dim} expected WMX_SLOTS={want_slots}"
         );
         let Some(s) = &live else { continue };
         let mut ws: Vec<_> = [(3, 0.8), (3, 0.8), (3, 0.8), (3, 0.8), (d, 0.5), (d, 0.5)]

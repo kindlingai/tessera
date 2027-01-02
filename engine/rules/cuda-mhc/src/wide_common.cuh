@@ -53,13 +53,49 @@ TESSERA_FN float4 wr_unpack4(uint2 v) {
     );
 }
 
+#if defined(TESSERA_CUDA)
+// Explicit 64-bit global offset avoids truncated ULEA address folding.
+template <typename Elem>
+TESSERA_FN u64 wr_gaddr(const void* p, u64 off) {
+    u64 out;
+    asm("add.u64 %0, %1, %2;"
+        : "=l"(out)
+        : "l"(u64(__cvta_generic_to_global(p))), "l"(off * sizeof(Elem)));
+    return out;
+}
+#endif
+
 template <typename V, typename Elem, bool Stream = false>
 TESSERA_FN V wr_ld(const void* p, u64 off) {
-    const V* q = reinterpret_cast<const V*>(static_cast<const Elem*>(p) + off);
-#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
-    if constexpr (Stream) return __ldcs(q);
+#if defined(TESSERA_CUDA)
+    u64 q = wr_gaddr<Elem>(p, off);
+    V v;
+    constexpr bool CS = Stream && (WR_STREAM > 0);
+    if constexpr (sizeof(V) == 16 && sizeof(Elem) == 4) {
+        if constexpr (CS) {
+            asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                         : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(q));
+        } else {
+            asm volatile("ld.global.v4.f32 {%0,%1,%2,%3}, [%4];"
+                         : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(q));
+        }
+    } else if constexpr (sizeof(V) == 16) {
+        if constexpr (CS) {
+            asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q));
+        } else {
+            asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(q));
+        }
+    } else if constexpr (CS) {
+        asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(q));
+    } else {
+        asm volatile("ld.global.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(q));
+    }
+    return v;
+#else
+    return *reinterpret_cast<const V*>(static_cast<const Elem*>(p) + off);
 #endif
-    return *q;
 }
 
 template <typename V, typename Elem>
@@ -83,23 +119,35 @@ TESSERA_FN float4 wr_load4_ro(const void* p, u64 off, bool bf16) {
 
 template <typename V, typename Elem, bool Stream = false>
 TESSERA_FN void wr_st(void* p, u64 off, V v) {
-    V* q = reinterpret_cast<V*>(static_cast<Elem*>(p) + off);
-#if defined(TESSERA_CUDA) && (WR_STREAM > 0)
-    if constexpr (Stream) {
-        if constexpr (sizeof(V) == 16 && sizeof(Elem) == 4) {
+#if defined(TESSERA_CUDA)
+    u64 q = wr_gaddr<Elem>(p, off);
+    constexpr bool CS = Stream && (WR_STREAM > 0);
+    if constexpr (sizeof(V) == 16 && sizeof(Elem) == 4) {
+        if constexpr (CS) {
             asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
                          :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
-        } else if constexpr (sizeof(V) == 16) {
+        } else {
+            asm volatile("st.global.v4.f32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(q), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+        }
+    } else if constexpr (sizeof(V) == 16) {
+        if constexpr (CS) {
             asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
                          :: "l"(q), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
         } else {
-            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
-                         :: "l"(q), "r"(v.x), "r"(v.y) : "memory");
+            asm volatile("st.global.v4.u32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(q), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
         }
-        return;
+    } else if constexpr (CS) {
+        asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};"
+                     :: "l"(q), "r"(v.x), "r"(v.y) : "memory");
+    } else {
+        asm volatile("st.global.v2.u32 [%0], {%1,%2};"
+                     :: "l"(q), "r"(v.x), "r"(v.y) : "memory");
     }
+#else
+    *reinterpret_cast<V*>(static_cast<Elem*>(p) + off) = v;
 #endif
-    *q = v;
 }
 
 template <bool Stream = false>
@@ -259,14 +307,14 @@ TESSERA_FN u32 wr_bf16_pair(
 
 template <bool HasRead, bool Dual>
 TESSERA_FN void wr_bf16_apply(
-    uint4 u, uint4 st, u16* dst, u32 off, bool emit,
+    uint4 u, uint4 st, void* dst, u64 off, bool emit,
     float ws, float rs, float ra, float rb, WrVec& a, WrVec& b
 ) {
     u32 p0 = wr_bf16_pair<HasRead, Dual>(u.x, st.x, ws, rs, emit, ra, rb, a.lo.x, a.lo.y, b.lo.x, b.lo.y);
     u32 p1 = wr_bf16_pair<HasRead, Dual>(u.y, st.y, ws, rs, emit, ra, rb, a.lo.z, a.lo.w, b.lo.z, b.lo.w);
     u32 p2 = wr_bf16_pair<HasRead, Dual>(u.z, st.z, ws, rs, emit, ra, rb, a.hi.x, a.hi.y, b.hi.x, b.hi.y);
     u32 p3 = wr_bf16_pair<HasRead, Dual>(u.w, st.w, ws, rs, emit, ra, rb, a.hi.z, a.hi.w, b.hi.z, b.hi.w);
-    if (emit) wr_st<uint4, u16, true>(dst, u64(off), make_uint4(p0, p1, p2, p3));
+    if (emit) wr_st<uint4, u16, true>(dst, off, make_uint4(p0, p1, p2, p3));
 }
 
 template <bool Dual>
@@ -377,6 +425,32 @@ TESSERA_FN void wr_step4_gen(
     }
 }
 
+template <typename V, typename Elem, bool HasRead, bool Dual>
+TESSERA_FN WrDual wr_write_s3(
+    const void* s_row, void* so_row, V u_val, u32 off, u32 dim, bool emit_out,
+    const float* ww, const float* ret, const float* rwa, const float* rwb
+) {
+    WrVec acc_a = wr_zero(), acc_b = wr_zero();
+    u64 o0 = u64(off), o1 = o0 + u64(dim), o2 = o0 + 2ull * u64(dim);
+    // Issue all stream loads before any store.
+    V s0 = wr_ld<V, Elem, true>(s_row, o0);
+    V s1 = wr_ld<V, Elem, true>(s_row, o1);
+    V s2 = wr_ld<V, Elem, true>(s_row, o2);
+    auto step = [&](V st, u64 o, u32 s) {
+        float ra = HasRead ? rwa[s] : 0.0f;
+        float rb = Dual ? rwb[s] : 0.0f;
+#if WR_VEC == 8u
+        wr_bf16_apply<HasRead, Dual>(u_val, st, so_row, o, emit_out, ww[s], ret[s], ra, rb, acc_a, acc_b);
+#else
+        wr_f32_apply<HasRead, Dual>(u_val, st, so_row, o, emit_out, ww[s], ret[s], ra, rb, acc_a, acc_b);
+#endif
+    };
+    step(s0, o0, 0u);
+    step(s1, o1, 1u);
+    step(s2, o2, 2u);
+    return {acc_a, acc_b};
+}
+
 template <bool HasRead, bool Dual, bool FastS3 = true>
 TESSERA_FN WrDual wr_step_write(
     const void* s_row, const void* u_row, void* so_row,
@@ -387,35 +461,20 @@ TESSERA_FN WrDual wr_step_write(
     WrVec acc_b = wr_zero();
 #if WR_VEC == 8u
     if (sb && ub && (!emit_out || sob)) {
-        const u16* sp = static_cast<const u16*>(s_row);
-        u16* sop = static_cast<u16*>(so_row);
         uint4 u_raw = wr_ld<uint4, u16, true>(u_row, u64(off));
         if constexpr (FastS3) {
             if (s_cnt == 3u) {
-                // Issue all stream loads before any store.
-                uint4 s0 = wr_ld<uint4, u16, true>(sp, u64(off));
-                uint4 s1 = wr_ld<uint4, u16, true>(sp + dim, u64(off));
-                uint4 s2 = wr_ld<uint4, u16, true>((sp + dim) + dim, u64(off));
-                wr_bf16_apply<HasRead, Dual>(
-                    u_raw, s0, sop, off, emit_out, ww[0], ret[0],
-                    HasRead ? rwa[0] : 0.0f, Dual ? rwb[0] : 0.0f, acc_a, acc_b
+                return wr_write_s3<uint4, u16, HasRead, Dual>(
+                    s_row, so_row, u_raw, off, dim, emit_out, ww, ret, rwa, rwb
                 );
-                wr_bf16_apply<HasRead, Dual>(
-                    u_raw, s1, sop + dim, off, emit_out, ww[1], ret[1],
-                    HasRead ? rwa[1] : 0.0f, Dual ? rwb[1] : 0.0f, acc_a, acc_b
-                );
-                wr_bf16_apply<HasRead, Dual>(
-                    u_raw, s2, (sop + dim) + dim, off, emit_out, ww[2], ret[2],
-                    HasRead ? rwa[2] : 0.0f, Dual ? rwb[2] : 0.0f, acc_a, acc_b
-                );
-                return {acc_a, acc_b};
             }
         }
+        u64 so = u64(off);
 #pragma unroll 1
-        for (u32 s = 0u; s < s_cnt; s++, sp += dim, sop += dim) {
-            uint4 st = wr_ld<uint4, u16, true>(sp, u64(off));
+        for (u32 s = 0u; s < s_cnt; s++, so += u64(dim)) {
+            uint4 st = wr_ld<uint4, u16, true>(s_row, so);
             wr_bf16_apply<HasRead, Dual>(
-                u_raw, st, sop, off, emit_out, ww[s], ret[s],
+                u_raw, st, so_row, so, emit_out, ww[s], ret[s],
                 HasRead ? rwa[s] : 0.0f, Dual ? rwb[s] : 0.0f, acc_a, acc_b
             );
         }
@@ -433,25 +492,10 @@ TESSERA_FN WrDual wr_step_write(
 #else
     if constexpr (FastS3) {
         if (!sb && (!emit_out || !sob) && s_cnt == 3u) {
-            u64 o0 = u64(off), o1 = o0 + u64(dim), o2 = o0 + 2ull * u64(dim);
-            float4 u = wr_load4<true>(u_row, o0, ub);
-            // Issue all stream loads before any store.
-            float4 s0 = wr_ld<float4, float, true>(s_row, o0);
-            float4 s1 = wr_ld<float4, float, true>(s_row, o1);
-            float4 s2 = wr_ld<float4, float, true>(s_row, o2);
-            wr_f32_apply<HasRead, Dual>(
-                u, s0, so_row, o0, emit_out, ww[0], ret[0],
-                HasRead ? rwa[0] : 0.0f, Dual ? rwb[0] : 0.0f, acc_a, acc_b
+            float4 u = wr_load4<true>(u_row, u64(off), ub);
+            return wr_write_s3<float4, float, HasRead, Dual>(
+                s_row, so_row, u, off, dim, emit_out, ww, ret, rwa, rwb
             );
-            wr_f32_apply<HasRead, Dual>(
-                u, s1, so_row, o1, emit_out, ww[1], ret[1],
-                HasRead ? rwa[1] : 0.0f, Dual ? rwb[1] : 0.0f, acc_a, acc_b
-            );
-            wr_f32_apply<HasRead, Dual>(
-                u, s2, so_row, o2, emit_out, ww[2], ret[2],
-                HasRead ? rwa[2] : 0.0f, Dual ? rwb[2] : 0.0f, acc_a, acc_b
-            );
-            return {acc_a, acc_b};
         }
     }
     wr_step4_gen<HasRead, Dual>(
