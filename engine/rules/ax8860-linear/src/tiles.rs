@@ -30,6 +30,8 @@ tessera_lower::knob_table! {
     tries = 4, knob 1..=256;
     // Percent of the best time that an estimate can have.
     margin_pct = 120, knob 100..=1000;
+    // Percent of the best time for the next center.
+    close_pct = 101, knob 100..=1000;
     // Rows of one tile.
     rows, knob 1..=1024, unset;
     // Outputs of one tile.
@@ -606,14 +608,23 @@ pub(crate) fn best(
         fp32_results,
     };
     let margin = tune.margin_pct() as f64 / 100.0;
+    let close = tune.close_pct() as f64 / 100.0;
     let plans = tiled.plans(&tune, pass_max, margin);
     let mut best: Option<(f64, KeptKernel)> = None;
-    let mut center: Option<Plan> = None;
+    let mut times: Vec<(f64, Plan)> = Vec::new();
+    let mut centers: Vec<Plan> = Vec::new();
     let mut tried: Vec<Plan> = Vec::new();
-    // The plans near the fastest one come last.
+    // The plans near the fastest ones come last.
     for near in [false, true, true] {
         let mut tries = 0;
-        let from = center;
+        let mut from = None;
+        if near {
+            times.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let most = times.first()?.0 * close;
+            let new = |t: &&(f64, Plan)| t.0 <= most && !centers.contains(&t.1);
+            from = times.iter().find(new).or(times.first()).map(|t| t.1);
+            centers.extend(from);
+        }
         for &(estimate, plan) in &plans {
             let skip = if near {
                 tried.contains(&plan) || !from.is_some_and(|c| c.is_near(&plan))
@@ -631,9 +642,9 @@ pub(crate) fn best(
             let Some(found) = tiled.run(tree, &plan, forms) else {
                 continue;
             };
+            times.push((found.0, plan));
             if best.as_ref().is_none_or(|b| found.0 < b.0) {
                 best = Some(found);
-                center = Some(plan);
             }
         }
     }
