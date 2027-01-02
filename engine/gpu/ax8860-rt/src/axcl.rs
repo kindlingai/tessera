@@ -382,7 +382,8 @@ impl AxclDriver {
         if self.closed.swap(true, Ordering::AcqRel) || FINALIZED.load(Ordering::Acquire) {
             return;
         }
-        let drained = self.drain(true);
+        let stopped = self.lines.stop();
+        let drained = self.drain(true).and(stopped);
         if drained.is_ok() && !self.fault.is_faulted() {
             lock(&self.shots).clear();
             let _ = self.bind();

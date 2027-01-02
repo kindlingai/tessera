@@ -5,6 +5,22 @@ use crate::session::Entry;
 use npu_tinyc::compile::Source;
 use std::sync::Arc;
 
+/// A kernel that applies `op` to its input twice.
+pub(crate) fn with_itself(op: &str) -> String {
+    format!(
+        "kernel {op}\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
+         segment {{\n a = load x[core, :]\n y[core, :] = store teng.{op}(a, a)\n}}\n"
+    )
+}
+
+/// A kernel that fills the on-chip memory.
+pub(crate) fn large(name: &str) -> String {
+    let text = format!("kernel {name}\nprogram_bytes 8192");
+    with_itself("mul")
+        .replace("kernel mul", &text)
+        .replace("segment {", "segment {\nbuffer most u8[7000000]")
+}
+
 #[test]
 fn layers_share_kernels() {
     let layers = [4, 1, 2, 1, 3].repeat(3);
@@ -31,14 +47,7 @@ fn shot_chains_replay() {
     let driver = Driver::open(0).unwrap();
     let [a, b, c] = [(); 3].map(|()| driver.alloc_cmm(512, false).unwrap());
     let [pa, pb, pc] = [a, b, c].map(|p| driver.phys_addr(p).unwrap());
-    let make = |op| {
-        let body = format!(
-            "kernel {op}\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
-             segment {{\n a = load x[core, :]\n y[core, :] = store teng.{op}(a, a)\n}}\n"
-        );
-        Source::parse(&body).unwrap()
-    };
-    let (add, mul) = (make("add"), make("mul"));
+    let [add, mul] = ["add", "mul"].map(|op| Source::parse(&with_itself(op)).unwrap());
     let src = Source::resident("plan", &[&add, &mul]).unwrap();
     let e = |name, x, y| Entry {
         name,
@@ -60,25 +69,16 @@ fn shot_chains_replay() {
         driver.download(ptr, &mut out).unwrap();
         assert_eq!(out[..], fill(want)[..]);
     };
-    driver.upload(a, &fill(1.5)).unwrap();
-    multi.run().unwrap();
-    check(a, 18.0);
-    driver.upload(a, &fill(2.0)).unwrap();
-    multi.run().unwrap();
+    for v in [1.5, 2.0] {
+        driver.upload(a, &fill(v)).unwrap();
+        multi.run().unwrap();
+        check(a, 8.0 * v * v);
+    }
     single.run().unwrap();
-    check(a, 32.0);
     check(b, 64.0);
     // Captures that cannot fit in one resident block split cleanly.
-    let body = "cores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
-                segment {\na = load x[core, :]\ny[core, :] = store teng.add(a, a)\n}\n";
-    let mul_body = body
-        .replace("teng.add", "teng.mul")
-        .replace("segment {", "segment {\nbuffer most u8[7000000]");
-    let k = driver.compile(&format!("kernel plain\n{body}")).unwrap();
-    let [p, p2] = ["p", "p2"].map(|name| {
-        let text = format!("kernel {name}\nprogram_bytes 8192\n{mul_body}");
-        driver.compile(&text).unwrap()
-    });
+    let k = driver.compile(&with_itself("add")).unwrap();
+    let [p, p2] = ["p", "p2"].map(|name| driver.compile(&large(name)).unwrap());
     let step = |h: &_, x, y| (Clone::clone(h), vec![x], vec![y]);
     let run_chk = |g: &_, ptr, v, want| {
         driver.upload(a, &fill(v)).unwrap();

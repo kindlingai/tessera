@@ -1,4 +1,5 @@
 use crate::axcl::{AXCL_API, AxclApi, AxclDriver, AxclModel, CPtr, Fault, Ptr, lock};
+use crate::program_test::{large, with_itself};
 use crate::session::mark;
 use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
@@ -149,22 +150,15 @@ fn other_card_and_shot() {
 
     let drv = crate::driver::Driver::open(0).unwrap();
     assert!(!drv.is_host_mapped() && drv.set_stay(crate::session::Stay::default()).is_err());
-    let src = "kernel add\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
-        segment {\n a = load x[core, :]\n y[core, :] = store teng.add(a, a)\n}\n";
-    let k = drv.compile(src).unwrap();
-    let most = "cores 4\nprogram_bytes 8192";
-    let big = src.replace("segment {", "segment {\nbuffer most u8[7000000]");
-    let big = drv.compile(&big.replace("cores 4", most)).unwrap();
+    let k = drv.compile(&with_itself("add")).unwrap();
+    let big = drv.compile(&large("big")).unwrap();
     let [a, b] = [512; 2].map(|n| drv.alloc_cmm(n, false).unwrap());
     NOUT.store(3, Ordering::Relaxed);
-    let steps = vec![(k.clone(), vec![a], vec![b]), (k.clone(), vec![b], vec![a])];
-    let g = drv.graph(steps).unwrap();
+    let step = |k: &_, x, y| (Clone::clone(k), vec![x], vec![y]);
+    let g = drv.graph(vec![step(&k, a, b), step(&k, b, a)]).unwrap();
     assert!(g.is_resident() && drv.replay(&g).is_ok());
     // The third round has two launches for four graphs.
-    let one = |k: &_, x, y| {
-        drv.graph(vec![(Clone::clone(k), vec![x], vec![y])])
-            .unwrap()
-    };
+    let one = |k: &_, x, y| drv.graph(vec![step(k, x, y)]).unwrap();
     let run = |round: &[crate::graph::Graph]| {
         lock(&LOG).clear();
         for graph in round {
@@ -181,12 +175,16 @@ fn other_card_and_shot() {
         let counts = [(); 3].map(|()| run(&round));
         assert_eq!(counts, [(4, false), (4, false), (2, loads)]);
     }
-    // A line stays when a round ends early.
-    let round = [(a, b), (b, a), (a, b)].map(|(x, y)| one(&k, x, y));
-    let counts = [3, 2, 3, 2, 3, 2].map(|n| run(&round[..n]).0);
-    assert_eq!(counts[4..], [1, 1]);
     drv.free_cmm(b);
     assert!(drv.replay(&g).is_err());
+    // A line stays when a round ends early.
+    let round = [(); 3].map(|()| one(&k, a, a));
+    let counts = [3, 2, 3, 2, 3, 2].map(|n| run(&round[..n]).0);
+    assert_eq!(counts[4..], [1, 1]);
+    // The line that waits ends before the stream.
+    lock(&LOG).clear();
+    drv.axcl().unwrap().shutdown();
+    assert!(at("memcpy").unwrap() < at("sync").unwrap());
 }
 
 #[test]

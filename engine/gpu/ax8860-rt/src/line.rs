@@ -21,6 +21,8 @@ pub(crate) enum At {
     Runs(usize),
     /// The graph is complete. The kernel waits for the host.
     Waits(usize),
+    /// The graph did not end in time.
+    Lost(usize),
 }
 
 /// A kernel that waits for the host between its graphs.
@@ -33,6 +35,10 @@ pub(crate) trait Stops {
     fn release(&self, stop: usize) -> Result<()>;
     /// Ends the kernel at a stop.
     fn end(&self) -> Result<()>;
+    /// Most time for one graph.
+    fn limit(&self) -> Duration {
+        LIMIT
+    }
 }
 
 /// Graphs in one shot, with stops between them.
@@ -84,13 +90,17 @@ impl<S: Stops> Line<S> {
 
     /// Waits until the current graph is complete.
     pub fn wait(&mut self) -> Result<()> {
-        let At::Runs(graph) = self.at else {
-            return Ok(());
+        let late = |graph| Err(format!("graph {graph} of a line did not end"));
+        let graph = match self.at {
+            At::Runs(graph) => graph,
+            At::Lost(graph) => return late(graph),
+            At::Free | At::Waits(_) => return Ok(()),
         };
         let start = Instant::now();
         while !self.shot.is_at(graph)? {
-            if start.elapsed() > LIMIT {
-                return Err(format!("graph {graph} of a line did not end"));
+            if start.elapsed() > self.shot.limit() {
+                self.at = At::Lost(graph);
+                return late(graph);
             }
             std::hint::spin_loop();
         }

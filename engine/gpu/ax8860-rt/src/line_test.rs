@@ -1,8 +1,10 @@
 use crate::driver::{Driver, simulate};
 use crate::graph::LaunchOf;
 use crate::line::{At, Kept, Line, Stops, Trail, join};
+use crate::program_test::with_itself;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A kernel that is at each stop at once.
 #[derive(Default)]
@@ -33,6 +35,9 @@ impl Stops for &Fake {
     fn end(&self) -> Result<(), String> {
         self.log("end ")
     }
+    fn limit(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 #[test]
@@ -52,6 +57,12 @@ fn line_states() {
     line.start().unwrap();
     drop(line);
     assert_eq!(*fake.1.borrow(), "run release release run end run end ");
+    let mut line = Line::new(&fake);
+    line.start().unwrap();
+    fake.0.set(9);
+    assert!(line.wait().is_err() && line.at() == At::Lost(0));
+    fake.0.set(0);
+    assert!(line.cancel().is_err() && line.start().is_err());
 }
 
 #[test]
@@ -67,14 +78,7 @@ fn joined_graphs_wait() {
     simulate();
     let driver = Driver::open(0).unwrap();
     let [a, b] = [(); 2].map(|()| driver.alloc_cmm(512, false).unwrap());
-    let make = |op| {
-        let body = format!(
-            "kernel {op}\ncores 4\ninput x bf16[4, 64]\noutput y bf16[4, 64]\n\
-             segment {{\n a = load x[core, :]\n y[core, :] = store teng.{op}(a, a)\n}}\n"
-        );
-        driver.compile(&body).unwrap()
-    };
-    let [add, mul] = ["add", "mul"].map(make);
+    let [add, mul] = ["add", "mul"].map(|op| driver.compile(&with_itself(op)).unwrap());
     let to_b: LaunchOf = (add.clone(), vec![a], vec![b]);
     let [to_a, back] = [mul, add].map(|k| (k, vec![b], vec![a]));
     let graphs = [
