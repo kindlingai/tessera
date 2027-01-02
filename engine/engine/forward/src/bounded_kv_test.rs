@@ -189,3 +189,48 @@ fn chunk_cap_alignment() {
         vec![1024, 1024, 64, 512, 512, 512, 448]
     );
 }
+
+#[test]
+fn swa_rewrite_gemma4() {
+    let mut cfg = gemma4::small();
+    (cfg.stack.max_seqs, cfg.stack.max_context, cfg.per_layer) = (1, 256, 0);
+    let mut g = gemma4::stepper::<tessera_trace::Linear>(&cfg);
+    assert!(crate::state_plan::rewrite_swa(&mut g).unwrap());
+    assert!(
+        g.entries[0]
+            .inputs
+            .iter()
+            .any(|p| p.role == Role::FramePositions)
+    );
+    assert!(crate::state_plan::rewrite_swa(&mut g).is_err());
+    let plan = crate::state_plan::inspect_graph(&g, 256, true).unwrap();
+    assert!(plan.swa_rewritten && plan.has_swa() && !plan.has_other_state);
+    assert!(plan.attn.iter().any(|l| l.is_global));
+    assert!(
+        plan.attn
+            .iter()
+            .any(|l| !l.is_global && l.swa_window.is_some())
+    );
+}
+
+#[test]
+fn swa_rewrite_global() {
+    let mut stack = Stack::small(256, 64, 256);
+    (stack.max_seqs, stack.max_context, stack.layers, stack.heads) = (1, 256, 2, 4);
+    let cfg = decoder::Config {
+        stack,
+        kv_heads: 2,
+        ..decoder::Config::qwen2_small()
+    };
+    let mut g = decoder::stepper::<(), Swiglu<tessera_trace::Linear>>(&cfg);
+    assert!(!crate::state_plan::rewrite_swa(&mut g).unwrap());
+    assert!(
+        !g.entries[0]
+            .inputs
+            .iter()
+            .any(|p| p.role == Role::FramePositions)
+    );
+    let plan = crate::state_plan::inspect_graph(&g, 256, false).unwrap();
+    assert!(!plan.has_swa() && !plan.has_other_state && plan.attn.len() == 2);
+    assert!(plan.attn.iter().all(|l| l.is_global && l.rope.is_some()));
+}

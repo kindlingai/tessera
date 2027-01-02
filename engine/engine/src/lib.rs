@@ -250,6 +250,8 @@ pub struct Engine {
     loaded: Loaded,
     pool_gen: u64,
     pub(crate) bounded: Option<bounded::BoundedState>,
+    pub(crate) swa_rewritten: bool,
+    pub(crate) swa_skip: Vec<u32>,
     /// Verified rows awaiting bounded commit after speculative peek.
     pub(crate) bounded_verify: Option<Vec<Row>>,
     /// Bounded-KV `(slot, word)` resets and rewinds awaiting the next launch.
@@ -483,6 +485,8 @@ impl Engine {
             loaded,
             pool_gen: 0,
             bounded: bounded_plan.map(|p| bounded::BoundedState::new(p, slots)),
+            swa_rewritten: false,
+            swa_skip: vec![0; slots],
             bounded_verify: None,
             pending_bounded: Vec::new(),
             pressure_steps: 0,

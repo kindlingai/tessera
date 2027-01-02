@@ -6,6 +6,9 @@ use tessera_engine_comm::{Reader, Writer};
 pub(crate) use tessera_engine_forward::bounded_kv::{
     check_float_kept, check_recipe, localize, placement, rewrite,
 };
+use tessera_engine_forward::state_plan::{
+    AttnLayer, DeltaLayer, MixerKind, SsmLayer, StatePlan, inspect_graph, rewrite_swa,
+};
 use tessera_engine_forward::{
     BiasUpload, BoundedKvConfig, BoundedKvPlan, BoundedStats, chunk_picks, global_kept_bytes,
 };
@@ -534,5 +537,94 @@ impl Engine {
             Ok(())
         })?;
         Ok(out)
+    }
+}
+
+impl Engine {
+    /// Opens an engine with SWA layers rewritten to read `FramePositions`.
+    pub fn open_swa_shifted(
+        mut graph: Graph,
+        context: usize,
+        recipe: &Recipe,
+        settings: &Settings,
+    ) -> Result<Self, Error> {
+        let mut plan = inspect_graph(&graph, context, false)?;
+        if plan.has_swa() {
+            plan.swa_rewritten = rewrite_swa(&mut graph)?;
+        }
+        let mut engine = Self::placed_with(graph, context, recipe, settings, None, None, |p| {
+            Ok(open(p, settings)?)
+        })?;
+        engine.swa_rewritten = plan.swa_rewritten;
+        engine.swa_skip = vec![0; engine.slots];
+        Ok(engine)
+    }
+
+    /// Inspects the step graph's attention, DeltaNet, and SSM layers.
+    pub fn state_plan(&self) -> Result<StatePlan, Error> {
+        Ok(inspect_graph(
+            &self.graph,
+            self.context,
+            self.swa_rewritten,
+        )?)
+    }
+
+    /// Sets the SWA position shift for `slot`.
+    pub fn set_swa_skip(&mut self, slot: u32, skip: u32) {
+        let idx = slot as usize;
+        if self.swa_skip.len() <= idx {
+            self.swa_skip.resize(idx + 1, 0);
+        }
+        self.swa_skip[idx] = skip;
+    }
+
+    /// Returns the active SWA position shift for `slot`.
+    pub fn swa_skip(&self, slot: u32) -> u32 {
+        self.swa_skip.get(slot as usize).copied().unwrap_or(0)
+    }
+
+    /// Returns shifted frame positions (`position - swa_skip`) for `rows`.
+    pub(crate) fn swa_frame_pos(
+        &self,
+        rows: &[Row],
+        filled: usize,
+        perm: Option<&[usize]>,
+    ) -> Tensor {
+        let mut out = vec![0u32; filled];
+        let count = perm.map_or(rows.len(), <[usize]>::len);
+        for i in 0..count {
+            let r = match perm {
+                Some(p) => &rows[p[i]],
+                None => &rows[i],
+            };
+            out[i] = r.position.saturating_sub(self.swa_skip(r.slot));
+        }
+        if count > 0 {
+            let last = out[count - 1];
+            out[count..filled].fill(last);
+        }
+        Tensor::u32(vec![filled], out)
+    }
+
+    /// Counts discovered mixer layers by kind.
+    pub fn mixer_counts(plan: &StatePlan) -> (usize, usize, usize) {
+        let (mut a, mut d, mut s) = (0, 0, 0);
+        for &m in &plan.mixers {
+            match m {
+                MixerKind::Attn(i) => {
+                    let _: &AttnLayer = &plan.attn[i];
+                    a += 1;
+                }
+                MixerKind::Delta(i) => {
+                    let _: &DeltaLayer = &plan.delta[i];
+                    d += 1;
+                }
+                MixerKind::Ssm(i) => {
+                    let _: &SsmLayer = &plan.ssm[i];
+                    s += 1;
+                }
+            }
+        }
+        (a, d, s)
     }
 }
