@@ -3,7 +3,7 @@
 use crate::axcl::lock;
 use crate::driver::Driver;
 use crate::graph::LaunchOf;
-use crate::program::{Block, Shot, all_spans};
+use crate::program::{Block, Shot, all_spans, check_refused, record_refused};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -265,10 +265,14 @@ pub(crate) fn join(driver: &Driver, graphs: &[Arc<Kept>]) -> Result<Shot> {
             tracked.push(spans);
         }
     }
+    let launches = || graphs.iter().flat_map(|g| &g.launches);
+    let set = Block::new(driver, launches(), &breaks, true)?.set();
+    if let Some(error) = check_refused(driver, &set) {
+        return Err(error);
+    }
     let mut error = String::new();
     for once in [false, true] {
-        let launches = graphs.iter().flat_map(|g| &g.launches);
-        let block = Block::new(driver, launches, &breaks, once)?;
+        let block = Block::new(driver, launches(), &breaks, once)?;
         match block.shot_model(driver)? {
             Ok(model) => {
                 let (steps, stops) = (block.steps(&resolved), block.steps_at(&breaks));
@@ -278,6 +282,7 @@ pub(crate) fn join(driver: &Driver, graphs: &[Arc<Kept>]) -> Result<Shot> {
             Err(e) => error = e,
         }
     }
+    record_refused(driver, set, error.clone());
     Err(error)
 }
 

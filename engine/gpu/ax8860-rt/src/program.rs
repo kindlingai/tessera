@@ -52,9 +52,11 @@ fn unique_keys(keys: &[KernelKey]) -> Vec<KernelKey> {
     out
 }
 
-/// Weak cache of resident artifacts and refused sets.
+/// Cache of resident artifacts and refused sets.
 pub(crate) struct BlockCache<T> {
     entries: Vec<(Vec<KernelKey>, Weak<T>)>,
+    /// Artifacts that stay while their kernels stay.
+    held: Vec<(Vec<KernelKey>, Arc<T>)>,
     refused: Vec<(Vec<KernelKey>, String)>,
 }
 
@@ -62,6 +64,7 @@ impl<T> Default for BlockCache<T> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            held: Vec::new(),
             refused: Vec::new(),
         }
     }
@@ -98,6 +101,11 @@ impl<T> BlockCache<T> {
         self.entries.push((keys, Arc::downgrade(value)));
     }
 
+    /// Keeps `value` while its kernels stay.
+    pub fn hold(&mut self, keys: Vec<KernelKey>, value: Arc<T>) {
+        self.held.push((keys, value));
+    }
+
     pub fn check_refused(&mut self, set: &[KernelKey]) -> Option<String> {
         self.refused
             .retain(|(k, _)| k.iter().all(KernelKey::is_alive));
@@ -124,10 +132,13 @@ impl<T> BlockCache<T> {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.held.clear();
         self.refused.clear();
     }
 
     fn prune(&mut self, keep: &mut impl FnMut(&T) -> bool) {
+        self.held
+            .retain(|(k, v)| k.iter().all(KernelKey::is_alive) && keep(v));
         self.entries.retain(|(k, w)| {
             k.iter().all(KernelKey::is_alive) && w.upgrade().is_some_and(|v| keep(&v))
         });
@@ -586,6 +597,11 @@ impl<'a> Block<'a> {
         steps.map(|s| s.iter().map(entry).collect()).collect()
     }
 
+    /// The kernels, without repeats.
+    pub fn set(&self) -> Vec<KernelKey> {
+        unique_keys(&self.keys)
+    }
+
     /// The steps that start with these launches.
     pub fn steps_at(&self, launches: &[usize]) -> Vec<usize> {
         let is_at = |s: &Vec<(usize, usize)>| launches.contains(&s[0].1);
@@ -611,6 +627,7 @@ impl<'a> Block<'a> {
         let model = Arc::new(ShotModel::from_module(driver, &module, commands)?);
         if let Some(mut s) = shots() {
             s.insert(self.keys.clone(), &model, |_| true, |_| true);
+            s.hold(self.keys.clone(), model.clone());
         }
         Ok(Ok(model))
     }
@@ -675,7 +692,7 @@ fn build_one(
     }))
 }
 
-fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
+pub(crate) fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
     if let Some(p) = driver.programs() {
         return lock_programs(p).check_refused(set);
     }
@@ -686,7 +703,7 @@ fn check_refused(driver: &Driver, set: &[KernelKey]) -> Option<String> {
     })
 }
 
-fn record_refused(driver: &Driver, set: Vec<KernelKey>, err: String) {
+pub(crate) fn record_refused(driver: &Driver, set: Vec<KernelKey>, err: String) {
     if let Some(p) = driver.programs() {
         lock_programs(p).record_refused(set, err);
     } else if let Some(s) = driver.shots() {
