@@ -3,8 +3,8 @@
 use super::fused::{
     FUSED_ADD_NORM, FUSED_HC_POST, HC_POST_BF16_ENTRY, HC_POST_ENTRY, ONE_SHOT_MAX, SCHED_FAST_OS,
     SCHED_FAST_SYNC, SCHED_LEAN_SUM, SUM_NORM_BF16_ENTRY, SUM_NORM_ENTRY, VERIFY_ONE_SHOT_MAX,
-    fast_sched, fast_sync_sched, intel_sched, intel_source, lean_sched, report_path, sched_kind,
-    source, sum_plan,
+    effective_gather_wire, fast_sched, fast_sync_sched, intel_sched, intel_source, lean_sched,
+    report_path, sched_kind, source, sum_plan,
 };
 use super::{LARGE_GRID, Schedule, pick, resolve_knobs, resolved_grids};
 use tessera_gpukit::backend::Backend as Gpu;
@@ -158,4 +158,30 @@ fn ce_drains_every_hit() {
         sum_plan(&g, "0xe223", Gpu::Intel, 4, 1 << 20, DType::Bf16, true),
         (3, 2)
     );
+}
+
+#[test]
+fn gather_wire_slot_cap() {
+    for (wire, bf16, has_ce, want) in [
+        (DType::Fp8, false, false, DType::Fp8),
+        (DType::Fp8, true, false, DType::Fp8),
+        (DType::Fp8, false, true, DType::F32),
+        (DType::Fp8, true, true, DType::Bf16),
+        (DType::Bf16, false, true, DType::Bf16),
+        (DType::Bf16, true, true, DType::Bf16),
+        (DType::F32, false, true, DType::F32),
+        (DType::F16, false, true, DType::F16),
+    ] {
+        assert_eq!(effective_gather_wire(wire, bf16, has_ce), want);
+    }
+    for max_floats in [super::MAX_FLOATS, super::WIDE_MAX_FLOATS] {
+        let fp8 = super::wire_chunk_for(max_floats, DType::Fp8);
+        let bf16 = super::wire_chunk_for(max_floats, effective_gather_wire(DType::Fp8, true, true));
+        let f32 = super::wire_chunk_for(max_floats, effective_gather_wire(DType::Fp8, false, true));
+        assert_eq!((f32, bf16), (max_floats, max_floats * 2 - 16));
+        assert!(f32 < bf16 && bf16 < fp8);
+        assert!(super::wire_bytes(fp8, DType::Bf16) > max_floats * 4);
+        assert!(super::wire_bytes(bf16, DType::Bf16) <= max_floats * 4);
+        assert!(super::wire_bytes(f32, DType::F32) <= max_floats * 4);
+    }
 }

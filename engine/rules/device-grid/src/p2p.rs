@@ -654,6 +654,7 @@ where
     ) -> Result<bool, tessera_run::Error> {
         let (part, total, rows, my_off) = shape;
         self.check_alive()?;
+        let wire = fused::effective_gather_wire(wire, bf16, self.p2p_ce.is_some());
         let max_cols = wire_chunk_for(self.max_floats, wire);
         let fits = rows > 0
             && part > 0

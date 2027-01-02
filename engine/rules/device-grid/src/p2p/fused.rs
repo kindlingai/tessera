@@ -62,6 +62,15 @@ pub(crate) const HC_POST_BF16_ENTRY: &str = "tessera_p2p_hc_post_bf16";
 pub(crate) const GATHER_BF16_ENTRY: &str = "tessera_p2p_gather_bf16";
 pub(crate) const GATHER_FP8_ENTRY: &str = "tessera_p2p_gather_fp8";
 
+/// Effective gather wire dtype after `p2p_ce` Fp8 downgrade.
+pub(crate) const fn effective_gather_wire(wire: DType, bf16: bool, has_p2p_ce: bool) -> DType {
+    match (wire, has_p2p_ce) {
+        (DType::Fp8, true) if bf16 => DType::Bf16,
+        (DType::Fp8, true) => DType::F32,
+        _ => wire,
+    }
+}
+
 /// Launches column-wise gather with the chosen wire dtype.
 pub(crate) fn launch_gather<D>(
     p: &mut P2p<D>,
@@ -75,10 +84,6 @@ where
     D: Device + Launch<Kernel = <D as Device>::Kernel>,
 {
     let (part, total, rows, my_off) = shape;
-    let wire = match (wire, p.p2p_ce.is_some()) {
-        (DType::Fp8, true) => [DType::F32, DType::Bf16][usize::from(bf16)],
-        _ => wire,
-    };
     let pb = wire_bytes(part as usize, wire);
     let collect = wire_bytes(total as usize, wire) >= COLLECT_GRID_BYTES;
     let (sched, grid, mut args) = p.prepare((pb, pb), (from, to), collect, bf16)?;
