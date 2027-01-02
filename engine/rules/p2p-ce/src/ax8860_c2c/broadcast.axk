@@ -1,0 +1,80 @@
+# Bidirectional ring Broadcast over NeuLink channels: out = x_root on every rank.
+# Channel 0 runs clockwise (+1); channel 1 runs counter-clockwise (-1) on disjoint 32B-aligned lines.
+kernel ax8860_c2c_broadcast
+
+param rank = 0
+param ranks = 4
+param root = 0
+param elems = 1024
+param channels = 2 in [1, 2]
+param fp32 = 0 in [0, 1]
+param chunk = 1048576
+
+cores 1
+
+let elem_bytes = 2 + 2 * fp32
+let line_elems = 32 / elem_bytes
+let lines = elems / line_elems
+
+assert ranks >= 2, "ring needs at least two ranks"
+assert rank < ranks, "rank must be less than ranks"
+assert root < ranks, "root must be less than ranks"
+assert elems > 0, "elems must be positive"
+assert channels == 1 || (elems % line_elems == 0 && lines >= channels), "multi-channel elems needs 32-byte lines per channel"
+assert chunk > 0, "chunk must be positive"
+
+if fp32 == 1 {
+    input x fp32[elems]
+    output out fp32[elems]
+} else {
+    input x bf16[elems]
+    output out bf16[elems]
+}
+
+chip rank
+include "sync.axk"
+
+signal rdy[channels]
+signal ack[channels]
+
+for ch in 0..channels {
+    let way = 1 - 2 * ch
+    let prev = (rank + ranks - way) % ranks
+    let next = (rank + ranks + way) % ranks
+    let dist = ((rank - root) * way + ranks) % ranks
+    let c0 = (channels == 2) * (ch * lines / channels) * line_elems
+    let c1 = (channels == 1) * elems + (channels == 2) * ((ch + 1) * lines / channels) * line_elems
+    let span = c1 - c0
+    let pieces = div_ceil(span, chunk)
+    channel ch {
+        sync_ring(rdy[ch], ack[ch], prev, next)
+        for h in 0..ranks - 1 {
+            if h == 0 {
+                if dist == 0 {
+                    for p in 0..pieces {
+                        let lo = c0 + p * chunk
+                        let hi = min(lo + chunk, c1)
+                        out[lo..hi] = link.copy(x[lo..hi])
+                    }
+                } else {
+                    if dist == 1 {
+                        for p in 0..pieces {
+                            let lo = c0 + p * chunk
+                            let hi = min(lo + chunk, c1)
+                            out[lo..hi] = link.copy(x[lo..hi]@prev)
+                        }
+                    }
+                }
+            } else {
+                if dist == h + 1 {
+                    for p in 0..pieces {
+                        let lo = c0 + p * chunk
+                        let hi = min(lo + chunk, c1)
+                        out[lo..hi] = link.copy(out[lo..hi]@prev)
+                    }
+                }
+            }
+            sync_ring(rdy[ch], ack[ch], prev, next)
+        }
+    }
+}

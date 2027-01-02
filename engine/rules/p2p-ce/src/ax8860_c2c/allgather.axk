@@ -1,0 +1,67 @@
+# Bidirectional ring AllGather over NeuLink channels: out[r * shard ..] = x_r.
+# Channel 0 runs clockwise (+1); channel 1 runs counter-clockwise (-1) on disjoint 32B-aligned lines.
+kernel ax8860_c2c_allgather
+
+param rank = 0
+param ranks = 4
+param elems = 1024
+param channels = 2 in [1, 2]
+param fp32 = 0 in [0, 1]
+param chunk = 1048576
+
+cores 1
+
+let elem_bytes = 2 + 2 * fp32
+let line_elems = 32 / elem_bytes
+let shard = elems / ranks
+let lines = shard / line_elems
+
+assert ranks >= 2, "ring needs at least two ranks"
+assert rank < ranks, "rank must be less than ranks"
+assert elems > 0 && elems % ranks == 0, "elems must be a positive multiple of ranks"
+assert channels == 1 || (shard % line_elems == 0 && lines >= channels), "multi-channel shard needs 32-byte lines per channel"
+assert chunk > 0, "chunk must be positive"
+
+if fp32 == 1 {
+    input x fp32[shard]
+    output out fp32[elems]
+} else {
+    input x bf16[shard]
+    output out bf16[elems]
+}
+
+chip rank
+include "sync.axk"
+
+signal rdy[channels]
+signal ack[channels]
+
+for ch in 0..channels {
+    let way = 1 - 2 * ch
+    let prev = (rank + ranks - way) % ranks
+    let next = (rank + ranks + way) % ranks
+    let c0 = (channels == 2) * (ch * lines / channels) * line_elems
+    let c1 = (channels == 1) * shard + (channels == 2) * ((ch + 1) * lines / channels) * line_elems
+    let span = c1 - c0
+    let pieces = div_ceil(span, chunk)
+    channel ch {
+        sync_ring(rdy[ch], ack[ch], prev, next)
+        for p in 0..pieces {
+            let off = c0 + p * chunk
+            let len = min(chunk, c1 - off)
+            out[rank * shard + off..+len] = link.copy(x[off..+len])
+            out[prev * shard + off..+len] = link.copy(x[off..+len]@prev)
+        }
+        sync_ring(rdy[ch], ack[ch], prev, next)
+        for g in 1..ranks - 1 {
+            let s = (rank + ranks * (g + 2) - way * (g + 1)) % ranks
+            let base = s * shard + c0
+            for p in 0..pieces {
+                let lo = base + p * chunk
+                let hi = min(lo + chunk, base + span)
+                out[lo..hi] = link.copy(out[lo..hi]@prev)
+            }
+            sync_ring(rdy[ch], ack[ch], prev, next)
+        }
+    }
+}

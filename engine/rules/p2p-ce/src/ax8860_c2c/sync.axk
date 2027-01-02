@@ -1,0 +1,14 @@
+# Two-phase self-clearing ring handshake for NeuLink channels.
+#
+# Strict alternation guarantees that:
+# - `prev` has completed all work before `sync_ring` when `await rdy >= 1` passes,
+# - `next` has completed all work before `sync_ring` when `await ack >= 1` passes,
+# - neither peer can post a signal for the next step or launch before this chip clears it.
+def sync_ring(rdy, ack, prev, next) {
+    post rdy@next = 1
+    await rdy >= 1
+    post rdy = 0
+    post ack@prev = 1
+    await ack >= 1
+    post ack = 0
+}

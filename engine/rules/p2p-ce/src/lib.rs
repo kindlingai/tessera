@@ -1,5 +1,6 @@
 //! Copy-Engine DMA collectives, pluggable wire codecs and grid sums.
 
+pub mod ax8860_c2c;
 mod ce;
 #[cfg(test)]
 mod ce_test;

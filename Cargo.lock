@@ -4712,6 +4712,9 @@ dependencies = [
 name = "tessera-p2p-ce"
 version = "0.1.0"
 dependencies = [
+ "open-ax8860-sim",
+ "open-ax8860-tinyc",
+ "tessera-ax8860-rt",
  "tessera-device",
  "tessera-gpukit",
  "tessera-lower",

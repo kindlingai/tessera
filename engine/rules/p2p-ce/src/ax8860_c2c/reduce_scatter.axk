@@ -1,0 +1,75 @@
+# Bidirectional ring ReduceScatter over NeuLink channels: out = sum_{r=0..ranks} x_r[rank * shard ..].
+# Ping-pongs between `work` and `out` on alternating hops so writes never alias peer reads.
+kernel ax8860_c2c_reduce_scatter
+
+param rank = 0
+param ranks = 4
+param elems = 1024
+param channels = 2 in [1, 2]
+param fp32 = 0 in [0, 1]
+param chunk = 1048576
+
+cores 1
+
+let elem_bytes = 2 + 2 * fp32
+let line_elems = 32 / elem_bytes
+let shard = elems / ranks
+let lines = shard / line_elems
+
+assert ranks >= 2, "ring needs at least two ranks"
+assert rank < ranks, "rank must be less than ranks"
+assert elems > 0 && elems % ranks == 0, "elems must be a positive multiple of ranks"
+assert channels == 1 || (shard % line_elems == 0 && lines >= channels), "multi-channel shard needs 32-byte lines per channel"
+assert chunk > 0, "chunk must be positive"
+
+if fp32 == 1 {
+    input x fp32[elems]
+    output work fp32[shard]
+    output out fp32[shard]
+} else {
+    input x bf16[elems]
+    output work bf16[shard]
+    output out bf16[shard]
+}
+
+chip rank
+include "sync.axk"
+
+signal rdy[channels]
+signal ack[channels]
+
+for ch in 0..channels {
+    let way = 1 - 2 * ch
+    let prev = (rank + ranks - way) % ranks
+    let next = (rank + ranks + way) % ranks
+    let c0 = (channels == 2) * (ch * lines / channels) * line_elems
+    let c1 = (channels == 1) * shard + (channels == 2) * ((ch + 1) * lines / channels) * line_elems
+    let span = c1 - c0
+    let pieces = div_ceil(span, chunk)
+    channel ch {
+        sync_ring(rdy[ch], ack[ch], prev, next)
+        for h in 0..ranks - 1 {
+            let left = ranks - 2 - h
+            let s = (rank + ranks * (left + 1) + way * left) % ranks
+            for p in 0..pieces {
+                let off = c0 + p * chunk
+                let len = min(chunk, c1 - off)
+                let src = s * shard + off
+                if h == 0 {
+                    if left % 2 == 0 {
+                        out[off..+len] = link.add(x[src..+len]@prev, x[src..+len])
+                    } else {
+                        work[off..+len] = link.add(x[src..+len]@prev, x[src..+len])
+                    }
+                } else {
+                    if left % 2 == 0 {
+                        out[off..+len] = link.add(work[off..+len]@prev, x[src..+len])
+                    } else {
+                        work[off..+len] = link.add(out[off..+len]@prev, x[src..+len])
+                    }
+                }
+            }
+            sync_ring(rdy[ch], ack[ch], prev, next)
+        }
+    }
+}
