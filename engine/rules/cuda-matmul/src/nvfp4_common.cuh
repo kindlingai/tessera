@@ -1,4 +1,8 @@
 // Shared Blackwell NVFP4 load, store, barrier, and epilogue helpers.
+
+#include <tessera/1/core>
+#include <tessera/1/mma>
+
 #ifndef TESSERA_NVFP4_COMMON_CUH
 #define TESSERA_NVFP4_COMMON_CUH
 
@@ -47,6 +51,10 @@ TESSERA_FN void nv4_st_cs_u32(u32* p, u32 v) {
     asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(p), "r"(v));
 }
 
+TESSERA_FN void nv4_st_cs_u2(u32* p, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(v.x), "r"(v.y));
+}
+
 TESSERA_FN void nv4_st_cs_f2(float2* p, float2 v) {
     asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};" :: "l"(p), "f"(v.x), "f"(v.y));
 }
@@ -79,6 +87,60 @@ TESSERA_FN uint2 nv4_ld_cs_u2_safe(const u8* p) {
     return make_uint2(
         u32(__ldg(h)) | (u32(__ldg(h + 1)) << 16u),
         u32(__ldg(h + 2)) | (u32(__ldg(h + 3)) << 16u));
+}
+
+TESSERA_FN float4 nv4_u2_f4(uint2 v) {
+    return make_float4(
+        __uint_as_float(v.x << 16u), __uint_as_float(v.x & 0xFFFF0000u),
+        __uint_as_float(v.y << 16u), __uint_as_float(v.y & 0xFFFF0000u));
+}
+
+TESSERA_FN float4 nv4_load4_dyn(const u8* base, u64 elem, bool bf) {
+    if (bf) return nv4_u2_f4(nv4_ld_cs_u2_safe(base + elem * 2ull));
+    return nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN float4 nv4_load4(const u8* base, u64 elem) {
+    if constexpr (BF) return nv4_u2_f4(nv4_ld_cs_u2_safe(base + elem * 2ull));
+    else return nv4_ld_cs_f4_safe(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN float4 nv4_load4_w(const u8* base, u64 elem) {
+    if constexpr (BF) {
+        const u8* p = base + elem * 2ull;
+        if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
+            return nv4_u2_f4(__ldg(reinterpret_cast<const uint2*>(p)));
+        }
+        const u16* h = reinterpret_cast<const u16*>(p);
+        return nv4_u2_f4(make_uint2(
+            u32(__ldg(h)) | (u32(__ldg(h + 1)) << 16u),
+            u32(__ldg(h + 2)) | (u32(__ldg(h + 3)) << 16u)));
+    }
+    return nv4_load_f32x4(reinterpret_cast<const float*>(base) + elem);
+}
+
+template <bool BF>
+TESSERA_FN void nv4_store4_cs(u8* base, u64 elem, float4 v) {
+    if constexpr (BF) {
+        u16* p = reinterpret_cast<u16*>(base) + elem;
+        uint2 u = make_uint2(prim::to_bf16x2(v.x, v.y), prim::to_bf16x2(v.z, v.w));
+        if ((reinterpret_cast<u64>(p) & 7ull) == 0ull) {
+            asm volatile("st.global.cs.v2.u32 [%0], {%1,%2};" :: "l"(p), "r"(u.x), "r"(u.y) : "memory");
+        } else {
+            p[0] = static_cast<u16>(u.x); p[1] = static_cast<u16>(u.x >> 16u);
+            p[2] = static_cast<u16>(u.y); p[3] = static_cast<u16>(u.y >> 16u);
+        }
+    } else {
+        float* p = reinterpret_cast<float*>(base) + elem;
+        if ((reinterpret_cast<u64>(p) & 15ull) == 0ull) {
+            asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+        } else {
+            p[0] = v.x; p[1] = v.y; p[2] = v.z; p[3] = v.w;
+        }
+    }
 }
 
 TESSERA_FN uint4 nv4_ld_u4_safe(const u8* p, const u8* w_lo, const u8* w_hi) {
@@ -165,32 +227,78 @@ TESSERA_FN void nv4_swizzle(u32 nb, u32 mb, u32 ob_in, u32 by_in, u32& bx, u32& 
     nv4_swizzle_lin(nb, mb, by_in * nb + ob_in, bx, by, sw);
 }
 
-TESSERA_FN float nv4_block_sum8(float sq, float* sm, u32 warp, u32 lane) {
+template <u32 NW, bool IS_MAX>
+TESSERA_FN float nv4_block_red_nw(float v, float* sm, u32 warp, u32 lane) {
 #pragma unroll
     for (u32 o = 16u; o > 0u; o >>= 1u) {
-        sq += __shfl_xor_sync(0xffffffffu, sq, o);
+        float peer = __shfl_xor_sync(0xffffffffu, v, o);
+        if constexpr (IS_MAX) v = fmaxf(v, peer);
+        else v += peer;
     }
-    if (lane == 0u) sm[warp] = sq;
+    if (lane == 0u) sm[warp] = v;
     tessera::prim::block_sync();
-    float tot = (lane < 8u) ? sm[lane] : 0.0f;
-    tot += __shfl_xor_sync(0xffffffffu, tot, 4u);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 2u);
-    tot += __shfl_xor_sync(0xffffffffu, tot, 1u);
-    return __shfl_sync(0xffffffffu, tot, 0u);
+    float r = (lane < NW) ? sm[lane] : 0.0f;
+    if constexpr (NW > 16u) {
+        float p = __shfl_xor_sync(0xffffffffu, r, 16u);
+        if constexpr (IS_MAX) r = fmaxf(r, p); else r += p;
+    }
+    if constexpr (NW > 8u) {
+        float p = __shfl_xor_sync(0xffffffffu, r, 8u);
+        if constexpr (IS_MAX) r = fmaxf(r, p); else r += p;
+    }
+    if constexpr (NW > 4u) {
+        float p = __shfl_xor_sync(0xffffffffu, r, 4u);
+        if constexpr (IS_MAX) r = fmaxf(r, p); else r += p;
+    }
+    if constexpr (NW > 2u) {
+        float p = __shfl_xor_sync(0xffffffffu, r, 2u);
+        if constexpr (IS_MAX) r = fmaxf(r, p); else r += p;
+    }
+    if constexpr (NW > 1u) {
+        float p = __shfl_xor_sync(0xffffffffu, r, 1u);
+        if constexpr (IS_MAX) r = fmaxf(r, p); else r += p;
+    }
+    return __shfl_sync(0xffffffffu, r, 0u);
+}
+
+template <u32 NW>
+TESSERA_FN float nv4_block_sum_nw(float sq, float* sm, u32 warp, u32 lane) {
+    return nv4_block_red_nw<NW, false>(sq, sm, warp, lane);
+}
+
+template <u32 NW>
+TESSERA_FN float2 nv4_block_sum2_nw(float sqa, float sqb, float* sm1, float* sm2, u32 warp, u32 lane) {
+#pragma unroll
+    for (u32 o = 16u; o > 0u; o >>= 1u) {
+        sqa += __shfl_xor_sync(0xffffffffu, sqa, o);
+        sqb += __shfl_xor_sync(0xffffffffu, sqb, o);
+    }
+    if (lane == 0u) {
+        sm1[warp] = sqa;
+        sm2[warp] = sqb;
+    }
+    tessera::prim::block_sync();
+    float ta = (lane < NW) ? sm1[lane] : 0.0f;
+    float tb = (lane < NW) ? sm2[lane] : 0.0f;
+    if constexpr (NW > 16u) { ta += __shfl_xor_sync(0xffffffffu, ta, 16u); tb += __shfl_xor_sync(0xffffffffu, tb, 16u); }
+    if constexpr (NW > 8u)  { ta += __shfl_xor_sync(0xffffffffu, ta, 8u);  tb += __shfl_xor_sync(0xffffffffu, tb, 8u);  }
+    if constexpr (NW > 4u)  { ta += __shfl_xor_sync(0xffffffffu, ta, 4u);  tb += __shfl_xor_sync(0xffffffffu, tb, 4u);  }
+    if constexpr (NW > 2u)  { ta += __shfl_xor_sync(0xffffffffu, ta, 2u);  tb += __shfl_xor_sync(0xffffffffu, tb, 2u);  }
+    if constexpr (NW > 1u)  { ta += __shfl_xor_sync(0xffffffffu, ta, 1u);  tb += __shfl_xor_sync(0xffffffffu, tb, 1u);  }
+    return make_float2(__shfl_sync(0xffffffffu, ta, 0u), __shfl_sync(0xffffffffu, tb, 0u));
+}
+
+template <u32 NW>
+TESSERA_FN float nv4_block_max_nw(float mx, float* sm, u32 warp, u32 lane) {
+    return nv4_block_red_nw<NW, true>(mx, sm, warp, lane);
+}
+
+TESSERA_FN float nv4_block_sum8(float sq, float* sm, u32 warp, u32 lane) {
+    return nv4_block_sum_nw<8u>(sq, sm, warp, lane);
 }
 
 TESSERA_FN float nv4_block_max8(float mx, float* sm, u32 warp, u32 lane) {
-#pragma unroll
-    for (u32 o = 16u; o > 0u; o >>= 1u) {
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    }
-    if (lane == 0u) sm[warp] = mx;
-    tessera::prim::block_sync();
-    float rmx = (lane < 8u) ? sm[lane] : 0.0f;
-    rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 4u));
-    rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 2u));
-    rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, 1u));
-    return __shfl_sync(0xffffffffu, rmx, 0u);
+    return nv4_block_max_nw<8u>(mx, sm, warp, lane);
 }
 
 TESSERA_FN bool nv4_safe_b(
@@ -438,15 +546,26 @@ TESSERA_FN void nv4_unpack_b_bl(const u32* bp, u32 q, u32& b0, u32& b1, u32& sb)
     sb = __byte_perm(sp, peer, 0x5140u);
 }
 
-TESSERA_FN void nv4_zero_fp4_row(
+template <u32 NW>
+TESSERA_FN void nv4_zero_fp4_row_nw(
     u32* out_u32, u64 c_tiles, float* row_scales, bool dyn,
     u32 by0, u32 lr, u32 ns, u32 row, u32 tid, u32 warp, u32 lane) {
     if (dyn && tid == 0u) row_scales[row] = 0.0f;
-    for (u32 s = warp; s < ns; s += 8u) {
+    for (u32 s = warp; s < ns; s += NW) {
         u64 tile = u64(by0) * ns + s;
-        if (lane < 16u) nv4_st_cs_u32(out_u32 + tile * 2048ull + lr * 16u + lane, 0u);
-        if (lane < 2u) nv4_st_cs_u32(out_u32 + c_tiles + tile * 256ull + lr * 2u + lane, 0u);
+        if (lane < 4u) {
+            nv4_st_cs_u4(
+                reinterpret_cast<uint4*>(out_u32 + tile * 2048ull + lr * 16u + (lane << 2u)),
+                make_uint4(0u, 0u, 0u, 0u));
+        }
+        if (lane == 0u) nv4_st_cs_u2(out_u32 + c_tiles + tile * 256ull + lr * 2u, make_uint2(0u, 0u));
     }
+}
+
+TESSERA_FN void nv4_zero_fp4_row(
+    u32* out_u32, u64 c_tiles, float* row_scales, bool dyn,
+    u32 by0, u32 lr, u32 ns, u32 row, u32 tid, u32 warp, u32 lane) {
+    nv4_zero_fp4_row_nw<8u>(out_u32, c_tiles, row_scales, dyn, by0, lr, ns, row, tid, warp, lane);
 }
 
 TESSERA_FN void nv4_emit_fp4_tile(
@@ -474,8 +593,50 @@ TESSERA_FN void nv4_emit_fp4_tile(
     u32 s_out = __shfl_sync(0xffffffffu, sw, (lane & 1u) << 2u);
     if (lane < 2u) nv4_st_cs_u32(out_u32 + s_off + lane, s_out);
 }
+
+// Half-warp 8-elem NVFP4 tile emit with 16B/8B stores.
+template <bool CS_OUT = true>
+TESSERA_FN void nv4_emit_fp4_tile8(
+    float4 a0, float4 a1, float scale, float inv6s,
+    u32* out_u32, u64 c_off, u64 s_off, u32 lr, u32 lane, bool live) {
+    u32 hl = lane & 15u;
+    u32 hbase = lane & 16u;
+    float mx0 = fmaxf(fmaxf(fabsf(a0.x), fabsf(a0.y)), fmaxf(fabsf(a0.z), fabsf(a0.w)));
+    float mx1 = fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w)));
+    float mx = fmaxf(mx0, mx1);
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1u, 2));
+    u32 sc = (scale > 0.0f && mx > 0.0f)
+        ? (tessera::mma::f2_e4m3x2(fminf(448.0f, mx * inv6s), 0.0f) & 0xFFu)
+        : 0u;
+    float den = scale * tessera::mma::e4m3_to_f32(sc);
+    u32 w32 = 0u;
+    if (sc && den > 0.0f) {
+        float inv = 1.0f / den;
+        w32 = nv4_encode8(
+            a0.x * inv, a0.y * inv, a0.z * inv, a0.w * inv,
+            a1.x * inv, a1.y * inv, a1.z * inv, a1.w * inv);
+    }
+    u32 w1 = __shfl_down_sync(0xffffffffu, w32, 1u, 4);
+    u32 w2 = __shfl_down_sync(0xffffffffu, w32, 2u, 4);
+    u32 w3 = __shfl_down_sync(0xffffffffu, w32, 3u, 4);
+    if (live && (hl & 3u) == 0u) {
+        uint4* dst = reinterpret_cast<uint4*>(out_u32 + c_off + nv4_swiz16(lr, hl >> 2u));
+        uint4 pk = make_uint4(w32, w1, w2, w3);
+        if constexpr (CS_OUT) nv4_st_cs_u4(dst, pk);
+        else *dst = pk;
+    }
+    u32 gs = __shfl_sync(0xffffffffu, sc, hbase | ((hl & 7u) << 1u));
+    u32 sw = nv4_scales(0xffffffffu, gs);
+    u32 s1 = __shfl_down_sync(0xffffffffu, sw, 4u, 8);
+    if (live && hl == 0u) {
+        uint2 spk = make_uint2(sw, s1);
+        if constexpr (CS_OUT) nv4_st_cs_u2(out_u32 + s_off, spk);
+        else *reinterpret_cast<uint2*>(out_u32 + s_off) = spk;
+    }
+}
 #endif
 
+// Register 4x4 quad butterfly transpose for 16B BF16 stores.
 TESSERA_FN uint4 nv4_bf16_shfl_x4(u32 p0, u32 p1, u32 p2, u32 p3, u32 q) {
     u32 s01 = __shfl_xor_sync(0xffffffffu, (q & 1u) ? p0 : p1, 1u, 4);
     u32 s23 = __shfl_xor_sync(0xffffffffu, (q & 1u) ? p2 : p3, 1u, 4);

@@ -8,6 +8,7 @@ mod forms_test;
 pub mod layout;
 #[cfg(test)]
 mod layout_test;
+pub mod nvfp4_shadow;
 pub mod trellis_form;
 /// The matmul epilogue mode word that `epilogue.h` reads.
 pub mod epilogue {

@@ -3362,6 +3362,8 @@ version = "0.1.0"
 dependencies = [
  "tessera-cuda-conv",
  "tessera-cuda-linear",
+ "tessera-cuda-mhc",
+ "tessera-cuda-rocm-trellis",
  "tessera-device",
  "tessera-device-linear",
  "tessera-gpukit",

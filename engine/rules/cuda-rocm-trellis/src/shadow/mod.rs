@@ -1,9 +1,11 @@
-//! Opt-in Blackwell boot-time NVFP4 shadow prefill rule for dense trellis.
+//! Opt-in Blackwell boot-time NVFP4 shadow prefill kernels and eligibility.
 
-use crate::{Backend, cuda_rule, dense_pick_cuda_pre, needs, plan_target, sm_arch};
+use crate::{Backend, needs, plan_target, sm_arch};
 use std::fmt;
-use tessera_graph::{Op, Order};
+use tessera_device::nvfp4_shadow::{LargeMCfg, pack_dyn_smem};
+use tessera_graph::{Op, Order, Stage, View};
 use tessera_linear::io::x_accepts;
+use tessera_linear::trellis_form::dense_pick_cuda_pre;
 use tessera_linear::{Dense, Epi, match_trellis_site};
 use tessera_lower::form::{ActDtype, Load as Stored, PrefillShadow};
 use tessera_lower::{
@@ -11,13 +13,6 @@ use tessera_lower::{
     Shape, SignSide, Source, Step, T, Term, Tree, load_key,
 };
 
-const LM_MIN_ROWS: usize = 257;
-const LM_MIN_N: usize = 512;
-const LM_MIN_TILES: usize = 16;
-const LM_SMEM_STD: usize = 90_752;
-const LM_SMEM_TAIL: usize = 47_232;
-const LM_THREADS: usize = 384;
-const LM_TAIL_THREADS: usize = 256;
 const SM121_INT8_MIN_ROWS: usize = 1536;
 
 tessera_lower::knob_table! {
@@ -25,24 +20,17 @@ tessera_lower::knob_table! {
     enabled = 1, knob 0..=1;
     min_rows = 256, knob 65..=65536;
     a4 = 2, knob 0..=2;
+    large_m = 1, knob 0..=1;
 }
 
-/// Compact `Debug` wrapper for `nvfp4.cu` source text.
+/// Compact `Debug` wrapper for CUDA NVFP4 source text.
 #[derive(Clone, Copy)]
-struct Nv4Text(&'static str);
+pub struct Nv4Text(pub &'static str);
 
 impl fmt::Debug for Nv4Text {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("nvfp4.cu")
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MmKind {
-    Bf16,
-    A4Small,
-    A4LargeM,
-    A4Tail,
 }
 
 fn nvfp4_text() -> Option<Nv4Text> {
@@ -60,50 +48,18 @@ fn nv4_source(text: Nv4Text, entry: &'static str, mode: usize, a4: usize) -> Sou
     )
 }
 
-fn pack_dyn_smem(k: usize, x_bf16: bool, a4: bool) -> usize {
-    if !a4 {
-        return 0;
-    }
-    if x_bf16 {
-        if (4097..=8192).contains(&k) {
-            k.div_ceil(8) * 16
-        } else {
-            0
-        }
-    } else if (2049..=8192).contains(&k) {
-        k.div_ceil(4) * 16
-    } else {
-        0
-    }
-}
-
-fn pick_mm_kind(m: usize, n: usize, units: usize, a4: bool) -> (MmKind, usize) {
-    if !a4 {
-        return (MmKind::Bf16, 0);
-    }
-    let large_tiles = m.div_ceil(256).saturating_mul(n.div_ceil(128));
-    if m < LM_MIN_ROWS || n < LM_MIN_N || large_tiles < LM_MIN_TILES {
-        return (MmKind::A4Small, 0);
-    }
-    let sms = units.max(1);
-    let tail_tiles = m.div_ceil(128).saturating_mul(n.div_ceil(64));
-    let large_work = 4usize.saturating_mul(large_tiles.div_ceil(sms));
-    let tail_work = 2usize.saturating_mul(tail_tiles.div_ceil(sms.saturating_mul(2)));
-    let use_tail = large_tiles < sms.saturating_mul(2)
-        && tail_work.saturating_mul(4) <= large_work.saturating_mul(3);
-    if use_tail {
-        (MmKind::A4Tail, tail_tiles.min(sms.saturating_mul(2)))
-    } else {
-        (MmKind::A4LargeM, large_tiles.min(sms))
-    }
-}
-
 fn scale_ok(form: &dyn Stored) -> bool {
     matches!(form.name(), "f32" | "f16" | "b128_f16")
 }
 
 /// Finds `Op::Matmul` for `weight` under `at`, skipping `skip`.
-fn find_weight_matmul(tree: &Tree, at: T, weight: T, skip: Option<T>, depth: usize) -> Option<T> {
+pub fn shadow_weight_matmul(
+    tree: &Tree,
+    at: T,
+    weight: T,
+    skip: Option<T>,
+    depth: usize,
+) -> Option<T> {
     if Some(at) == skip || depth == 0 {
         return None;
     }
@@ -115,7 +71,7 @@ fn find_weight_matmul(tree: &Tree, at: T, weight: T, skip: Option<T>, depth: usi
         return None;
     }
     for &arg in &node.args {
-        if let Some(mm) = find_weight_matmul(tree, arg, weight, skip, depth - 1) {
+        if let Some(mm) = shadow_weight_matmul(tree, arg, weight, skip, depth - 1) {
             return Some(mm);
         }
     }
@@ -208,10 +164,10 @@ fn pack_load(k: &Nv4ShadowPack) -> Load {
 
 #[derive(Clone, Copy, Debug, Kernel)]
 #[launch(
-    name = "trellis_nvfp4_shadow_mm",
+    name = mm_name(self),
     sizes = [self.m, self.n, self.k],
     work = self.m as f64 * self.n as f64 * self.k as f64,
-    guess = GUESS * 0.12,
+    guess = if self.lm.is_some() { GUESS * 0.11 } else { GUESS * 0.12 },
     order = Order::PerConfig,
     needs = mm_needs(self),
     accepts = mm_accepts,
@@ -219,7 +175,17 @@ fn pack_load(k: &Nv4ShadowPack) -> Load {
     source = mm_source(self),
     launches = mm_launches,
     load = Some(mm_load(self)),
-    load_key = load_key((self.m, self.n, self.k, self.x_bf16, self.y_bf16, self.kind, self.ctas, self.turned, self.form.name())),
+    load_key = load_key((
+        self.m,
+        self.n,
+        self.k,
+        self.x_bf16,
+        self.y_bf16,
+        self.a4,
+        self.lm,
+        self.turned,
+        self.form.name(),
+    )),
 )]
 struct Nv4ShadowMm {
     m: usize,
@@ -227,11 +193,35 @@ struct Nv4ShadowMm {
     k: usize,
     x_bf16: bool,
     y_bf16: bool,
-    kind: MmKind,
-    ctas: usize,
+    a4: bool,
+    lm: Option<LargeMCfg>,
     turned: bool,
     form: &'static dyn Stored,
     text: Nv4Text,
+}
+
+fn mm_name(k: &Nv4ShadowMm) -> &'static str {
+    if k.lm.is_some() {
+        "trellis_nvfp4_shadow_mm_lm"
+    } else {
+        "trellis_nvfp4_shadow_mm"
+    }
+}
+
+fn mm_source(k: &Nv4ShadowMm) -> Source {
+    if let Some(cfg) = k.lm {
+        return cfg.source_from(k.text.0, false);
+    }
+    nv4_source(
+        k.text,
+        if k.a4 {
+            "tessera_nvfp4_a4"
+        } else {
+            "tessera_nvfp4_mma"
+        },
+        if k.a4 { 3 } else { 5 },
+        if k.a4 { 2 } else { 0 },
+    )
 }
 
 fn mm_accepts(k: &Nv4ShadowMm, input: usize, form: &dyn Stored) -> bool {
@@ -243,52 +233,22 @@ fn mm_accepts(k: &Nv4ShadowMm, input: usize, form: &dyn Stored) -> bool {
     }
 }
 
-fn mm_source(k: &Nv4ShadowMm) -> Source {
-    match k.kind {
-        MmKind::Bf16 => nv4_source(k.text, "tessera_nvfp4_mma", 5, 0),
-        MmKind::A4Small => nv4_source(k.text, "tessera_nvfp4_a4", 3, 2),
-        MmKind::A4LargeM => tessera_device::cuda_source_with(
-            k.text.0,
-            "tessera_nvfp4_large_m",
-            [("NV4_MODE", 7), ("NV4LM_MULTI", 0), ("NV4LM_STREAM_W", 0)],
-        ),
-        MmKind::A4Tail => tessera_device::cuda_source_with(
-            k.text.0,
-            "tessera_nvfp4_tail_128x64",
-            [
-                ("NV4_MODE", 7),
-                ("NV4LM_MULTI", 0),
-                ("NV4LM_STREAM_W", 0),
-                ("NV4LM_TAIL", 1),
-            ],
-        ),
-    }
-}
-
 fn mm_needs(k: &Nv4ShadowMm) -> Needs {
-    match k.kind {
-        MmKind::Bf16 => Needs {
-            bf16_tile: true,
-            ..needs(Backend::Cuda, 45_072, 256)
-        },
-        MmKind::A4Small => Needs {
+    if let Some(cfg) = k.lm {
+        return cfg.needs();
+    }
+    if k.a4 {
+        Needs {
             bf16_tile: true,
             mxfp8_tile: true,
             dynamic_shared: 84_096,
             ..needs(Backend::Cuda, 0, 256)
-        },
-        MmKind::A4LargeM => Needs {
+        }
+    } else {
+        Needs {
             bf16_tile: true,
-            mxfp8_tile: true,
-            dynamic_shared: LM_SMEM_STD,
-            ..needs(Backend::Cuda, 0, LM_THREADS)
-        },
-        MmKind::A4Tail => Needs {
-            bf16_tile: true,
-            mxfp8_tile: true,
-            dynamic_shared: LM_SMEM_TAIL,
-            ..needs(Backend::Cuda, 0, LM_TAIL_THREADS)
-        },
+            ..needs(Backend::Cuda, 45_072, 256)
+        }
     }
 }
 
@@ -313,67 +273,40 @@ fn mm_launches(k: &Nv4ShadowMm, step: &Step) -> Vec<Launch> {
         Arg::count(k.k),
         Arg::count(flags as usize),
     ];
-    if k.kind != MmKind::Bf16 {
+    if k.a4 {
         args.push(Arg::value(&0.0f32));
     }
-    let grid = match k.kind {
-        MmKind::Bf16 => Shape::grid((k.n.div_ceil(128), k.m.div_ceil(128)), 256),
-        MmKind::A4Small => Shape::grid((k.n.div_ceil(128), k.m.div_ceil(256)), 256),
-        MmKind::A4LargeM => Shape::grid((k.ctas, 1), LM_THREADS),
-        MmKind::A4Tail => Shape::grid((k.ctas, 1), LM_TAIL_THREADS),
+    let grid = if let Some(cfg) = k.lm {
+        cfg.grid()
+    } else if k.a4 {
+        Shape::grid((k.n.div_ceil(128), k.m.div_ceil(256)), 256)
+    } else {
+        Shape::grid((k.n.div_ceil(128), k.m.div_ceil(128)), 256)
     };
     vec![Launch { args, shape: grid }]
 }
 
 fn mm_load(k: &Nv4ShadowMm) -> Load {
-    let (group, ctas, trips, smem, a4) = match k.kind {
-        MmKind::Bf16 => (
-            256,
-            k.n.div_ceil(128) * k.m.div_ceil(128),
-            k.k.div_ceil(64),
-            45_072.0,
-            false,
-        ),
-        MmKind::A4Small => (
-            256,
-            k.n.div_ceil(128) * k.m.div_ceil(256),
-            k.k.div_ceil(128),
-            84_096.0,
-            true,
-        ),
-        MmKind::A4LargeM => {
-            let tiles = k.m.div_ceil(256) * k.n.div_ceil(128);
-            (
-                LM_THREADS,
-                k.ctas,
-                tiles.div_ceil(k.ctas.max(1)) * k.k.div_ceil(128),
-                LM_SMEM_STD as f64,
-                true,
-            )
-        }
-        MmKind::A4Tail => {
-            let tiles = k.m.div_ceil(128) * k.n.div_ceil(64);
-            (
-                LM_TAIL_THREADS,
-                k.ctas,
-                tiles.div_ceil(k.ctas.max(1)) * k.k.div_ceil(128),
-                LM_SMEM_TAIL as f64,
-                true,
-            )
-        }
-    };
     let w_bytes = 4 + k.n * (k.k / 16) * 9;
-    let x_bytes = if a4 {
+    if let Some(cfg) = k.lm {
+        return cfg.traffic(k.m, k.n, k.k, k.y_bf16, w_bytes);
+    }
+    let (gx, gy, k_step, smem) = if k.a4 {
+        (k.n.div_ceil(128), k.m.div_ceil(256), 128, 84_096.0)
+    } else {
+        (k.n.div_ceil(128), k.m.div_ceil(128), 64, 45_072.0)
+    };
+    let x_bytes = if k.a4 {
         k.m * (k.k / 16) * 9
     } else {
         k.m * k.k * 2
     };
     let y_bpe = if k.y_bf16 { 2 } else { 4 };
     Load {
-        group,
-        threads: ctas * group,
+        group: 256,
+        threads: gx * gy * 256,
         group_bytes: smem,
-        trips: trips as f64,
+        trips: k.k.div_ceil(k_step) as f64,
         reads: vec![w_bytes as f64, x_bytes as f64],
         written: (y_bpe * k.m * k.n) as f64,
         flight: 1024.0,
@@ -381,13 +314,17 @@ fn mm_load(k: &Nv4ShadowMm) -> Load {
     }
 }
 
+/// Planned dense NVFP4 shadow configuration.
+pub struct ShadowPlan {
+    pub text: Nv4Text,
+    pub a4: bool,
+    pub large_m: bool,
+    pub lm: Option<LargeMCfg>,
+    pub words: usize,
+}
+
 /// Checks whether `d` can run on NVFP4 shadows.
-fn eligible_dense(
-    tree: &Tree,
-    at: T,
-    d: &Dense,
-    skip: Option<T>,
-) -> Option<(Nv4Text, bool, usize)> {
+pub fn shadow_eligible_dense(tree: &Tree, at: T, d: &Dense, skip: Option<T>) -> Option<ShadowPlan> {
     if tree.prefill_shadow != PrefillShadow::All
         || !sm_arch(&tree.chip).is_some_and(|v| v >= 120)
         || d.pre_rotated
@@ -399,7 +336,7 @@ fn eligible_dense(
     {
         return None;
     }
-    let mm = find_weight_matmul(tree, at, d.w, skip, 12)?;
+    let mm = shadow_weight_matmul(tree, at, d.w, skip, 12)?;
     if tree.compute_at(mm) != Compute::Bf16 {
         return None;
     }
@@ -423,16 +360,33 @@ fn eligible_dense(
     if tune.enabled() == 0 || d.m < min_rows {
         return None;
     }
-    let gy = d.m.div_ceil(if a4 { 256 } else { 128 });
+    let large_m = tune.large_m() != 0;
+    let use_lm = a4 && large_m && !tree.bars("trellis_nvfp4_shadow_mm_lm");
+    let lm = use_lm
+        .then(|| LargeMCfg::plan_shadow(&tree.chip, tree.units, d.m, d.n, d.k))
+        .flatten();
     let pack_gx = pack_grid_x(d.m, d.k, a4)?;
-    if gy > 65_535 || pack_gx > i32::MAX as usize || d.n.div_ceil(128) > i32::MAX as usize {
+    if pack_gx > i32::MAX as usize {
         return None;
     }
+    if lm.is_none() {
+        let gy = d.m.div_ceil(if a4 { 256 } else { 128 });
+        if gy > 65_535 || d.n.div_ceil(128) > i32::MAX as usize {
+            return None;
+        }
+    }
     let words = shadow_words(d.m, d.k, a4)?;
-    Some((nvfp4_text()?, a4, words))
+    Some(ShadowPlan {
+        text: nvfp4_text()?,
+        a4,
+        large_m,
+        lm,
+        words,
+    })
 }
 
-fn shadow_barred(tree: &Tree) -> bool {
+/// Checks whether dense NVFP4 shadow rules are barred.
+pub fn shadow_barred(tree: &Tree) -> bool {
     tree.bars("trellis_nvfp4_shadow")
         || tree.bars("trellis_nvfp4_shadow_pack")
         || tree.bars("trellis_nvfp4_shadow_mm")
@@ -443,7 +397,7 @@ pub(crate) fn yields(tree: &Tree, at: T, d: &Dense, epi: Epi, rule: &str) -> boo
     if tree.favors(rule) || shadow_barred(tree) {
         return false;
     }
-    eligible_dense(tree, at, d, epi.other).is_some()
+    shadow_eligible_dense(tree, at, d, epi.other).is_some()
 }
 
 /// Yields plain dense trellis rules when `trellis_nvfp4_shadow` covers `d`.
@@ -451,48 +405,132 @@ pub fn nvfp4_shadow_yields(tree: &Tree, at: T, d: &Dense, rule: &str) -> bool {
     yields(tree, at, d, Epi::default(), rule)
 }
 
-/// Lowers dense trellis prefill onto boot-time `nvfp4` shadows.
-fn eval_shadow(tree: &Tree, at: T) -> Option<Vec<Draft>> {
-    if shadow_barred(tree) {
-        return None;
-    }
-    let (d, epi) = match_trellis_site(tree, at, dense_pick_cuda_pre)?;
-    if epi.mode != 0 {
-        return None;
-    }
-    let (text, a4, words) = eligible_dense(tree, at, &d, None)?;
-    let (kind, ctas) = pick_mm_kind(d.m, d.n, tree.units, a4);
+/// Builds the dense NVFP4 shadow activation pack draft.
+pub fn shadow_pack_draft(d: &Dense, plan: &ShadowPlan) -> Draft {
     let pack = Nv4ShadowPack {
         m: d.m,
         k: d.k,
-        words,
+        words: plan.words,
         x_bf16: d.x_bf16,
-        a4,
-        text,
+        a4: plan.a4,
+        text: plan.text,
     };
-    let mut reads = vec![Read::Draft(0), Read::Node(d.w)];
+    Draft::new(pack, [Read::Node(d.x)], plan.words)
+}
+
+/// Builds the dense NVFP4 shadow matmul draft.
+pub fn shadow_mm_draft(d: &Dense, plan: &ShadowPlan, src: Read, lm_text: &'static str) -> Draft {
+    let mut reads = vec![src, Read::Node(d.w)];
     if let Some([su, sv]) = d.turn {
         reads.extend([Read::Node(su), Read::Node(sv)]);
     }
+    let text = if plan.lm.is_some() {
+        Nv4Text(lm_text)
+    } else {
+        plan.text
+    };
     let mm_k = Nv4ShadowMm {
         m: d.m,
         n: d.n,
         k: d.k,
         x_bf16: d.x_bf16,
         y_bf16: d.y_bf16,
-        kind,
-        ctas,
+        a4: plan.a4,
+        lm: plan.lm,
         turned: d.turned(),
         form: d.form,
         text,
     };
-    Some(vec![
-        Draft::new(pack, [Read::Node(d.x)], words),
-        Draft::new(mm_k, reads, d.m * d.n),
-    ])
+    Draft::new(mm_k, reads, d.m * d.n)
 }
 
-cuda_rule!("trellis_nvfp4_shadow", eval_shadow);
+/// Checks whether `t` is a graph output.
+pub fn shadow_is_output(tree: &Tree, t: T) -> bool {
+    tree.outputs.iter().any(|(o, _)| *o == t)
+}
+
+fn direct_x_reader(tree: &Tree, at: T, x_t: T, depth: usize) -> Option<T> {
+    if depth == 0 || at == x_t {
+        return None;
+    }
+    let node = tree.node(at);
+    if node.args.contains(&x_t) {
+        return Some(at);
+    }
+    if tree.leaf(at) || matches!(node.term, Term::Op(Op::Select(_))) {
+        return None;
+    }
+    for &arg in &node.args {
+        if let Some(hit) = direct_x_reader(tree, arg, x_t, depth - 1) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Lists nodes covered when fusing pack on `x_t`.
+pub fn shadow_covered_for(tree: &Tree, raw_x: T, x_t: T, mm: T) -> Vec<T> {
+    let mut out = vec![mm];
+    if let Some(u) = direct_x_reader(tree, raw_x, x_t, 8)
+        && u != mm
+    {
+        out.push(u);
+    }
+    out
+}
+
+/// Peels one single-user identity reshape below `limit`.
+pub fn shadow_peel_reshape(tree: &Tree, node: T, limit: T) -> T {
+    if shadow_is_output(tree, node) {
+        return node;
+    }
+    let us = tree.users(node);
+    if us.len() != 1 {
+        return node;
+    }
+    let rs = us[0];
+    if rs.0 >= limit.0 || !matches!(tree.node(rs).term, Term::Op(Op::View(View::Reshape(_)))) {
+        return node;
+    }
+    if tree.node(rs).form.name() == tree.node(node).form.name()
+        && tree.elements(rs) == tree.elements(node)
+    {
+        rs
+    } else {
+        node
+    }
+}
+
+/// Resolves a direct or scaled dense trellis reader.
+pub fn shadow_resolve_dense_reader(tree: &Tree, r: T, x_t: T) -> Option<T> {
+    if let Some((d, epi)) = match_trellis_site(tree, r, dense_pick_cuda_pre)
+        && epi.mode == 0
+        && d.x == x_t
+    {
+        return Some(r);
+    }
+    if tree.node(r).term != Term::Stage(Stage::Mul) {
+        return None;
+    }
+    let mut cur = r;
+    for _ in 0..4 {
+        if shadow_is_output(tree, cur) {
+            return None;
+        }
+        let us = tree.users(cur);
+        if us.len() != 1 {
+            return None;
+        }
+        cur = us[0];
+        if let Some((d, epi)) = match_trellis_site(tree, cur, dense_pick_cuda_pre)
+            && epi.mode == 0
+            && d.x == x_t
+        {
+            return Some(cur);
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod shadow_test;

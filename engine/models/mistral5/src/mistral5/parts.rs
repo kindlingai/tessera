@@ -328,31 +328,36 @@ impl Gdp {
             conv(wk_raw, &self.k_conv1d, 1),
             conv(wv_raw, &self.v_conv1d, 2),
         );
-        // Consume gate before beta/decay so gdp_decay_beta stays intact.
-        let gate_in = wo_gate_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
         let r = c.gdp.householder;
-        let b_raw = h.matmul(&self.w_beta).act(Act::Sigmoid);
-        let decay_raw = h.matmul(&self.w_decay);
-        let (k, v, rate) = if r > 1 {
-            let k = k_raw.reshape(cat(
-                lead,
-                [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DK.into()],
-            ));
-            let v = v_raw.reshape(cat(
-                lead,
-                [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DV.into()],
-            ));
-            let b = b_raw.reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]));
-            (k, v, b)
+        let (k, v) = if r > 1 {
+            (
+                k_raw.reshape(cat(
+                    lead,
+                    [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DK.into()],
+                )),
+                v_raw.reshape(cat(
+                    lead,
+                    [GDP_HEADS.into(), HOUSEHOLDER.into(), GDP_DV.into()],
+                )),
+            )
         } else {
-            let k = k_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()]));
-            let v = v_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
-            let b = b_raw;
-            (k, v, b)
+            (
+                k_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DK.into()])),
+                v_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()])),
+            )
         };
         let dk = c.gdp.qk_dim as f32;
         let q = q.rms(L2_EPS / dk);
         let k = k.rms(L2_EPS / dk).scale(dk.sqrt().recip());
+        // Reshape gate after K norm so wo_gate_raw stays exposed.
+        let gate_in = wo_gate_raw.reshape(cat(lead, [GDP_HEADS.into(), GDP_DV.into()]));
+        let b_raw = h.matmul(&self.w_beta).act(Act::Sigmoid);
+        let decay_raw = h.matmul(&self.w_decay);
+        let rate = if r > 1 {
+            b_raw.reshape(cat(lead, [GDP_HEADS.into(), HOUSEHOLDER.into()]))
+        } else {
+            b_raw
+        };
         let a_neg = Vector::of(self.a_log.stored().act(Act::Exp).scale(-1.0));
         let soft = decay_raw.add_vector(&self.dt_bias).act(Act::Softplus);
         let decay = soft.mul_vector(&a_neg);

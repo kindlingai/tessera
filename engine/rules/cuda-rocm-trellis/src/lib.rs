@@ -29,7 +29,11 @@ pub(crate) use prep_fuse::{PrepCfg, plan_trellis_pre, rocm_dense_pick_pre};
 pub use reduce::TrellisPrep;
 pub(crate) use reduce::TrellisRedEpi;
 pub use rocm_mma::rocm_trellis_source;
-pub use shadow::nvfp4_shadow_yields;
+pub use shadow::{
+    ShadowPlan, nvfp4_shadow_yields, shadow_barred, shadow_covered_for, shadow_eligible_dense,
+    shadow_is_output, shadow_mm_draft, shadow_pack_draft, shadow_peel_reshape,
+    shadow_resolve_dense_reader, shadow_weight_matmul,
+};
 pub(crate) use tessera_device::{Backend, cuda_rule, f32_only, io_defs, needs, sm_arch};
 use tessera_linear::Dense;
 use tessera_linear::io::{BLOCK, RocmSource, cuda_needs, pick_divisor};

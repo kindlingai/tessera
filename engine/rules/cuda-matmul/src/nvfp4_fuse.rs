@@ -20,19 +20,19 @@ tessera_device::device_module!(
     nv4_fuse_source_with = Cuda("nvfp4_fuse.kernel", NV4_FUSE_SRC, LOCAL)
 );
 
-fn is_io_form(f: &'static dyn Stored) -> bool {
+pub(super) fn is_io_form(f: &'static dyn Stored) -> bool {
     matches!(f.name(), "f32" | "bf16")
 }
 
-fn is_bf16(f: &'static dyn Stored) -> bool {
+pub(super) fn is_bf16(f: &'static dyn Stored) -> bool {
     f.name() == "bf16"
 }
 
-fn is_output(tree: &Tree, t: T) -> bool {
+pub(super) fn is_output(tree: &Tree, t: T) -> bool {
     tree.outputs.iter().any(|(o, _)| *o == t)
 }
 
-fn pick_mode<V>(mode: PackMode, tiled: V, dyn_tiled: V, bf16: V) -> V {
+pub(super) fn pick_mode<V>(mode: PackMode, tiled: V, dyn_tiled: V, bf16: V) -> V {
     match mode {
         PackMode::Tiled => tiled,
         PackMode::DynTiled => dyn_tiled,
@@ -41,7 +41,7 @@ fn pick_mode<V>(mode: PackMode, tiled: V, dyn_tiled: V, bf16: V) -> V {
     }
 }
 
-fn pack_needs(mode: PackMode, smem: usize) -> Needs {
+pub(super) fn pack_needs(mode: PackMode, smem: usize) -> Needs {
     match mode {
         PackMode::Tiled | PackMode::DynTiled => Needs {
             mxfp8_tile: true,
@@ -206,16 +206,26 @@ struct Nv4PackGlu {
     gate_bf16: bool,
     val_bf16: bool,
     sigmoid: bool,
+    shadow: bool,
 }
 
 impl Nv4PackGlu {
     fn kname(&self) -> &'static str {
-        pick_mode(
-            self.mode,
-            "cuda_nvfp4_pack_glu_tiled",
-            "cuda_nvfp4_pack_glu_dyn",
-            "cuda_nvfp4_pack_glu_bf16",
-        )
+        if self.shadow {
+            pick_mode(
+                self.mode,
+                "trellis_nvfp4_shadow_pack_glu_tiled",
+                "trellis_nvfp4_shadow_pack_glu_dyn",
+                "trellis_nvfp4_shadow_pack_glu_bf16",
+            )
+        } else {
+            pick_mode(
+                self.mode,
+                "cuda_nvfp4_pack_glu_tiled",
+                "cuda_nvfp4_pack_glu_dyn",
+                "cuda_nvfp4_pack_glu_bf16",
+            )
+        }
     }
 
     fn entry(&self) -> &'static str {
@@ -245,43 +255,21 @@ impl Nv4PackGlu {
     }
 
     fn grid(&self) -> Shape {
-        match self.mode {
-            PackMode::Tiled => {
-                let ns = self.k.div_ceil(128);
-                let m_pad = self.m.div_ceil(256) * 256;
-                Shape::grid(((m_pad * ns).div_ceil(8), 1), 256)
-            }
-            PackMode::DynTiled => {
-                let m_pad = self.m.div_ceil(256) * 256;
-                Shape::grid((m_pad, 1), 256)
-            }
-            PackMode::Bf16Tiled => {
-                let nc = self.k / 64;
-                let m_pad = self.m.div_ceil(128) * 128;
-                Shape::grid(((m_pad * nc * 8).div_ceil(256), 1), 256)
-            }
-            _ => unreachable!(),
-        }
+        pack_grid(self.mode, self.m, self.k)
     }
 
     fn make_launches(&self, step: &Step) -> Vec<Launch> {
         let flags = usize::from(self.gate_bf16)
             | (usize::from(self.val_bf16) << 1)
             | (usize::from(self.sigmoid) << 2);
-        let mut launch = Launch::plain(step, &[self.m, self.k, flags], self.grid());
-        if let Some(s) = self.scale {
-            launch.args.push(Arg::value(&s));
-        }
-        vec![launch]
+        pack_launch(step, &[self.m, self.k, flags], self.grid(), self.scale)
     }
 
     fn traffic(&self) -> Load {
-        let eg = if self.gate_bf16 { 2 } else { 4 };
-        let ev = if self.val_bf16 { 2 } else { 4 };
-        let ctas = match self.grid() {
-            Shape::Grid { across, down, .. } => across * down,
-            _ => 1,
-        };
+        let (eg, ev) = (
+            if self.gate_bf16 { 2 } else { 4 },
+            if self.val_bf16 { 2 } else { 4 },
+        );
         let trip = Ops {
             float: 16.0,
             special: 4.0,
@@ -291,16 +279,14 @@ impl Nv4PackGlu {
             width: 12.0,
             ..Ops::default()
         };
-        Load {
-            group: 256,
-            threads: ctas * 256,
-            group_bytes: self.smem() as f64,
-            trips: 1.0,
+        let reads = vec![(self.m * self.k * eg) as f64, (self.m * self.k * ev) as f64];
+        pack_traffic(
+            self.grid(),
+            self.smem(),
             trip,
-            reads: vec![(self.m * self.k * eg) as f64, (self.m * self.k * ev) as f64],
-            written: (self.words * 4) as f64,
-            flight: (4 * (eg + ev)) as f64,
-        }
+            reads,
+            (self.words, (4 * (eg + ev)) as f64),
+        )
     }
 }
 
@@ -345,24 +331,36 @@ struct Nv4PackNorm {
     post_eps: f32,
     next_eps: f32,
     scale: Option<f32>,
+    shadow: bool,
 }
 
 impl Nv4PackNorm {
     fn kname(&self) -> &'static str {
-        if self.has_post {
-            pick_mode(
+        match (self.shadow, self.has_post) {
+            (true, true) => pick_mode(
+                self.mode,
+                "trellis_nvfp4_shadow_pack_pna_tiled",
+                "trellis_nvfp4_shadow_pack_pna_dyn",
+                "trellis_nvfp4_shadow_pack_pna_bf16",
+            ),
+            (true, false) => pick_mode(
+                self.mode,
+                "trellis_nvfp4_shadow_pack_rms_tiled",
+                "trellis_nvfp4_shadow_pack_rms_dyn",
+                "trellis_nvfp4_shadow_pack_rms_bf16",
+            ),
+            (false, true) => pick_mode(
                 self.mode,
                 "cuda_nvfp4_pack_pna_tiled",
                 "cuda_nvfp4_pack_pna_dyn",
                 "cuda_nvfp4_pack_pna_bf16",
-            )
-        } else {
-            pick_mode(
+            ),
+            (false, false) => pick_mode(
                 self.mode,
                 "cuda_nvfp4_pack_rms_tiled",
                 "cuda_nvfp4_pack_rms_dyn",
                 "cuda_nvfp4_pack_rms_bf16",
-            )
+            ),
         }
     }
 
@@ -507,18 +505,101 @@ impl Nv4PackNorm {
     }
 }
 
-/// Builds a fused pack draft absorbing GLU, PNA, or RMSNorm.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_fused_pack(
+pub(super) fn pack_grid(mode: PackMode, m: usize, k: usize) -> Shape {
+    match mode {
+        PackMode::Tiled => {
+            let ns = k.div_ceil(128);
+            let m_pad = m.div_ceil(256) * 256;
+            Shape::grid(((m_pad * ns).div_ceil(8), 1), 256)
+        }
+        PackMode::DynTiled => {
+            let m_pad = m.div_ceil(256) * 256;
+            Shape::grid((m_pad, 1), 256)
+        }
+        PackMode::Bf16Tiled => {
+            let nc = k / 64;
+            let m_pad = m.div_ceil(128) * 128;
+            Shape::grid(((m_pad * nc * 8).div_ceil(256), 1), 256)
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn pack_launch(
+    step: &Step,
+    counts: &[usize],
+    grid: Shape,
+    scale: Option<f32>,
+) -> Vec<Launch> {
+    let mut launch = Launch::plain(step, counts, grid);
+    if let Some(s) = scale {
+        launch.args.push(Arg::value(&s));
+    }
+    vec![launch]
+}
+
+pub(super) fn pack_traffic(
+    grid: Shape,
+    smem: usize,
+    trip: Ops,
+    reads: Vec<f64>,
+    (words, flight): (usize, f64),
+) -> Load {
+    let ctas = match grid {
+        Shape::Grid { across, down, .. } => across * down,
+        _ => 1,
+    };
+    Load {
+        group: 256,
+        threads: ctas * 256,
+        group_bytes: smem as f64,
+        trips: 1.0,
+        trip,
+        reads,
+        written: (words * 4) as f64,
+        flight,
+    }
+}
+
+pub(crate) use super::nvfp4_fuse_ext::PackCfg;
+
+/// Computes tiled or dynamic-tiled NVFP4 pack layout.
+pub(crate) fn tiled_pack_cfg(
+    m: usize,
+    k: usize,
+    dyn_a4: bool,
+    scale: Option<f32>,
+) -> Option<PackCfg> {
+    let ns = k.div_ceil(128);
+    let m_blk = m.div_ceil(256).checked_mul(2)?;
+    let base = m_blk.checked_mul(ns)?.checked_mul(2304)?;
+    let (mode, words, pack_scale) = if dyn_a4 {
+        let w = base.checked_add(m_blk.checked_mul(128)?)?;
+        w.checked_mul(4)?;
+        (PackMode::DynTiled, w, None)
+    } else {
+        base.checked_mul(4)?;
+        (PackMode::Tiled, base, Some(scale?))
+    };
+    Some(PackCfg {
+        m,
+        k,
+        mode,
+        words,
+        scale: pack_scale,
+        shadow: false,
+    })
+}
+
+/// Builds a fused pack draft over covered roots.
+pub(crate) fn try_fused_pack_covered(
     tree: &Tree,
     at: T,
     x_t: T,
-    m: usize,
-    k: usize,
-    mode: PackMode,
-    words: usize,
-    scale: Option<f32>,
+    covered: &[T],
+    cfg: PackCfg,
 ) -> Option<Draft> {
+    let (m, k, mode, words, scale) = (cfg.m, cfg.k, cfg.mode, cfg.words, cfg.scale);
     if !matches!(
         mode,
         PackMode::Tiled | PackMode::DynTiled | PackMode::Bf16Tiled
@@ -542,12 +623,18 @@ pub(crate) fn try_fused_pack(
             gate_bf16: is_bf16(plain(tree.node(gate).form)),
             val_bf16: is_bf16(plain(tree.node(val).form)),
             sigmoid,
+            shadow: cfg.shadow,
         };
         check_grid(kernel.grid())?;
         return Some(Draft::new(kernel, [gate, val], words));
     }
 
-    // 2) post_norm_add_norm -> Pack (or 3) plain rms_norm -> Pack)
+    // 2) (Clamped) ReLU^2 or wide-residual RMSNorm -> Pack
+    if let Some(d) = super::nvfp4_fuse_ext::try_fused_pack_ext(tree, at, x_t, covered, cfg) {
+        return Some(d);
+    }
+
+    // 3) post_norm_add_norm -> Pack (or 4) plain rms_norm -> Pack)
     if k > FUSE_REG_MAX_K {
         return None;
     }
@@ -598,6 +685,7 @@ pub(crate) fn try_fused_pack(
                     post_eps: post_ns.eps,
                     next_eps: next_ns.eps,
                     scale,
+                    shadow: cfg.shadow,
                 };
                 check_grid(kernel.grid())?;
                 let mut draft = Draft::new(
@@ -613,7 +701,10 @@ pub(crate) fn try_fused_pack(
         }
     }
 
-    // 3) Plain rms_norm -> Pack
+    // 3) Plain rms_norm -> Pack (skip wide ReadNorm)
+    if tessera_cuda_mhc::match_wide_norm(tree, x_t, at, m, k).is_some() {
+        return None;
+    }
     let fx = plain(tree.node(next_ns.src).form);
     if !is_io_form(fx) {
         return None;
@@ -632,6 +723,7 @@ pub(crate) fn try_fused_pack(
         post_eps: 0.0,
         next_eps: next_ns.eps,
         scale,
+        shadow: cfg.shadow,
     };
     check_grid(kernel.grid())?;
     Some(Draft::new(kernel, [next_ns.src, next_ns.gain], words))

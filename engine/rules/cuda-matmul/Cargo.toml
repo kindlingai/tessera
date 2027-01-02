@@ -8,6 +8,8 @@ description = "CUDA NVFP4, MXINT8 SoA, BF16 N=256 and ReLU^2 GEMV kernels"
 
 [dependencies]
 tessera-cuda-linear = { workspace = true }
+tessera-cuda-mhc = { workspace = true }
+tessera-cuda-rocm-trellis = { workspace = true }
 tessera-device = { workspace = true }
 tessera-graph = { workspace = true }
 tessera-linear = { workspace = true }
